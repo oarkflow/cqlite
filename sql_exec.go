@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -115,10 +116,29 @@ func withQueryStatement[T any](query string, run func(ast.Statement) (T, error))
 		var zero T
 		return zero, err
 	}
+	if names := p.FuncNames(); len(names) > 0 && checksFunctionNames(stmt) {
+		if err := checkFunctionNames(names); err != nil {
+			var zero T
+			return zero, err
+		}
+	}
 	return run(stmt)
 }
 
+// checksFunctionNames limits up-front function resolution to statements that
+// evaluate expressions. Schema objects (views, triggers, indexes) may name a
+// function that is registered later, so CREATE statements are not checked.
+func checksFunctionNames(stmt ast.Statement) bool {
+	switch stmt.(type) {
+	case *ast.SelectStmt, *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt:
+		return true
+	}
+	return false
+}
+
 func execute(ctx context.Context, s *persistedState, query string, args ...any) (Result, error) {
+	s.resetSubqueryCache()
+	defer s.resetSubqueryCache()
 	if res, ok, err := execPragma(s, query); ok || err != nil {
 		return res, err
 	}
@@ -131,8 +151,6 @@ func execute(ctx context.Context, s *persistedState, query string, args ...any) 
 		err    error
 	}
 	parsed, parseErr := withQueryStatement(parseQuery, func(stmt ast.Statement) (execution, error) {
-		unlockTriggerScope := lockTriggerScopeForStatement(s, stmt)
-		defer unlockTriggerScope()
 		select {
 		case <-ctx.Done():
 			return execution{err: ctx.Err()}, nil
@@ -686,6 +704,137 @@ func fastInsertDML(s *persistedState, st *ast.InsertStmt, args []any) (Result, b
 	return Result{RowsAffected: 1, LastInsertID: rowid}, true, nil
 }
 
+// uniqueIndexConflict finds the first live row, other than self, that collides
+// with values on the declared unique index idx: all its columns non-NULL and
+// equal under the engine's own comparison (and, for a partial index, both rows
+// inside the index). It returns the row's position in data.Rows, or -1 when the
+// collision is with a staged insert that is not in Rows yet.
+func uniqueIndexConflict(s *persistedState, t *catalog.Table, data *tableData, idx catalog.Index, values map[string]any, self int64) (pos int, found bool, err error) {
+	for _, c := range idx.Columns {
+		if values[c] == nil {
+			return 0, false, nil // a NULL never collides
+		}
+	}
+	included, err := partialIndexIncludesRow(s, idx, values)
+	if err != nil || !included {
+		return 0, false, err
+	}
+	collides := func(row rowVersion) (bool, error) {
+		if row.Deleted != 0 || row.RowID == self {
+			return false, nil
+		}
+		vals := rowValuesOf(t, row)
+		if in, err := partialIndexIncludesRow(s, idx, vals); err != nil || !in {
+			return false, err
+		}
+		for _, c := range idx.Columns {
+			if vals[c] == nil || !valuesEqual(vals[c], values[c], columnCollation(t, c)) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	shadow, ok := uniqueIndexShadow(t, idx)
+	if ok && (data.indexes == nil || data.rowids == nil || data.indexes[shadow.Name] == nil) {
+		data.rebuildRuntime(t)
+		ok = data.indexes[shadow.Name] != nil
+	}
+	if !ok { // no index to use: examine every row
+		for i := range data.Rows {
+			if hit, err := collides(data.Rows[i]); err != nil || hit {
+				return i, hit, err
+			}
+		}
+		for _, row := range data.Pending {
+			if hit, err := collides(row); err != nil || hit {
+				return -1, hit, err
+			}
+		}
+		return 0, false, nil
+	}
+	var positions []int
+	data.eachIndexPosition(shadow.Name, equalityKey(t, idx.Columns, values), func(p int) bool {
+		positions = append(positions, p)
+		return true
+	})
+	sort.Ints(positions)
+	for _, p := range positions {
+		if p < 0 || p >= len(data.Rows) {
+			continue
+		}
+		if hit, err := collides(data.Rows[p]); err != nil || hit {
+			return p, hit, err
+		}
+	}
+	// Rows the index does not hold yet: appended while the runtime was deferred,
+	// or staged as pending inserts.
+	for i := data.baseRows; data.deferRuntime && i < len(data.Rows); i++ {
+		if hit, err := collides(data.Rows[i]); err != nil || hit {
+			return i, hit, err
+		}
+	}
+	for _, p := range data.pendingMatches(t, idx, equalityKey(t, idx.Columns, values)) {
+		if p < len(data.Pending) {
+			if hit, err := collides(data.Pending[p]); err != nil || hit {
+				return -1, hit, err
+			}
+		}
+	}
+	return 0, false, nil
+}
+
+// rowColumn reads a column of a stored row whether it holds map values or only
+// positional ones.
+func rowColumn(t *catalog.Table, row rowVersion, name string) any {
+	if row.Values != nil {
+		return row.Values[name]
+	}
+	if _, i, ok := t.Column(name); ok {
+		v, _ := row.positionalAt(i)
+		return v
+	}
+	return nil
+}
+
+// uniqueColumnConflict reports whether a live row other than self already holds
+// v in col. ok is false when the column has no runtime index and the caller must
+// fall back to scanning. Index hits are verified against the row, so a stale
+// entry (a row that was deleted or changed since) never counts as a conflict.
+func uniqueColumnConflict(t *catalog.Table, data *tableData, col catalog.Column, v any, self int64) (conflict, ok bool) {
+	idx, eligible := uniqueColumnIndex(t, col)
+	if !eligible {
+		return false, false
+	}
+	if data.indexes == nil || data.rowids == nil || data.indexes[idx.Name] == nil {
+		data.rebuildRuntime(t)
+		if data.indexes[idx.Name] == nil {
+			return false, false
+		}
+	}
+	same := func(row rowVersion) bool {
+		return row.Deleted == 0 && row.RowID != self && valuesEqual(rowColumn(t, row, col.Name), v, col.Collation)
+	}
+	data.eachIndexPosition(idx.Name, valueEqualityKey(col.Collation, v), func(pos int) bool {
+		if pos >= 0 && pos < len(data.Rows) && same(data.Rows[pos]) {
+			conflict = true
+			return false
+		}
+		return true
+	})
+	// Rows not yet in the index: appended while the runtime was deferred, or
+	// staged as pending inserts.
+	for i := data.baseRows; !conflict && data.deferRuntime && i < len(data.Rows); i++ {
+		conflict = same(data.Rows[i])
+	}
+	for _, pos := range data.pendingMatches(t, idx, valueEqualityKey(col.Collation, v)) {
+		if conflict {
+			break
+		}
+		conflict = pos < len(data.Pending) && same(data.Pending[pos])
+	}
+	return conflict, true
+}
+
 func validateInsertFast(s *persistedState, t *catalog.Table, data *tableData, values map[string]any, rowid int64) error {
 	if err := computeGenerated(t, values); err != nil {
 		return err
@@ -714,7 +863,16 @@ func validateInsertFast(s *persistedState, t *catalog.Table, data *tableData, va
 				}
 				continue
 			}
-			return validateRow(s, t, data, values, 0)
+			if values[col.Name] == nil {
+				continue
+			}
+			if conflict, ok := uniqueColumnConflict(t, data, col, values[col.Name], noRow); ok {
+				if conflict {
+					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, col.Name)
+				}
+				continue
+			}
+			return validateRow(s, t, data, values, noRow)
 		}
 	}
 	for _, idx := range t.Indexes {
@@ -722,42 +880,11 @@ func validateInsertFast(s *persistedState, t *catalog.Table, data *tableData, va
 			continue
 		}
 		if idx.Partial || len(idx.Columns) == 0 {
-			return validateRow(s, t, data, values, 0)
+			return validateRow(s, t, data, values, noRow)
 		}
-		if data.indexes == nil {
-			data.rebuildRuntime(t)
-		}
-		key := indexRuntimeKey(idx, values)
-		conflict := false
-		data.eachIndexPosition(idx.Name, key, func(pos int) bool {
-			if pos >= 0 && pos < len(data.Rows) && data.Rows[pos].Deleted == 0 {
-				conflict = true
-				return false
-			}
-			return true
-		})
-		for i := data.baseRows; data.deferRuntime && !conflict && i < len(data.Rows); i++ {
-			row := data.Rows[i]
-			if row.Deleted != 0 {
-				continue
-			}
-			same := true
-			for _, col := range idx.Columns {
-				same = same && valuesEqual(row.Values[col], values[col], columnCollation(t, col))
-			}
-			conflict = same
-		}
-		for _, row := range data.Pending {
-			if conflict || row.Deleted != 0 {
-				continue
-			}
-			same := true
-			for _, col := range idx.Columns {
-				same = same && valuesEqual(row.Values[col], values[col], columnCollation(t, col))
-			}
-			conflict = same
-		}
-		if conflict {
+		if _, found, err := uniqueIndexConflict(s, t, data, idx, values, noRow); err != nil {
+			return err
+		} else if found {
 			return fmt.Errorf("unique constraint failed: %s.%s", t.Name, idx.Name)
 		}
 	}
@@ -1678,6 +1805,8 @@ func indexFold(s, needle string) int {
 }
 
 func queryRows(ctx context.Context, s *persistedState, query string, args ...any) (*Rows, error) {
+	s.resetSubqueryCache()
+	defer s.resetSubqueryCache()
 	if rows, ok, err := queryPragma(s, query); ok || err != nil {
 		return rows, err
 	}
@@ -2093,6 +2222,13 @@ func execCreateView(s *persistedState, st *ast.CreateViewStmt, rawSQL string) (R
 }
 
 func inferViewColumns(s *persistedState, st *ast.CreateViewStmt) ([]catalog.Column, error) {
+	// A view may start with WITH: its common table expressions must exist while
+	// the FROM clause is resolved, or "x" in FROM x is an unknown table.
+	restore, err := materializeCTEs(s, st.Select.With, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
 	tables, _, err := buildRowSet(s, st.Select.From)
 	if err != nil {
 		return nil, err
@@ -2114,14 +2250,38 @@ func inferViewColumns(s *persistedState, st *ast.CreateViewStmt) ([]catalog.Colu
 	return cols, nil
 }
 
+// selectSQLFromCreateView returns the SELECT of a CREATE VIEW statement: the
+// text after the first AS that is outside parentheses and follows the view
+// name. It is found by tokenizing, not by searching for " as ", so an AS followed
+// by a newline or tabs (how multi-line SQL is written) is recognised and an "as"
+// inside the select list or the column list is not mistaken for it.
 func selectSQLFromCreateView(rawSQL string) string {
-	q := strings.TrimSpace(strings.TrimSuffix(rawSQL, ";"))
-	lower := strings.ToLower(q)
-	idx := strings.Index(lower, " as ")
-	if idx < 0 {
-		return ""
+	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rawSQL), ";"))
+	lx := lexer.NewString(q)
+	sawView, depth := false, 0
+	for {
+		t := lx.Next()
+		if t.Type == lexer.EOF {
+			return ""
+		}
+		raw := string(t.Raw)
+		switch {
+		case raw == "(":
+			depth++
+		case raw == ")":
+			if depth > 0 {
+				depth--
+			}
+		case !sawView:
+			sawView = strings.EqualFold(raw, "view")
+		case depth == 0 && strings.EqualFold(raw, "as"):
+			next := lx.Next()
+			if next.Type == lexer.EOF {
+				return ""
+			}
+			return strings.TrimSpace(q[next.Pos:])
+		}
 	}
-	return strings.TrimSpace(q[idx+len(" as "):])
 }
 
 func execDropTable(s *persistedState, st *ast.DropTableStmt, rawSQL string) (Result, error) {
@@ -2349,15 +2509,13 @@ func partialIndexIncludesRow(s *persistedState, idx catalog.Index, values map[st
 	if !idx.Partial || strings.TrimSpace(idx.Where) == "" {
 		return true, nil
 	}
-	stmt, err := parseStatementCached("SELECT 1 WHERE " + idx.Where)
+	// The predicate is parsed once and reused for every row it is tested on.
+	where, giveBack, err := borrowExpr(idx.Where)
 	if err != nil {
 		return false, fmt.Errorf("parse partial index predicate %s: %w", idx.Name, err)
 	}
-	selectStmt, ok := stmt.(*ast.SelectStmt)
-	if !ok {
-		return false, fmt.Errorf("invalid partial index predicate: %s", idx.Name)
-	}
-	return matchWhereState(s, selectStmt.Where, values, &binder{})
+	defer giveBack()
+	return matchWhereState(s, where, values, &binder{})
 }
 
 func validateUniqueIndexExisting(s *persistedState, t *catalog.Table, data *tableData, idx catalog.Index) error {
@@ -2605,13 +2763,25 @@ func removeString(values []string, target string) []string {
 }
 
 // viewRowsMaterialize reads the rows a view currently exposes.
+// execViewSelect runs a view's stored SELECT. A view may begin with WITH, and
+// its common table expressions must be visible while the SELECT runs.
+func execViewSelect(s *persistedState, sel *ast.SelectStmt) (*isql.Rows, error) {
+	restore, err := materializeCTEs(s, sel.With, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
+	return execSelectGeneric(s, sel, nil)
+}
+
 func viewRowsMaterialize(s *persistedState, name string) ([]string, []map[string]any, error) {
 	view, ok := s.Catalog.View(name)
 	if !ok {
 		return nil, nil, fmt.Errorf("no such view: %s", name)
 	}
 	s.ensureRuntime()
-	stmt, err := parseViewSelectStatement(view.SelectSQL)
+	stmt, release, err := parseViewSelectStatement(view.SelectSQL)
+	defer release()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2619,7 +2789,7 @@ func viewRowsMaterialize(s *persistedState, name string) ([]string, []map[string
 	if !ok {
 		return nil, nil, fmt.Errorf("view is not a SELECT: %s", view.Name)
 	}
-	rows, err := execSelectGeneric(s, sel, nil)
+	rows, err := execViewSelect(s, sel)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2871,23 +3041,39 @@ func execInsert(s *persistedState, st *ast.InsertStmt, args []any) (Result, erro
 				rowid = id
 			}
 		}
-		if err := validateRow(s, t, data, row, 0); err != nil {
+		if err := validateRow(s, t, data, row, noRow); err != nil {
 			if st.Replace {
-				deleteReplaceConflicts(s, t, data, row)
-				data.rebuildRuntime(t)
-			} else if st.OnConflictDoNothing || st.Ignore {
+				if !deleteReplaceConflicts(s, t, data, row) {
+					data.rebuildRuntime(t)
+				}
+			} else if st.Ignore {
 				return false, 0, nil
-			} else if len(st.OnConflictUpdate) == 0 {
+			} else if len(st.OnConflictUpdate) == 0 && !st.OnConflictDoNothing {
 				return false, 0, err
 			} else {
-				if err := applyUpsert(s, t, data, row, st.OnConflictUpdate, st.OnConflictWhere, st.Returning, args); err != nil {
+				// An ON CONFLICT clause answers only unique-constraint violations
+				// (never NOT NULL or CHECK failures), and only the ones SQLite
+				// would route to it; see upsertRow.
+				vs, verr := violations(s, t, data, row)
+				if verr != nil {
+					return false, 0, verr
+				}
+				pos, applies := upsertRow(vs, st.OnConflictTarget)
+				if !applies {
 					return false, 0, err
 				}
-				return true, 0, nil
+				if st.OnConflictDoNothing {
+					return false, 0, nil
+				}
+				applied, err := applyUpsert(s, t, data, pos, row, st.OnConflictUpdate, st.OnConflictWhere, st.Returning, args)
+				if err != nil {
+					return false, 0, err
+				}
+				return applied, 0, nil
 			}
 		}
 		if st.Replace {
-			if err := validateRow(s, t, data, row, 0); err != nil {
+			if err := validateRow(s, t, data, row, noRow); err != nil {
 				return false, 0, err
 			}
 		}
@@ -3101,112 +3287,178 @@ func addRowNamedSource(out map[string]any, value any) bool {
 	}
 }
 
-func applyUpsert(s *persistedState, t *catalog.Table, data *tableData, incoming map[string]any, assigns []ast.Assignment, where ast.Expr, returning []ast.SelectColumn, args []any) error {
-	for i := range data.Rows {
-		row := &data.Rows[i]
-		if row.Deleted != 0 {
-			continue
+// applyUpsert runs the DO UPDATE half of an upsert against the row at position
+// i, the row the insert collided with.
+func applyUpsert(s *persistedState, t *catalog.Table, data *tableData, i int, incoming map[string]any, assigns []ast.Assignment, where ast.Expr, returning []ast.SelectColumn, args []any) (applied bool, err error) {
+	row := &data.Rows[i]
+	row.ensureValues(t)
+	if where != nil {
+		scope := cloneValues(row.Values)
+		for k, v := range incoming {
+			scope["excluded."+k] = v
 		}
-		conflict := false
 		for _, col := range t.Columns {
-			if (col.Unique || isSingleColumnPrimaryKey(t, col.Name)) && valuesEqual(row.Values[col.Name], incoming[col.Name], col.Collation) {
-				conflict = true
-				break
-			}
+			scope[t.Name+"."+col.Name] = row.Values[col.Name]
 		}
-		if !conflict {
-			for _, idx := range t.Indexes {
-				if !idx.Unique || len(idx.Columns) == 0 {
-					continue
-				}
-				newIncluded, err := partialIndexIncludesRow(s, idx, incoming)
-				if err != nil {
-					return err
-				}
-				if !newIncluded {
-					continue
-				}
-				same := true
-				for _, name := range idx.Columns {
-					if incoming[name] == nil || !valuesEqual(row.Values[name], incoming[name], columnCollation(t, name)) {
-						same = false
-						break
-					}
-				}
-				if same {
-					conflict = true
-					break
-				}
-			}
+		wv, err := evalExprState(s, where, scope, &binder{args: args})
+		if err != nil {
+			return false, err
 		}
-		if !conflict {
-			continue
+		if !truthy(wv) {
+			return false, nil // DO UPDATE ... WHERE false: row unchanged
 		}
-		if where != nil {
-			scope := cloneValues(row.Values)
-			for k, v := range incoming {
-				scope["excluded."+k] = v
-			}
-			for _, col := range t.Columns {
-				scope[t.Name+"."+col.Name] = row.Values[col.Name]
-			}
-			wv, err := evalExprState(s, where, scope, &binder{args: args})
-			if err != nil {
-				return err
-			}
-			if !truthy(wv) {
-				return nil // DO UPDATE ... WHERE false: row unchanged
-			}
-		}
-		next := cloneValues(row.Values)
-		for _, asn := range assigns {
-			col, _, ok := t.Column(asn.Column.Unquoted)
-			if !ok {
-				return fmt.Errorf("unknown column: %s", asn.Column.Unquoted)
-			}
-			scope := cloneValues(next)
-			for k, v := range incoming {
-				scope["excluded."+k] = v
-			}
-			v, err := evalExprState(s, asn.Value, scope, &binder{args: args})
-			if err != nil {
-				return err
-			}
-			cv, err := coerce(col, v, t.Strict)
-			if err != nil {
-				return err
-			}
-			next[col.Name] = cv
-		}
-		if err := validateRow(s, t, data, next, row.RowID); err != nil {
-			return err
-		}
-		data.copyRow(i)
-		row = &data.Rows[i]
-		row.Values = next
-		row.syncPositioned(t)
-		data.rebuildRuntime(t)
-		collectReturning(s, t, returning, next, row.RowID)
-		return nil
 	}
-	return errors.New("upsert conflict row not found")
+	next := cloneValues(row.Values)
+	for _, asn := range assigns {
+		col, _, ok := t.Column(asn.Column.Unquoted)
+		if !ok {
+			return false, fmt.Errorf("unknown column: %s", asn.Column.Unquoted)
+		}
+		scope := cloneValues(next)
+		for k, v := range incoming {
+			scope["excluded."+k] = v
+		}
+		v, err := evalExprState(s, asn.Value, scope, &binder{args: args})
+		if err != nil {
+			return false, err
+		}
+		cv, err := coerce(col, v, t.Strict)
+		if err != nil {
+			return false, err
+		}
+		next[col.Name] = cv
+	}
+	if err := validateRowFrom(s, t, data, next, row.RowID, row.Values); err != nil {
+		return false, err
+	}
+	// ON CONFLICT DO UPDATE is an UPDATE: BEFORE/AFTER UPDATE triggers fire.
+	oldValues := cloneValues(row.Values)
+	if proceed, err := beforeRowChange(s, t.Name, "update", changedColumns(assigns), oldValues, next); err != nil {
+		return false, err
+	} else if !proceed {
+		return false, nil
+	}
+	// Index entries stay valid unless a key the update touched changed.
+	keysChanged := false
+	for _, idx := range runtimeIndexes(t) {
+		if len(idx.Columns) > 0 && indexRuntimeKey(idx, oldValues) != indexRuntimeKey(idx, next) {
+			keysChanged = true
+			break
+		}
+	}
+	data.copyRow(i)
+	row = &data.Rows[i]
+	row.Values = next
+	row.syncPositioned(t)
+	if keysChanged {
+		data.rebuildRuntime(t)
+	}
+	collectReturning(s, t, returning, next, row.RowID)
+	if err := afterRowChange(s, t.Name, "update", changedColumns(assigns), oldValues, next); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func deleteReplaceConflicts(s *persistedState, t *catalog.Table, data *tableData, incoming map[string]any) {
+// rowValuesOf returns a stored row's column map, building it from the
+// positional form when needed.
+func rowValuesOf(t *catalog.Table, row rowVersion) map[string]any {
+	if row.Values != nil {
+		return row.Values
+	}
+	row.ensureValues(t)
+	return row.Values
+}
+
+// conflictCandidates returns, in ascending order, the positions in data.Rows of
+// rows that might violate a unique constraint of t if incoming were inserted,
+// found through indexes. ok is false when some constraint has no usable index
+// and the caller must examine every row. The candidates are a superset: the
+// caller still applies its exact predicate to each.
+func conflictCandidates(t *catalog.Table, data *tableData, incoming map[string]any) (positions []int, ok bool) {
+	if data.rowids == nil || data.indexes == nil || data.deferRuntime {
+		data.rebuildRuntime(t)
+	}
+	seen := map[int]bool{}
+	add := func(pos int) bool {
+		if pos >= 0 && pos < len(data.Rows) && !seen[pos] {
+			seen[pos] = true
+			positions = append(positions, pos)
+		}
+		return true
+	}
+	for _, col := range t.Columns {
+		v := incoming[col.Name]
+		if !(col.Unique || isSingleColumnPrimaryKey(t, col.Name)) || v == nil {
+			continue
+		}
+		if !t.WithoutRowID && col.Name == integerPrimaryKeyColumn(t) {
+			id, isInt := asInt(v)
+			if !isInt {
+				return nil, false
+			}
+			if pos, found := data.lookupRowID(id); found {
+				add(pos)
+			}
+			continue
+		}
+		idx, eligible := uniqueColumnIndex(t, col)
+		if !eligible || data.indexes[idx.Name] == nil {
+			return nil, false
+		}
+		data.eachIndexPosition(idx.Name, valueEqualityKey(col.Collation, v), add)
+	}
+	for _, idx := range t.Indexes {
+		if !idx.Unique || len(idx.Columns) == 0 {
+			continue
+		}
+		hasNull := false
+		for _, c := range idx.Columns {
+			hasNull = hasNull || incoming[c] == nil
+		}
+		if hasNull {
+			continue // a NULL never conflicts
+		}
+		shadow, ok := uniqueIndexShadow(t, idx)
+		if !ok || data.indexes[shadow.Name] == nil {
+			return nil, false
+		}
+		data.eachIndexPosition(shadow.Name, equalityKey(t, idx.Columns, incoming), add)
+	}
+	sort.Ints(positions)
+	return positions, true
+}
+
+func deleteReplaceConflicts(s *persistedState, t *catalog.Table, data *tableData, incoming map[string]any) (indexed bool) {
+	if positions, ok := conflictCandidates(t, data, incoming); ok {
+		for _, i := range positions {
+			row := data.Rows[i]
+			if row.Deleted == 0 && rowConflictsForReplace(s, t, rowValuesOf(t, row), incoming) {
+				data.copyRow(i)
+				data.Rows[i].Deleted = s.NextTx
+			}
+		}
+		return true
+	}
 	for i := range data.Rows {
 		row := &data.Rows[i]
 		if row.Deleted != 0 {
 			continue
 		}
-		if rowConflictsForReplace(t, row.Values, incoming) {
+		if rowConflictsForReplace(s, t, row.Values, incoming) {
 			data.copyRow(i)
 			row = &data.Rows[i]
 			row.Deleted = s.NextTx
 		}
 	}
+	return false
 }
 
-func rowConflictsForReplace(t *catalog.Table, existing, incoming map[string]any) bool {
+// rowConflictsForReplace reports whether the existing row collides with incoming
+// on a unique constraint, so INSERT OR REPLACE must delete it. A partial unique
+// index only constrains rows that satisfy its WHERE: two rows outside it never
+// collide, and replacing one must not delete the other.
+func rowConflictsForReplace(s *persistedState, t *catalog.Table, existing, incoming map[string]any) bool {
 	for _, col := range t.Columns {
 		if (col.Unique || isSingleColumnPrimaryKey(t, col.Name)) && incoming[col.Name] != nil && valuesEqual(existing[col.Name], incoming[col.Name], col.Collation) {
 			return true
@@ -3223,9 +3475,21 @@ func rowConflictsForReplace(t *catalog.Table, existing, incoming map[string]any)
 				break
 			}
 		}
-		if same {
-			return true
+		if !same {
+			continue
 		}
+		if idx.Partial {
+			// Both rows must be inside the index for it to constrain them. An
+			// error evaluating the predicate counts as inside: replacing is the
+			// conservative reading, as before.
+			if in, err := partialIndexIncludesRow(s, idx, incoming); err == nil && !in {
+				continue
+			}
+			if in, err := partialIndexIncludesRow(s, idx, existing); err == nil && !in {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -3290,6 +3554,14 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		pushWhere = nil
 	}
 	positions := mutationCandidatePositions(s, name, data, pushWhere, args, setParamCount)
+	where := st.Where
+	if len(st.From) == 0 && whereHasSubquery(where) {
+		var err error
+		if positions, err = prefilterWhere(s, t, data, positions, where, args, setParamCount); err != nil {
+			return Result{}, err
+		}
+		where = nil // already decided against the unmodified table
+	}
 	changed := false
 	runtimeTouched := updateTouchesRuntime(t, st.Set)
 	updCols := changedColumns(st.Set)
@@ -3331,7 +3603,7 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 			}
 		} else {
 			whereBind := binder{args: args, pos: setParamCount}
-			ok, err := matchWhereState(s, st.Where, scope, &whereBind)
+			ok, err := matchWhereState(s, where, scope, &whereBind)
 			if err != nil {
 				return Result{}, err
 			}
@@ -3360,7 +3632,7 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 			}
 			next[col.Name] = cv
 		}
-		if err := validateRow(s, t, data, next, row.RowID); err != nil {
+		if err := validateRowFrom(s, t, data, next, row.RowID, row.Values); err != nil {
 			return Result{}, err
 		}
 		if s.Pragmas.ForeignKeys {
@@ -3383,7 +3655,28 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		data.copyRow(i)
 		row = &data.Rows[i]
 		row.Values = next
+		// An INTEGER PRIMARY KEY is the rowid: changing it moves the row.
+		if pk := integerPrimaryKeyColumn(t); pk != "" && !t.WithoutRowID {
+			if id, ok := asInt(next[pk]); ok && id != row.RowID {
+				row.RowID = id
+				if id >= t.NextRowID {
+					t.NextRowID = id + 1
+				}
+			}
+		}
 		row.syncPositioned(t)
+		if runtimeTouched && data.indexes != nil {
+			// Later rows of this statement are checked against the runtime
+			// indexes (a unique column set to the same value on two rows must
+			// fail on the second), so register this row's new keys now. Stale
+			// entries under the old keys are harmless: hits are verified. The
+			// rebuild after the statement refreshes everything.
+			for _, idx := range runtimeIndexes(t) {
+				if len(idx.Columns) > 0 && indexRuntimeKey(idx, oldValues) != indexRuntimeKey(idx, next) {
+					data.addIndexPosition(idx, i)
+				}
+			}
+		}
 		changed = true
 		affected++
 		if err := afterRowChange(s, t.Name, "update", updCols, oldValues, next); err != nil {
@@ -3417,6 +3710,52 @@ func updateTouchesRuntime(t *catalog.Table, assigns []ast.Assignment) bool {
 		}
 	}
 	return false
+}
+
+// whereHasSubquery reports whether a WHERE expression contains a subquery.
+func whereHasSubquery(where ast.Expr) bool {
+	found := false
+	walkExprNodes(where, func(e ast.Expr) {
+		switch x := e.(type) {
+		case *ast.SubqueryExpr, *ast.ExistsExpr, *ast.SelectStmt:
+			found = true
+		case *ast.InExpr:
+			if x.Subq != nil {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+// prefilterWhere returns the candidate positions whose rows satisfy where,
+// evaluated against the table as it is before the statement changes anything.
+// A subquery in the WHERE of an UPDATE or DELETE must not see the rows the
+// statement has already changed (SQLite evaluates uncorrelated subqueries
+// once): without this, DELETE ... WHERE rowid IN (SELECT ... LIMIT 1) deleted
+// one more row for every row it removed.
+func prefilterWhere(s *persistedState, t *catalog.Table, data *tableData, positions []int, where ast.Expr, args []any, bindPos int) ([]int, error) {
+	var out []int
+	for _, i := range positions {
+		row := &data.Rows[i]
+		if row.Deleted != 0 {
+			continue
+		}
+		row.ensureValues(t)
+		scope := rowValuesWithRowID(t, row)
+		for _, col := range t.Columns {
+			scope[t.Name+"."+col.Name] = row.Values[col.Name]
+		}
+		b := binder{args: args, pos: bindPos}
+		ok, err := matchWhereState(s, where, scope, &b)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, i)
+		}
+	}
+	return out, nil
 }
 
 func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, error) {
@@ -3457,6 +3796,14 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 	bind := binder{args: args}
 	var affected int64
 	positions := mutationCandidatePositions(s, name, data, st.Where, args, 0)
+	where := st.Where
+	if whereHasSubquery(where) {
+		var err error
+		if positions, err = prefilterWhere(s, t, data, positions, where, args, 0); err != nil {
+			return Result{}, err
+		}
+		where = nil // already decided against the unmodified table
+	}
 	changed := false
 	for _, i := range positions {
 		row := &data.Rows[i]
@@ -3465,7 +3812,7 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 		}
 		row.ensureValues(s.Catalog.Tables[catalog.Normalize(name)])
 		whereBind := bind
-		ok, err := matchWhereState(s, st.Where, rowValuesWithRowID(t, row), &whereBind)
+		ok, err := matchWhereState(s, where, rowValuesWithRowID(t, row), &whereBind)
 		if err != nil {
 			return Result{}, err
 		}
@@ -3519,18 +3866,13 @@ func rowValuesWithRowID(table *catalog.Table, row *rowVersion) map[string]any {
 }
 
 func mutationCandidatePositions(s *persistedState, table string, data *tableData, where ast.Expr, args []any, argOffset int) []int {
-	if argOffset == 0 {
-		if positions := candidatePositions(s, table, data, where, args); positions != nil {
-			return positions
-		}
-	}
-	if argOffset > 0 {
-		if argOffset <= len(args) {
-			args = args[argOffset:]
-			if positions := candidatePositions(s, table, data, where, args); positions != nil {
-				return positions
-			}
-		}
+	// Placeholders carry their own index (assigned by the parser from their
+	// position in the statement), so the WHERE clause is evaluated against the
+	// full argument list whatever precedes it (an UPDATE's SET parameters).
+	// Slicing the list here made every `UPDATE ... SET v = ? WHERE id = ?`
+	// fail the lookup and scan, and copy, every row of the table.
+	if positions := candidatePositions(s, table, data, where, args); positions != nil {
+		return positions
 	}
 	positions := make([]int, len(data.Rows))
 	for i := range data.Rows {
@@ -3683,6 +4025,9 @@ func execSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error
 	if rows, ok, err := execSelectExt(s, st, args); ok || err != nil {
 		return rows, err
 	}
+	if err := checkAmbiguousColumns(s, st); err != nil {
+		return nil, err
+	}
 	if len(st.From) == 1 {
 		if vt, simple, ok := vtabFromRef(s, st.From[0]); ok {
 			// MATCH drives the row set directly and rank/bm25() need relevance
@@ -3771,8 +4116,14 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 				li := rowFromOutput(cols, out[i])
 				lj := rowFromOutput(cols, out[j])
 				for _, item := range st.OrderBy {
-					lv, _ := evalExprState(s, item.Expr, li, &binder{args: args})
-					rv, _ := evalExprState(s, item.Expr, lj, &binder{args: args})
+					var lv, rv any
+					if n, isOrdinal := orderOrdinal(item.Expr, len(cols)); isOrdinal {
+						// ORDER BY 2 means the second output column.
+						lv, rv = out[i][n-1], out[j][n-1]
+					} else {
+						lv, _ = evalExprState(s, item.Expr, li, &binder{args: args})
+						rv, _ = evalExprState(s, item.Expr, lj, &binder{args: args})
+					}
 					c := orderCompare(lv, rv, item, collationForExpr(tables, item.Expr))
 					if c == 0 {
 						continue
@@ -3871,8 +4222,10 @@ func sortProjectedRows(s *persistedState, st *ast.SelectStmt, tables []*catalog.
 	// out is indexed together with filtered; sort a permutation so that the
 	// input contexts stay reachable for ORDER BY expressions.
 	rank := map[string]int{}
+	nameCount := map[string]int{}
 	for i := range cols {
 		rank[strings.ToLower(cols[i])] = i
+		nameCount[strings.ToLower(cols[i])]++
 	}
 	termValue := func(item ast.OrderByItem, idx int) any {
 		expr := item.Expr
@@ -3883,7 +4236,10 @@ func sortProjectedRows(s *persistedState, st *ast.SelectStmt, tables []*catalog.
 			}
 		}
 		if name := sortTermName(expr); name != "" {
-			if c, ok := rank[name]; ok && c < len(out[idx]) {
+			// `ORDER BY ja.id, jb.id` with two output columns called id must
+			// sort by the two different columns, not by whichever is last.
+			_, qualified := expr.(*ast.QualifiedIdent)
+			if c, ok := rank[name]; ok && c < len(out[idx]) && !(qualified && nameCount[name] > 1) {
 				return out[idx][c]
 			}
 		}
@@ -3922,6 +4278,20 @@ func sortProjectedRows(s *persistedState, st *ast.SelectStmt, tables []*catalog.
 	}
 	copy(out, sortedOut)
 	copy(filtered, sortedIn)
+}
+
+// orderOrdinal reports whether an ORDER BY term is an output-column position
+// (an integer literal from 1 to ncols) and which one.
+func orderOrdinal(expr ast.Expr, ncols int) (int, bool) {
+	lit, ok := expr.(*ast.Literal)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(lit.Raw)), 10, 64)
+	if err != nil || n < 1 || int(n) > ncols {
+		return 0, false
+	}
+	return int(n), true
 }
 
 // sortTermName returns the identifier an ORDER BY term names, if any.
@@ -4593,6 +4963,14 @@ func fastPredicate(t *catalog.Table, expr ast.Expr, bind *binder) (func(rowVersi
 func candidatePositions(s *persistedState, table string, data *tableData, where ast.Expr, args []any) []int {
 	if data.runtimeDeferred() {
 		return nil
+	}
+	// For `a AND b AND c` any one equality conjunct narrows the candidates; the
+	// caller still evaluates the whole WHERE on them.
+	if be, ok := where.(*ast.BinaryExpr); ok && be.Op == lexer.AND {
+		if p := candidatePositions(s, table, data, be.Left, args); p != nil {
+			return p
+		}
+		return candidatePositions(s, table, data, be.Right, args)
 	}
 	col, val, ok, err := indexedEqualityPredicate(where, args)
 	if err != nil {
@@ -5277,6 +5655,14 @@ type rowContext struct {
 }
 
 func buildRowSet(s *persistedState, refs []ast.TableRef) ([]*catalog.Table, []rowContext, error) {
+	return buildRowSetWhere(s, refs, nil)
+}
+
+// buildRowSetWhere is buildRowSet that may use the equality conjuncts of where
+// to avoid forming the full cross product of comma-separated sources. The
+// caller still applies the whole WHERE afterwards, so this only drops pairs
+// that the WHERE would reject anyway.
+func buildRowSetWhere(s *persistedState, refs []ast.TableRef, where ast.Expr) ([]*catalog.Table, []rowContext, error) {
 	if len(refs) == 0 {
 		return nil, []rowContext{{Values: map[string]any{}}}, nil
 	}
@@ -5297,6 +5683,14 @@ func buildRowSet(s *persistedState, refs []ast.TableRef) ([]*catalog.Table, []ro
 			return nil, nil, err
 		}
 		tables = append(tables, ts...)
+		if where != nil && len(s.outerRows) == 0 && len(rows) > 0 && len(rows[0].Values) > 0 && len(rs) > 8 {
+			if pairs := equiConjuncts(where, sampleKeys(rows), sampleKeys(rs)); len(pairs) > 0 {
+				if idx := buildJoinIndex(tables, pairs, rows, rs); idx != nil {
+					rows = crossRowsIndexed(rows, rs, idx)
+					continue
+				}
+			}
+		}
 		rows = crossRows(rows, rs)
 	}
 	return tables, rows, nil
@@ -5333,7 +5727,7 @@ func buildRowSetForSelect(s *persistedState, refs []ast.TableRef, where ast.Expr
 			}
 		}
 	}
-	return buildRowSet(s, refs)
+	return buildRowSetWhere(s, refs, where)
 }
 
 func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, start, end *rangeBound) ([]rowContext, bool, error) {
@@ -5558,6 +5952,13 @@ func isConstantExpr(expr ast.Expr) bool {
 		return true
 	case *ast.Literal, *ast.NullLit, *ast.Param:
 		return true
+	case *ast.QualifiedIdent:
+		// OLD.col / NEW.col inside a running trigger are fixed for the row change.
+		if len(e.Parts) == 2 {
+			_, ok := triggerLookup(nil, e.Parts[0].Unquoted, e.Parts[1].Unquoted)
+			return ok
+		}
+		return false
 	case *ast.UnaryExpr:
 		return isConstantExpr(e.Expr)
 	case *ast.BinaryExpr:
@@ -5749,7 +6150,8 @@ func buildSimpleRows(s *persistedState, r *ast.SimpleTable, keep func(rowVersion
 
 func buildViewRows(s *persistedState, r *ast.SimpleTable, view *catalog.View) ([]*catalog.Table, []rowContext, error) {
 	s.ensureRuntime()
-	stmt, err := parseViewSelectStatement(view.SelectSQL)
+	stmt, release, err := parseViewSelectStatement(view.SelectSQL)
+	defer release()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -5757,7 +6159,7 @@ func buildViewRows(s *persistedState, r *ast.SimpleTable, view *catalog.View) ([
 	if !ok {
 		return nil, nil, fmt.Errorf("view is not a SELECT: %s", view.Name)
 	}
-	rows, err := execSelectGeneric(s, sel, nil)
+	rows, err := execViewSelect(s, sel)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -5779,9 +6181,12 @@ func buildViewRows(s *persistedState, r *ast.SimpleTable, view *catalog.View) ([
 	return []*catalog.Table{t}, contexts, nil
 }
 
-func parseViewSelectStatement(sql string) (ast.Statement, error) {
+// parseViewSelectStatement parses a view's SELECT. See parseOneUnpooled for the
+// release function.
+func parseViewSelectStatement(sql string) (ast.Statement, func(), error) {
 	parser := sqlparser.NewString(sql)
-	return parser.Next()
+	stmt, err := parser.Next()
+	return stmt, func() { runtime.KeepAlive(parser) }, err
 }
 
 func viewRowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row []any) rowContext {
@@ -5859,7 +6264,20 @@ func tableForWrite(s *persistedState, name string) (*catalog.Table, *tableData, 
 	return t, data, nil
 }
 
+// noRow is the self argument of validateRow for a row being inserted: it has no
+// existing row of its own to exclude. It must not be 0, because 0 is a valid
+// rowid and the row holding it would then never conflict with anything.
+const noRow = int64(math.MinInt64)
+
 func validateRow(s *persistedState, t *catalog.Table, data *tableData, values map[string]any, self int64) error {
+	return validateRowFrom(s, t, data, values, self, nil)
+}
+
+// validateRowFrom validates values as the new state of row self. When old is
+// the row's current state, a unique or primary-key value that the update leaves
+// unchanged cannot introduce a duplicate, so its table scan is skipped: that
+// keeps a bulk UPDATE linear instead of quadratic.
+func validateRowFrom(s *persistedState, t *catalog.Table, data *tableData, values map[string]any, self int64, old map[string]any) error {
 	if err := computeGenerated(t, values); err != nil {
 		return err
 	}
@@ -5871,7 +6289,24 @@ func validateRow(s *persistedState, t *catalog.Table, data *tableData, values ma
 		if col.NotNull && v == nil {
 			return fmt.Errorf("column %s cannot be null", col.Name)
 		}
-		if (col.Unique || isSingleColumnPrimaryKey(t, col.Name)) && v != nil {
+		if (col.Unique || isSingleColumnPrimaryKey(t, col.Name)) && v != nil &&
+			!(old != nil && valuesEqual(old[col.Name], v, col.Collation)) {
+			// A new row whose INTEGER PRIMARY KEY is the rowid is checked with
+			// the rowid lookup instead of a scan of every row.
+			if self == noRow && !t.WithoutRowID && col.Name == integerPrimaryKeyColumn(t) {
+				if id, ok := asInt(v); ok {
+					if err := validateIntegerPrimaryKeyFast(t, data, id, col.Name); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			if conflict, ok := uniqueColumnConflict(t, data, col, v, self); ok {
+				if conflict {
+					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, col.Name)
+				}
+				continue
+			}
 			for _, row := range data.Rows {
 				if row.Deleted == 0 && row.RowID != self && valuesEqual(row.Values[col.Name], v, col.Collation) {
 					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, col.Name)
@@ -5895,51 +6330,29 @@ func validateRow(s *persistedState, t *catalog.Table, data *tableData, values ma
 		if !newIncluded {
 			continue
 		}
-		for _, row := range data.Rows {
-			if row.Deleted != 0 || row.RowID == self {
-				continue
-			}
-			oldIncluded, err := partialIndexIncludesRow(s, idx, row.Values)
-			if err != nil {
-				return err
-			}
-			if !oldIncluded {
-				continue
-			}
+		if old != nil {
+			// Same key values, and the row was already in the index: unchanged.
 			same := true
 			for _, col := range idx.Columns {
-				if values[col] == nil {
+				if values[col] == nil || !valuesEqual(old[col], values[col], columnCollation(t, col)) {
 					same = false
 					break
 				}
-				same = same && valuesEqual(row.Values[col], values[col], columnCollation(t, col))
 			}
 			if same {
-				return fmt.Errorf("unique constraint failed: %s.%s", t.Name, idx.Name)
+				wasIn, err := partialIndexIncludesRow(s, idx, old)
+				if err != nil {
+					return err
+				}
+				if wasIn {
+					continue
+				}
 			}
 		}
-		for _, row := range data.Pending {
-			if row.Deleted != 0 || row.RowID == self {
-				continue
-			}
-			oldIncluded, err := partialIndexIncludesRow(s, idx, row.Values)
-			if err != nil {
-				return err
-			}
-			if !oldIncluded {
-				continue
-			}
-			same := true
-			for _, col := range idx.Columns {
-				if values[col] == nil {
-					same = false
-					break
-				}
-				same = same && valuesEqual(row.Values[col], values[col], columnCollation(t, col))
-			}
-			if same {
-				return fmt.Errorf("unique constraint failed: %s.%s", t.Name, idx.Name)
-			}
+		if _, found, err := uniqueIndexConflict(s, t, data, idx, values, self); err != nil {
+			return err
+		} else if found {
+			return fmt.Errorf("unique constraint failed: %s.%s", t.Name, idx.Name)
 		}
 	}
 	if s.Pragmas.ForeignKeys {
@@ -5977,140 +6390,28 @@ func validateChecks(t *catalog.Table, values map[string]any) error {
 	return nil
 }
 
+// evalCheckExpression evaluates a CHECK constraint with the ordinary expression
+// evaluator, so every operator and function an expression can use works in a
+// CHECK too (IN, BETWEEN, LIKE, OR, NOT, CASE, length(), ...). The constraint
+// holds unless it evaluates to false; NULL passes, as in SQL.
 func evalCheckExpression(expr string, values map[string]any) (bool, error) {
-	expr = trimOuterParens(strings.TrimSpace(expr))
+	expr = strings.TrimSpace(expr)
 	if expr == "" {
 		return true, nil
 	}
-	for _, part := range splitCheckAND(expr) {
-		part = trimOuterParens(strings.TrimSpace(part))
-		ok, err := evalCheckTerm(part, values)
-		if err != nil || !ok {
-			return ok, err
-		}
+	parsed, giveBack, err := borrowExpr(expr)
+	if err != nil {
+		return false, fmt.Errorf("invalid check expression %q: %w", expr, err)
 	}
-	return true, nil
-}
-
-func evalCheckTerm(term string, values map[string]any) (bool, error) {
-	fields := strings.Fields(term)
-	if len(fields) == 4 && strings.EqualFold(fields[1], "is") && strings.EqualFold(fields[2], "not") && strings.EqualFold(fields[3], "null") {
-		return values[catalog.Normalize(strings.Trim(fields[0], `"'[]`))] != nil, nil
-	}
-	if len(fields) == 3 && strings.EqualFold(fields[1], "is") && strings.EqualFold(fields[2], "null") {
-		return values[catalog.Normalize(strings.Trim(fields[0], `"'[]`))] == nil, nil
-	}
-	for _, op := range []string{">=", "<=", "<>", "!=", "=", ">", "<"} {
-		if idx := strings.Index(term, op); idx >= 0 {
-			left, ok := checkOperandValue(strings.TrimSpace(term[:idx]), values)
-			if !ok {
-				return false, fmt.Errorf("unsupported check operand: %s", strings.TrimSpace(term[:idx]))
-			}
-			right, ok := checkOperandValue(strings.TrimSpace(term[idx+len(op):]), values)
-			if !ok {
-				return false, fmt.Errorf("unsupported check operand: %s", strings.TrimSpace(term[idx+len(op):]))
-			}
-			if left == nil || right == nil {
-				return true, nil
-			}
-			c, ok := compareValues(left, right, "BINARY")
-			if !ok {
-				return false, nil
-			}
-			switch op {
-			case "=":
-				return c == 0, nil
-			case "!=", "<>":
-				return c != 0, nil
-			case ">":
-				return c > 0, nil
-			case ">=":
-				return c >= 0, nil
-			case "<":
-				return c < 0, nil
-			case "<=":
-				return c <= 0, nil
-			}
-		}
-	}
-	v, ok := checkOperandValue(term, values)
-	if !ok {
-		return false, fmt.Errorf("unsupported check expression: %s", term)
+	defer giveBack()
+	v, err := evalExpr(parsed, values, &binder{})
+	if err != nil {
+		return false, err
 	}
 	if v == nil {
 		return true, nil
 	}
 	return truthy(v), nil
-}
-
-func checkOperandValue(raw string, values map[string]any) (any, bool) {
-	raw = trimOuterParens(strings.TrimSpace(raw))
-	if raw == "" {
-		return nil, false
-	}
-	name := catalog.Normalize(strings.Trim(raw, `"'[]`))
-	if v, ok := values[name]; ok && !isQuotedSQLString(raw) {
-		return v, true
-	}
-	return parseSimpleLiteral(raw)
-}
-
-func splitCheckAND(s string) []string {
-	var out []string
-	depth := 0
-	inQuote := rune(0)
-	last := 0
-	for i, r := range s {
-		if inQuote != 0 {
-			if r == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		switch r {
-		case '\'', '"':
-			inQuote = r
-		case '(':
-			depth++
-		case ')':
-			if depth > 0 {
-				depth--
-			}
-		}
-		if depth == 0 && i+5 <= len(s) && strings.EqualFold(s[i:i+5], " and ") {
-			out = append(out, s[last:i])
-			last = i + 5
-		}
-	}
-	out = append(out, s[last:])
-	return out
-}
-
-func trimOuterParens(s string) string {
-	for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-		depth := 0
-		wraps := true
-		for i, r := range s {
-			switch r {
-			case '(':
-				depth++
-			case ')':
-				depth--
-				if depth == 0 && i != len(s)-1 {
-					wraps = false
-				}
-			}
-		}
-		if !wraps {
-			return s
-		}
-		s = strings.TrimSpace(s[1 : len(s)-1])
-	}
-	return s
-}
-
-func isQuotedSQLString(raw string) bool {
-	return len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\''
 }
 
 func validateForeignKey(s *persistedState, fk catalog.ForeignKey, values map[string]any) error {
@@ -6173,16 +6474,15 @@ func primaryKeyColumns(t *catalog.Table) []string {
 	return cols
 }
 
+// integerPrimaryKeyColumn returns the INTEGER PRIMARY KEY column of t, if any.
+// It is computed on every call: a per-table cache written here raced when
+// concurrent readers shared a catalog entry, and the scan over a handful of
+// columns is cheaper than the synchronisation a safe cache would need.
 func integerPrimaryKeyColumn(t *catalog.Table) string {
 	if t == nil {
 		return ""
 	}
-	if t.PKCacheValid && t.PKCacheVers == t.SchemaVers && t.PKCacheCols == len(t.Columns) {
-		return t.PKCacheName
-	}
-	name := integerPrimaryKeyColumnUncached(t)
-	t.PKCacheName, t.PKCacheVers, t.PKCacheCols, t.PKCacheValid = name, t.SchemaVers, len(t.Columns), true
-	return name
+	return integerPrimaryKeyColumnUncached(t)
 }
 
 func integerPrimaryKeyColumnUncached(t *catalog.Table) string {
@@ -6785,9 +7085,6 @@ func evalExpr(expr ast.Expr, row map[string]any, b *binder) (any, error) {
 	case *ast.Param:
 		return b.paramNode(e)
 	case *ast.Ident:
-		if v, ok := triggerLookup("", e.Unquoted); ok {
-			return v, nil
-		}
 		if v, ok := row[catalog.Normalize(e.Unquoted)]; ok {
 			return v, nil
 		}
@@ -6806,7 +7103,7 @@ func evalExpr(expr ast.Expr, row map[string]any, b *binder) (any, error) {
 			parts = append(parts, catalog.Normalize(p.Unquoted))
 		}
 		if len(e.Parts) >= 2 {
-			if v, ok := triggerLookup(e.Parts[0].Unquoted, e.Parts[1].Unquoted); ok {
+			if v, ok := triggerLookup(b, e.Parts[0].Unquoted, e.Parts[1].Unquoted); ok {
 				return v, nil
 			}
 		}
@@ -7779,9 +8076,7 @@ func evalScalarSubquery(s *persistedState, e *ast.SubqueryExpr, outer map[string
 	if s == nil {
 		return nil, errors.New("subquery requires database state")
 	}
-	s.outerRows = append(s.outerRows, outer)
-	rows, err := execSelect(s, e.Subq, nil)
-	s.outerRows = s.outerRows[:len(s.outerRows)-1]
+	rows, err := s.runSubquery(e.Subq, outer, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -7796,9 +8091,7 @@ func evalExistsSubquery(s *persistedState, e *ast.ExistsExpr, outer map[string]a
 	if s == nil {
 		return nil, errors.New("subquery requires database state")
 	}
-	s.outerRows = append(s.outerRows, outer)
-	rows, err := execSelect(s, e.Subq, nil)
-	s.outerRows = s.outerRows[:len(s.outerRows)-1]
+	rows, err := s.runSubquery(e.Subq, outer, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -7854,9 +8147,7 @@ func evalInExprState(s *persistedState, e *ast.InExpr, row map[string]any, b *bi
 		if s == nil {
 			return nil, errors.New("subquery requires database state")
 		}
-		s.outerRows = append(s.outerRows, row)
-		rows, err := execSelect(s, e.Subq, b.args)
-		s.outerRows = s.outerRows[:len(s.outerRows)-1]
+		rows, err := s.runSubquery(e.Subq, row, b.args)
 		if err != nil {
 			return nil, err
 		}
@@ -8034,6 +8325,33 @@ func funcCallName(fn *ast.FuncCall) string {
 	return strings.ToLower(fn.Name.Parts[len(fn.Name.Parts)-1].Unquoted)
 }
 
+// resolveGroupAlias lets GROUP BY name a select-list alias (SQLite allows
+// it): an identifier that is not a column of the row but matches an output
+// column stands for that column's expression.
+func resolveGroupAlias(g ast.Expr, row map[string]any, cols []string, exprs []ast.Expr) ast.Expr {
+	// GROUP BY 2 means the second select-list column, not the constant 2.
+	if lit, ok := g.(*ast.Literal); ok && lit.Kind == lexer.INT {
+		if n, err := strconv.Atoi(string(lit.Raw)); err == nil && n >= 1 && n <= len(exprs) {
+			return exprs[n-1]
+		}
+		return g
+	}
+	id, ok := g.(*ast.Ident)
+	if !ok {
+		return g
+	}
+	name := catalog.Normalize(id.Unquoted)
+	if _, isCol := row[name]; isCol {
+		return g
+	}
+	for i, c := range cols {
+		if i < len(exprs) && catalog.Normalize(c) == name {
+			return exprs[i]
+		}
+	}
+	return g
+}
+
 func aggregateRows(s *persistedState, contexts []rowContext, st *ast.SelectStmt, cols []string, exprs, extra []ast.Expr, args []any) ([][]any, []string, [][]any, error) {
 	groups := map[string][]rowContext{}
 	order := []string{}
@@ -8050,6 +8368,7 @@ func aggregateRows(s *persistedState, contexts []rowContext, st *ast.SelectStmt,
 		if len(st.GroupBy) > 0 {
 			keyParts = keyParts[:0]
 			for _, g := range st.GroupBy {
+				g = resolveGroupAlias(g, row.Values, cols, exprs)
 				v, err := evalExprState(s, g, row.Values, &binder{args: args})
 				if err != nil {
 					return nil, nil, nil, err
@@ -8155,9 +8474,9 @@ func evalAggregateExpr(s *persistedState, expr ast.Expr, group []rowContext, arg
 			row = group[0].Values
 		}
 		calls := collectAggregateCalls(expr)
-		if len(calls) == 0 && len(group) == 0 {
-			return nil, nil
-		}
+		// With no rows (an aggregate query without GROUP BY over an empty
+		// input still yields one row) there is no row to read columns from, but
+		// the expression is still evaluated: count(*) + 1 is 1, not NULL.
 		bind := &binder{args: args, state: s}
 		if len(calls) > 0 {
 			bind.aggVals = make(map[*ast.FuncCall]any, len(calls))
@@ -8178,9 +8497,6 @@ func evalAggregateExpr(s *persistedState, expr ast.Expr, group []rowContext, arg
 		return nil, nil
 	}
 	if !isAggregateCall(fn) {
-		if len(group) == 0 {
-			return nil, nil
-		}
 		// A scalar function wrapping aggregates, e.g. round(avg(x), 2), must
 		// evaluate its arguments over the whole group first.
 		if hasAggregate(fn.Args) {
@@ -8195,8 +8511,13 @@ func evalAggregateExpr(s *persistedState, expr ast.Expr, group []rowContext, arg
 			return callScalarFunc(funcCallName(fn), vals)
 		}
 		// Scalar functions (including multi-argument min/max) evaluate against
-		// the group's first row, matching SQL's bare-column rules.
-		return evalFunc(fn, group[0].Values, &binder{args: args, state: s})
+		// the group's first row, matching SQL's bare-column rules. An empty
+		// group has no row: columns read as NULL, constants still evaluate.
+		var row map[string]any
+		if len(group) > 0 {
+			row = group[0].Values
+		}
+		return evalFunc(fn, row, &binder{args: args, state: s})
 	}
 	name := ""
 	if fn.Name != nil && len(fn.Name.Parts) > 0 {

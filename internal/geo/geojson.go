@@ -51,6 +51,9 @@ func (g *Geometry) Empty() bool { return g.Vertices == 0 }
 type Polygon struct {
 	Outer *Ring
 	Holes []*Ring
+	// seam is non-zero for the pieces of one polygon that was cut at the
+	// antimeridian; pieces of the same polygon share the value.
+	seam int
 }
 
 // Ring is a closed linear ring with a bounding box and a slab index that
@@ -178,7 +181,14 @@ func (g *Geometry) Contains(p Point) bool {
 	}
 	switch g.Type {
 	case TypePolygon, TypeMultiPolygon:
+		onSeam := math.Abs(p.Lon) == 180
+		if onSeam && containsOnSeam(g.Polys, p) {
+			return true
+		}
 		for _, pg := range g.Polys {
+			if onSeam && pg.seam != 0 {
+				continue // answered by containsOnSeam
+			}
 			if pg.Outer.Box.ContainsPoint(p) && pg.Contains(p) {
 				return true
 			}
@@ -302,11 +312,11 @@ func buildGeometry(rg *rawGeometry, depth int) (*Geometry, error) {
 		if len(rings) == 0 {
 			break // an empty Polygon
 		}
-		pg, err := newPolygon(rings)
+		pgs, err := newPolygons(rings)
 		if err != nil {
 			return nil, err
 		}
-		g.Polys = []*Polygon{pg}
+		g.Polys = pgs
 		g.Vertices = ringVertices(rings)
 	case TypeMultiPolygon:
 		sc.reset(rg.Coordinates)
@@ -318,11 +328,11 @@ func buildGeometry(rg *rawGeometry, depth int) (*Geometry, error) {
 			if len(rings) == 0 {
 				continue // an empty member polygon
 			}
-			pg, err := newPolygon(rings)
+			pgs, err := newPolygons(rings)
 			if err != nil {
 				return nil, err
 			}
-			g.Polys = append(g.Polys, pg)
+			g.Polys = append(g.Polys, pgs...)
 			g.Vertices += ringVertices(rings)
 		}
 	case TypeGeometryCollection:

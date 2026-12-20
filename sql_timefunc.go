@@ -481,16 +481,22 @@ func formatTimeInterval(deltaJD float64) string {
 
 // formatStrftime implements SQLite's strftime() format specifiers.
 func formatStrftime(format string, jd float64) string {
-	y, mo, d := jdToGregorian(jd)
-	h, mi, s := jdTimeOfDay(jd)
-	sec := int(math.Floor(s))
-	frac := s - float64(sec)
-	ms := int(math.Round(frac * 1000))
-	if ms >= 1000 {
-		ms = 999
-	}
+	// A Julian day is a float64 about 2.4 million days from zero, so it cannot
+	// tell 10:00:00 from 09:59:59.99996: truncating its time of day printed
+	// strftime('%H:%M:%S', 1773136800, 'unixepoch') as 09:59:59. Like datetime(),
+	// work in whole milliseconds, and derive every field from that one integer
+	// so the date, the clock and %s always agree.
+	totalMs := int64(math.Round(jdUnix(jd) * 1000))
+	tm := time.UnixMilli(totalMs).UTC()
+	y, mo, d := tm.Year(), int(tm.Month()), tm.Day()
+	h, mi, sec := tm.Hour(), tm.Minute(), tm.Second()
+	ms := tm.Nanosecond() / 1e6
 	doy := dayOfYear(y, mo, d)
-	wd := jdToWeekday(jd)
+	wd := int(tm.Weekday()) // Sunday = 0, as %w expects
+	unixSeconds := totalMs / 1000
+	if totalMs%1000 < 0 {
+		unixSeconds-- // floor, not truncation, before 1970
+	}
 
 	var b strings.Builder
 	for i := 0; i < len(format); i++ {
@@ -557,11 +563,19 @@ func formatStrftime(format string, jd float64) string {
 		case 'm':
 			b.WriteString(padNum(mo, 2))
 		case 's':
-			b.WriteString(strconv.FormatInt(int64(math.Floor(jdUnix(jd))), 10))
+			b.WriteString(strconv.FormatInt(unixSeconds, 10))
 		case 'w':
 			b.WriteString(strconv.Itoa(wd))
-		case 'W':
-			b.WriteString(padNum(weekOfYear(y, mo, d, wd), 2))
+		case 'W': // week of the year, Monday first; days before the first Monday are week 00
+			b.WriteString(padNum((doy-1+7-(wd+6)%7)/7, 2))
+		case 'U': // week of the year, Sunday first; days before the first Sunday are week 00
+			b.WriteString(padNum((doy-1+7-wd)/7, 2))
+		case 'u': // ISO weekday, Monday = 1 .. Sunday = 7
+			if wd == 0 {
+				b.WriteString("7")
+			} else {
+				b.WriteString(strconv.Itoa(wd))
+			}
 		case 'Y':
 			if pad == '-' {
 				b.WriteString(strconv.Itoa(y))
@@ -620,21 +634,6 @@ func dayOfYear(y, m, d int) int {
 		n += daysInMonth(y, i)
 	}
 	return n
-}
-
-func weekOfYear(y, m, d, wd int) int {
-	// Weeks begin on Sunday; the week containing Jan 1 is week 01.
-	doy := dayOfYear(y, m, d)
-	// weekday of Jan 1
-	jan1WD := (wd - ((doy - 1) % 7) + 7) % 7
-	offset := (doy + jan1WD - 1) / 7
-	if jan1WD > 0 {
-		// partial first week still counts as week 01
-		if doy <= 7-jan1WD {
-			return 1
-		}
-	}
-	return offset + 1
 }
 
 // isoWeek returns the ISO 8601 week-based year, week number and weekday.

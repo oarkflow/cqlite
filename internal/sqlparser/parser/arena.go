@@ -42,6 +42,12 @@ func (a *arena) alloc(n int) []byte {
 
 // reset releases all slabs and reinitialises the arena.
 // The first slab is retained to avoid re-allocation on the next parse.
+//
+// Retained memory is zeroed. Nodes are written into the slab through typed
+// pointers, so the compiler emits GC write barriers for those stores; while a
+// collection is marking, the barrier reads the value it is about to overwrite
+// as if it were a pointer. Stale text left over from an earlier parse would be
+// read that way and crash the runtime with "found bad pointer in Go heap".
 func (a *arena) reset() {
 	if len(a.slabs) > 0 {
 		best := a.slabs[0]
@@ -50,10 +56,24 @@ func (a *arena) reset() {
 				best = slab
 			}
 		}
+		if len(a.cur) > 0 && len(best) > 0 && &best[0] == &a.cur[0] {
+			clear(best[:a.off])
+		} else {
+			clear(best)
+		}
 		a.slabs[0] = best
 		a.slabs = a.slabs[:1]
 		a.cur = best
 		a.off = 0
+	}
+}
+
+// initSlab starts the arena with a first slab of the given size.
+func (a *arena) initSlab(size int) {
+	if a.cur == nil {
+		slab := make([]byte, size)
+		a.slabs = append(a.slabs, slab)
+		a.cur = slab
 	}
 }
 
@@ -102,4 +122,17 @@ func arenaAppend[T any](a *arena, s []T, v T) []T {
 	copy(ns, s)
 	ns[len(s)] = v
 	return ns
+}
+
+// arenaCopy returns a copy of b stored in the arena. Anything an arena node
+// points to must live in the arena (or in the source text): the arena is memory
+// the garbage collector does not scan, so a heap object referenced only from it
+// would be freed while the tree still uses it.
+func arenaCopy(a *arena, b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	dst := a.alloc(len(b))[:len(b)]
+	copy(dst, b)
+	return dst
 }

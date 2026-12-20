@@ -166,6 +166,12 @@ func (d *DB) emitChanges(oldState, newState persistedState, txid uint64) {
 }
 
 func diffStates(oldState, newState persistedState, txid uint64) []ChangeEvent {
+	return diffStatesOnly(oldState, newState, txid, nil)
+}
+
+// diffStatesOnly is diffStates restricted to the named (normalized) tables;
+// nil means every table.
+func diffStatesOnly(oldState, newState persistedState, txid uint64, only map[string]bool) []ChangeEvent {
 	tableSet := make(map[string]bool)
 	for name := range oldState.Tables {
 		tableSet[name] = true
@@ -181,7 +187,9 @@ func diffStates(oldState, newState persistedState, txid uint64) []ChangeEvent {
 	}
 	tables := make([]string, 0, len(tableSet))
 	for name := range tableSet {
-		tables = append(tables, name)
+		if only == nil || only[name] {
+			tables = append(tables, name)
+		}
 	}
 	sort.Strings(tables)
 

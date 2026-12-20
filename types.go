@@ -75,12 +75,33 @@ type Options struct {
 	QueryTimeout  time.Duration // default 0 = no timeout
 	// Authorizer, when set, gates every statement.
 	Authorizer Authorizer
+	// EnforcePolicies makes plain DB and Tx handles obey row-level security:
+	// a statement that mentions a table protected by a policy or mask (or the
+	// policy tables, change log or history of one) fails with
+	// ErrProtectedTable unless it comes through a Session or carries a Trusted
+	// context. Without it, DB handles are trusted and only Sessions enforce.
+	EnforcePolicies bool
+	// NonAtomicScripts runs multi-statement scripts statement by statement, as
+	// sqlite3_exec does: a failing statement leaves the earlier ones applied.
+	// By default a script of plain data statements is atomic, which costs a
+	// transaction per script.
+	NonAtomicScripts bool
 	// ArchiveDir, when set, receives a copy of each WAL segment before it
 	// is truncated at checkpoint, enabling point-in-time recovery.
 	ArchiveDir string
 }
 
 type TxOptions struct {
+	// Isolation is SnapshotIsolation (the default) or SerializableIsolation.
+	//
+	// Snapshot: a transaction sees the database as it was when it began, and
+	// commits unless another commit changed or deleted a row it also changed or
+	// deleted (first committer wins; ErrConflict, retry). Two transactions that
+	// each read something the other writes can both commit (write skew).
+	//
+	// Serializable: additionally, a transaction that writes commits only if
+	// nothing else committed since it began, so everything it read is still true.
+	// Retry on ErrConflict.
 	Isolation txn.Isolation
 	// ReadOnly makes the transaction reject writes. It reads a stable
 	// snapshot taken at Begin.

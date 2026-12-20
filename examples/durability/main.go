@@ -1,5 +1,21 @@
-// Durability and recovery: checkpoints, verified backups, restore, SQL
-// dump/load, point-in-time recovery and maintenance commands.
+// Durability and disaster recovery: a drill you can run.
+//
+// Scenario: someone runs DELETE without a WHERE clause on a Friday afternoon.
+// The database keeps a write-ahead log, takes verified backups, archives log
+// segments, and can rewind to any committed transaction, so the data comes
+// back. This walks through each safety net in order and ends with the
+// maintenance commands you would run on a schedule.
+//
+// Shows:    Checkpoint and WAL truncation, verified Backup / RestoreBackup,
+//
+//	point-in-time recovery from archived WAL, SQL dump and load,
+//	Analyze, Vacuum and IntegrityCheck.
+//
+// Run:      go run ./examples/durability
+// Expect:   the WAL shrinks to zero after a checkpoint, the table is empty
+//
+//	after the "accident", and 100 rows (then 101 at the chosen point in
+//	time) are recovered.
 package main
 
 import (

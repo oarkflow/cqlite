@@ -1,6 +1,20 @@
-// Extensibility and rich SQL: user-defined functions, prepared statements,
-// streaming queries, extended column types, upsert/RETURNING, generated
-// columns, JSON, full-text search and window functions.
+// Extensibility and rich SQL: teaching the database your own domain.
+//
+// Scenario: a catalogue service wants SQL to understand its own concepts: a
+// slugify() function for URLs, strongly typed columns (UUID, DECIMAL, BOOLEAN,
+// JSONB), columns computed from other columns, safe repeatable writes with
+// upsert and RETURNING, streaming large results row by row, full-text search
+// and window functions, all without leaving SQL.
+//
+// Shows:    RegisterFunction, prepared statements, QueryEach streaming, STRICT
+//
+//	tables with extended types, generated columns, upsert with
+//	RETURNING, JSON, FTS5, window functions and savepoints.
+//
+// Run:      go run ./examples/extensibility
+// Expect:   a section per feature ("== user-defined functions ==" and so on),
+//
+//	each printing the rows it produced.
 package main
 
 import (

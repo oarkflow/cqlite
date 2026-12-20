@@ -4,11 +4,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"github.com/oarkflow/cqlite/internal/btree"
 	"github.com/oarkflow/cqlite/internal/catalog"
 	"github.com/oarkflow/cqlite/internal/pager"
+	"github.com/oarkflow/cqlite/internal/sqlparser/ast"
 )
 
 type rowVersion struct {
@@ -41,23 +43,24 @@ func (a *positionArena) alloc(width int) []any {
 }
 
 type tableData struct {
-	Rows           []rowVersion           `json:"rows"`
-	Pending        []rowVersion           `json:"-"`
-	pendingCapHint int                    `json:"-"`
-	pendingRowID   map[int64]struct{}     `json:"-"`
-	pendingLast    int64                  `json:"-"`
-	pendingAsc     bool                   `json:"-"`
-	rowids         *btree.Tree            `json:"-"`
-	indexes        map[string]*btree.Tree `json:"-"`
-	positionArena  positionArena          `json:"-"`
-	baseRows       int                    `json:"-"`
-	deferRuntime   bool                   `json:"-"`
-	rowsShared     bool                   `json:"-"`
-	lazyRecords    []pager.Record         `json:"-"`
-	lazyPath       string                 `json:"-"`
-	lazyPageSize   int                    `json:"-"`
-	lazyOpts       pager.Options          `json:"-"`
-	lazyCount      int                    `json:"-"`
+	Rows           []rowVersion                `json:"rows"`
+	Pending        []rowVersion                `json:"-"`
+	pendingCapHint int                         `json:"-"`
+	pendingRowID   map[int64]struct{}          `json:"-"`
+	pendingLast    int64                       `json:"-"`
+	pendingAsc     bool                        `json:"-"`
+	rowids         *btree.Tree                 `json:"-"`
+	indexes        map[string]*btree.Tree      `json:"-"`
+	positionArena  positionArena               `json:"-"`
+	baseRows       int                         `json:"-"`
+	deferRuntime   bool                        `json:"-"`
+	rowsShared     bool                        `json:"-"`
+	lazyRecords    []pager.Record              `json:"-"`
+	lazyPath       string                      `json:"-"`
+	lazyPageSize   int                         `json:"-"`
+	lazyOpts       pager.Options               `json:"-"`
+	lazyCount      int                         `json:"-"`
+	pendIdx        map[string]*pendingKeyIndex `json:"-"`
 }
 
 type persistedState struct {
@@ -71,6 +74,19 @@ type persistedState struct {
 	// map stays private to one statement and is never serialized.
 	ctes map[string]*cteMaterial
 
+	// trig holds the OLD/NEW bindings of the trigger program running on this
+	// state. A write holds the database lock for its whole execution (and a
+	// transaction's writes state is private), so no reader can copy the state
+	// while bindings are installed. Never serialized.
+	trig map[string]map[string]any
+
+	// cteBudget bounds the rows the recursive CTE named cteBudgetName may
+	// produce while an outer LIMIT is being satisfied; cteTruncated reports that
+	// the budget cut it short. Never serialized.
+	cteBudget     int
+	cteBudgetName string
+	cteTruncated  bool
+
 	// compositeRead is set only on an ephemeral state assembled for a SELECT
 	// spanning multiple attached databases. It disables single-database fast
 	// plans and makes table lookup honor schema-qualified names.
@@ -79,6 +95,10 @@ type persistedState struct {
 	// outerRows is the correlated-subquery scope stack: each entry is the
 	// outer query row visible inside a subquery. Never serialized.
 	outerRows []map[string]any
+
+	// subq caches uncorrelated subquery results for the running statement
+	// (see subquery_cache.go). Never serialized.
+	subq map[*ast.SelectStmt]*subqEntry
 
 	// stmtArgs holds the bind arguments of the statement being executed so
 	// nested SELECTs (derived tables, IN/EXISTS subqueries) can resolve their
@@ -450,6 +470,42 @@ func (s *persistedState) materializePending() {
 	}
 }
 
+// pendingKeyIndex maps index keys to positions in tableData.Pending so a
+// uniqueness check against staged inserts is a lookup, not a scan. It is built
+// incrementally (Pending only grows between materializations) and discarded
+// when the slice is replaced or shrinks.
+type pendingKeyIndex struct {
+	built int
+	base  *rowVersion
+	keys  map[string][]int
+}
+
+// pendingMatches returns the positions in Pending whose index key is key. The
+// caller must still verify each row: it may have been deleted since.
+func (t *tableData) pendingMatches(schema *catalog.Table, idx catalog.Index, key string) []int {
+	// Keys here are equalityKey, not the btree's: pending rows are matched the
+	// way valuesEqual would match them.
+	if len(t.Pending) == 0 {
+		return nil
+	}
+	if t.pendIdx == nil {
+		t.pendIdx = map[string]*pendingKeyIndex{}
+	}
+	pi := t.pendIdx[idx.Name]
+	if pi == nil || pi.base != &t.Pending[0] || pi.built > len(t.Pending) {
+		pi = &pendingKeyIndex{keys: map[string][]int{}}
+		t.pendIdx[idx.Name] = pi
+	}
+	for ; pi.built < len(t.Pending); pi.built++ {
+		row := t.Pending[pi.built]
+		row.ensureValues(schema)
+		k := equalityKey(schema, idx.Columns, row.Values)
+		pi.keys[k] = append(pi.keys[k], pi.built)
+	}
+	pi.base = &t.Pending[0]
+	return pi.keys[key]
+}
+
 func (t *tableData) stageRow(schema *catalog.Table, row rowVersion) int {
 	if t.deferRuntime {
 		if len(t.Pending) == 0 && cap(t.Pending) == 0 && t.pendingCapHint > 0 {
@@ -478,6 +534,7 @@ func (t *tableData) materializePending(schema *catalog.Table) {
 	start := len(t.Rows)
 	t.Rows = append(t.Rows, t.Pending...)
 	t.Pending = nil
+	t.pendIdx = nil
 	t.pendingRowID = nil
 	t.pendingLast = 0
 	t.pendingAsc = false
@@ -540,7 +597,8 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 	// state's slice (transaction snapshot), and copyRow relies on the flag
 	// to copy-on-write. Clearing it here leaked uncommitted updates into
 	// the source state and made delta-WAL diffs miss changes.
-	for _, idx := range schema.Indexes {
+	idxs := runtimeIndexes(schema)
+	for _, idx := range idxs {
 		if len(idx.Columns) > 0 {
 			t.indexes[idx.Name] = btree.New()
 		}
@@ -553,7 +611,7 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 		if row.Deleted != 0 {
 			continue
 		}
-		for _, idx := range schema.Indexes {
+		for _, idx := range idxs {
 			if len(idx.Columns) == 0 {
 				continue
 			}
@@ -651,12 +709,112 @@ func (t *tableData) addRuntime(schema *catalog.Table, pos int) {
 	if row.Deleted != 0 {
 		return
 	}
-	for _, idx := range schema.Indexes {
+	for _, idx := range runtimeIndexes(schema) {
 		if len(idx.Columns) == 0 {
 			continue
 		}
 		t.addIndexPosition(idx, pos)
 	}
+}
+
+// uniqueColumnPrefix names the runtime-only indexes that back column-level
+// UNIQUE and non-rowid single-column PRIMARY KEY constraints. They are never
+// stored in the catalog; they are built and maintained with the real indexes
+// so a uniqueness check is a lookup instead of a scan of every row.
+const uniqueColumnPrefix = "\x00uq:"
+
+// valueEqualityKey is a string that is equal for two values exactly when the
+// engine's own comparison (valuesEqual) calls them equal under collation. That
+// comparison is looser than the stored representation: numbers compare as
+// float64 whatever their type, text that parses as a number compares as that
+// number ('1' = '1.0' = 1), and NOCASE / RTRIM fold text. Anything keyed by
+// this function can therefore stand in for a scan with valuesEqual.
+func valueEqualityKey(collation string, v any) string {
+	if f, ok := asFloat(v); ok {
+		if f == 0 {
+			f = 0 // -0 == 0
+		}
+		return "n:" + strconv.FormatFloat(f, 'g', -1, 64)
+	}
+	switch x := v.(type) {
+	case nil:
+		return "z:"
+	case string:
+		switch strings.ToUpper(collation) {
+		case "NOCASE":
+			x = strings.ToLower(x)
+		case "RTRIM":
+			x = strings.TrimRight(x, " ")
+		}
+		return "s:" + x
+	case []byte:
+		return "x:" + string(x)
+	}
+	return "o:" + fmt.Sprintf("%#v", v)
+}
+
+// equalityKey is valueEqualityKey over several columns.
+func equalityKey(t *catalog.Table, cols []string, values map[string]any) string {
+	if len(cols) == 1 {
+		return valueEqualityKey(columnCollation(t, cols[0]), values[cols[0]])
+	}
+	parts := make([]string, len(cols))
+	for i, c := range cols {
+		parts[i] = valueEqualityKey(columnCollation(t, c), values[c])
+	}
+	return strings.Join(parts, "\x00")
+}
+
+// uniqueColumnIndex describes the runtime index for a column's uniqueness
+// constraint. Its keys are valueEqualityKey, so a lookup finds exactly the rows
+// a scan with valuesEqual would, for any collation and column type. The one
+// column that gets none is an INTEGER PRIMARY KEY, which is the rowid.
+func uniqueColumnIndex(t *catalog.Table, col catalog.Column) (catalog.Index, bool) {
+	if t == nil || !(col.Unique || isSingleColumnPrimaryKey(t, col.Name)) {
+		return catalog.Index{}, false
+	}
+	if !t.WithoutRowID && col.Name == integerPrimaryKeyColumn(t) {
+		return catalog.Index{}, false // the rowid is its own index
+	}
+	// Expression carries the collation for indexRuntimeKey; these indexes are
+	// never stored in the catalog, so it is not mistaken for an expression index.
+	return catalog.Index{Name: uniqueColumnPrefix + col.Name, Columns: []string{col.Name}, Unique: true, Expression: col.Collation}, true
+}
+
+// uniqueIndexPrefix names the runtime-only twin of a declared UNIQUE index. The
+// declared index's own btree keys values by exact type, which is not how the
+// engine compares them ('1' = '1.0', NOCASE folds case); the twin is keyed by
+// valueEqualityKey, so a lookup finds exactly the rows a scan would.
+const uniqueIndexPrefix = "\x00ux:"
+
+func uniqueIndexShadow(t *catalog.Table, idx catalog.Index) (catalog.Index, bool) {
+	if !idx.Unique || len(idx.Columns) == 0 || idx.Expression != "" {
+		return catalog.Index{}, false
+	}
+	colls := make([]string, len(idx.Columns))
+	for i, c := range idx.Columns {
+		colls[i] = strings.ToUpper(columnCollation(t, c))
+	}
+	return catalog.Index{Name: uniqueIndexPrefix + idx.Name, Columns: idx.Columns, Unique: true, Expression: strings.Join(colls, ",")}, true
+}
+
+// runtimeIndexes is the table's declared indexes plus the runtime-only ones.
+func runtimeIndexes(t *catalog.Table) []catalog.Index {
+	var extra []catalog.Index
+	for _, c := range t.Columns {
+		if ix, ok := uniqueColumnIndex(t, c); ok {
+			extra = append(extra, ix)
+		}
+	}
+	for _, ix := range t.Indexes {
+		if sh, ok := uniqueIndexShadow(t, ix); ok {
+			extra = append(extra, sh)
+		}
+	}
+	if len(extra) == 0 {
+		return t.Indexes
+	}
+	return append(append(make([]catalog.Index, 0, len(t.Indexes)+len(extra)), t.Indexes...), extra...)
 }
 
 func (t *tableData) addRowIDPosition(rowid int64, pos int) {
@@ -797,6 +955,22 @@ func (t *tableData) eachRangeIndexPosition(indexName string, start, end []byte, 
 }
 
 func indexRuntimeKey(idx catalog.Index, values map[string]any) string {
+	if strings.HasPrefix(idx.Name, uniqueColumnPrefix) && len(idx.Columns) == 1 {
+		return valueEqualityKey(idx.Expression, values[idx.Columns[0]])
+	}
+	if strings.HasPrefix(idx.Name, uniqueIndexPrefix) {
+		// Expression holds one collation per column, comma separated.
+		colls := strings.Split(idx.Expression, ",")
+		parts := make([]string, len(idx.Columns))
+		for i, c := range idx.Columns {
+			coll := ""
+			if i < len(colls) {
+				coll = colls[i]
+			}
+			parts[i] = valueEqualityKey(coll, values[c])
+		}
+		return strings.Join(parts, "\x00")
+	}
 	if len(idx.Columns) == 1 {
 		return runtimeValueKey(values[idx.Columns[0]])
 	}

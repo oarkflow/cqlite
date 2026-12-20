@@ -56,6 +56,33 @@ and `sqlite_version()` returns the cQlite version.
 
 Modern additions:
 
+- **Replication**: `cluster.Open` replicates a database across nodes with Raft
+  (`cluster/raft` is a standalone, dependency-free implementation): a node can
+  crash and nothing acknowledged is lost. See `examples/cluster`.
+
+- **Change log, events and workflows**: `EnableChangeLog` (durable, resumable
+  consumers), declarative events with `EmitOn` (row changes become events in
+  the same transaction, with `dirty` columns for updates), `Tx.Emit` for
+  non-row events, consumer groups, dead letters, signed webhooks, `ScheduleJob`, durable `RegisterWorkflow`.
+- **Security**: `CreatePolicy` / `CreateMask` / `db.Session(...)` for
+  row-level security and masking.
+- **Time and branches**: `EnableHistory` + `QueryAsOf`, `CreateBranch` /
+  `Diff` / `Merge` (column-level three-way, `MergeRows` for whole-row,
+  `MergeWith(MergeOptions{ApplySchema: true})` to promote schema changes too). Branches
+  can be long-lived environments (demo, QA, month-end snapshot) or expire:
+  `CreateBranchWithOptions` with a TTL, `ExpireBranches`, `RunBranchJanitor`.
+- **Views and sync**: `CreateMaterializedView`, incremental
+  `CreateAggregateView`, `Sync` / `Replicate` for local-first apps.
+- **Search**: `hybrid_score`, `text_score`, `similarity`, `fuzzy_match`,
+  `time_bucket`; index advisor; result cache.
+  Runnable examples of all of these are in `examples/` (`http_modern` shows
+  them over HTTP; run `cqlited --admin-token ...` to enable `/admin`).
+
+- **Live queries**: `d.Live(ctx, "SELECT ... WHERE status = ?", db.LiveOptions{}, "pending")`
+  delivers a snapshot, then `added` / `updated` / `removed` events as commits
+  change the result (joins and aggregates included); `POST /subscribe` streams
+  them as server-sent events. See `examples/live`.
+
 - `uuid()`, `uuid_valid()`, exact `decimal_add/sub/mul/div/cmp` (TEXT out,
   no float error), `sha256_hex()`, `mask_email()`, `mask_phone()`
 - Vectors stored as JSON arrays: `vector_distance_cosine/l2/dot()`,

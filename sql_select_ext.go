@@ -32,9 +32,11 @@ func init() { recursiveCTELimit.Store(defaultRecursiveCTELimit) }
 
 // SetMaxRecursiveCTERows sets the process-wide cap on rows a single WITH
 // RECURSIVE may produce before the statement fails (default 1,000,000). A
-// recursive CTE is materialised eagerly, so a definition that only stops
-// because an outer LIMIT is reached needs either a termination condition in the
-// CTE or a cap that fits the intended output. n <= 0 restores the default.
+// recursive CTE is materialised, so a definition that only stops because an
+// outer query is shaped beyond a plain LIMIT (ORDER BY, aggregates, joins) needs
+// either a termination condition in the
+// CTE or a cap that fits the intended output. A plain outer LIMIT bounds the
+// CTE by itself (see execWithBudget). n <= 0 restores the default.
 func SetMaxRecursiveCTERows(n int) {
 	if n <= 0 {
 		n = defaultRecursiveCTELimit
@@ -47,18 +49,11 @@ func SetMaxRecursiveCTERows(n int) {
 // execute normally.
 func execSelectExt(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, bool, error) {
 	if st.With != nil {
-		restore, err := materializeCTEs(s, st.With, args)
-		if err != nil {
-			return nil, true, err
-		}
-		defer restore()
-		body := shallowSelect(st)
-		body.With = nil
-		if body.SetOp != nil {
-			rows, err := execCompoundSelect(s, body, args)
+		if name, need, ok := lazyRecursiveDemand(s, st, args); ok {
+			rows, err := execWithBudget(s, st, args, name, need)
 			return rows, true, err
 		}
-		rows, err := execSelect(s, body, args)
+		rows, err := execWithBody(s, st, args)
 		return rows, true, err
 	}
 	if st.SetOp != nil {
@@ -66,6 +61,118 @@ func execSelectExt(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, bo
 		return rows, true, err
 	}
 	return nil, false, nil
+}
+
+// execWithBody materialises the CTEs of st and runs its body.
+func execWithBody(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error) {
+	restore, err := materializeCTEs(s, st.With, args)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
+	body := shallowSelect(st)
+	body.With = nil
+	if body.SetOp != nil {
+		return execCompoundSelect(s, body, args)
+	}
+	return execSelect(s, body, args)
+}
+
+// Lazy recursive CTEs.
+//
+// A recursive CTE is materialised, so `WITH RECURSIVE r(n) AS (SELECT 1 UNION
+// ALL SELECT n+1 FROM r) SELECT n FROM r LIMIT 10` has no end of its own. When
+// the outer query is a plain read of that CTE (one source, no ORDER BY,
+// aggregate, DISTINCT or join), its first rows depend only on a prefix of the
+// CTE, so the CTE is generated under a row budget and the budget grows until
+// the outer query has its LIMIT rows or the CTE ends by itself.
+
+// lazyRecursiveDemand reports the recursive CTE an outer LIMIT can bound and
+// how many output rows the outer query wants.
+func lazyRecursiveDemand(s *persistedState, st *ast.SelectStmt, args []any) (name string, need int, ok bool) {
+	if st.With == nil || !st.With.Recursive || st.Limit == nil || st.Limit.Count == nil || st.SetOp != nil ||
+		st.Distinct || len(st.DistinctOn) > 0 || len(st.GroupBy) > 0 || st.Having != nil ||
+		len(st.OrderBy) > 0 || len(st.Windows) > 0 || len(st.From) != 1 {
+		return "", 0, false
+	}
+	simple, isSimple := st.From[0].(*ast.SimpleTable)
+	if !isSimple {
+		return "", 0, false
+	}
+	name = catalog.Normalize(qname(simple.Name))
+	recursive := false
+	for i := range st.With.CTEs {
+		c := &st.With.CTEs[i]
+		if c.Name != nil && catalog.Normalize(c.Name.Unquoted) == name && c.Subq != nil && c.Subq.SetOp != nil &&
+			c.Subq.SetOp.Right != nil && c.Subq.SetOp.Right.Limit == nil && cteReferences(c.Subq.SetOp.Right, name) {
+			recursive = true
+		}
+	}
+	if !recursive {
+		return "", 0, false
+	}
+	unsafe := false
+	check := func(e ast.Expr) {
+		switch x := e.(type) {
+		case *ast.SubqueryExpr, *ast.ExistsExpr, *ast.SelectStmt:
+			unsafe = true
+		case *ast.InExpr:
+			if x.Subq != nil {
+				unsafe = true
+			}
+		case *ast.FuncCall:
+			if x.Over != nil || isAggregateCall(x) {
+				unsafe = true
+			}
+		}
+	}
+	for _, c := range st.Columns {
+		if c.Expr != nil {
+			walkExprNodes(c.Expr, check)
+		}
+	}
+	walkExprNodes(st.Where, check)
+	if unsafe {
+		return "", 0, false
+	}
+	v, err := evalExpr(st.Limit.Count, nil, &binder{args: args, state: s})
+	if err != nil {
+		return "", 0, false
+	}
+	n, isInt := asInt(v)
+	if !isInt || n < 0 || n > 1<<40 {
+		return "", 0, false
+	}
+	return name, int(n), true
+}
+
+func execWithBudget(s *persistedState, st *ast.SelectStmt, args []any, name string, need int) (*Rows, error) {
+	limit := int(recursiveCTELimit.Load())
+	budget := maxInt(256, need*4)
+	prevName, prevBudget, prevTrunc := s.cteBudgetName, s.cteBudget, s.cteTruncated
+	defer func() { s.cteBudgetName, s.cteBudget, s.cteTruncated = prevName, prevBudget, prevTrunc }()
+	for {
+		if budget > limit {
+			budget = limit
+		}
+		s.cteBudgetName, s.cteBudget, s.cteTruncated = name, budget, false
+		rows, err := execWithBody(s, st, args)
+		truncated := s.cteTruncated
+		if err != nil {
+			return nil, err
+		}
+		if !truncated || len(expandRows(rows)) >= need {
+			return rows, nil
+		}
+		if budget >= limit {
+			break
+		}
+		budget *= 8
+	}
+	// The outer query is still short of rows at the global cap: run unbudgeted
+	// so the usual "exceeded N rows" error explains it.
+	s.cteBudgetName, s.cteBudget, s.cteTruncated = "", 0, false
+	return execWithBody(s, st, args)
 }
 
 // expandRows materializes a *Rows into a row slice regardless of whether it is
@@ -642,7 +749,20 @@ func materializeRecursiveCTE(s *persistedState, scope map[string]*cteMaterial, n
 	if len(result.rows) == 0 {
 		return result, nil
 	}
-	capped := func() bool { return rowCap >= 0 && len(result.rows) >= rowCap }
+	budgeted := false
+	if rowCap < 0 && s.cteBudget > 0 && catalog.Normalize(name) == s.cteBudgetName {
+		// The outer query only needs a prefix of this CTE (see execWithBudget).
+		rowCap, budgeted = s.cteBudget, true
+	}
+	capped := func() bool {
+		if rowCap >= 0 && len(result.rows) >= rowCap {
+			if budgeted {
+				s.cteTruncated = true
+			}
+			return true
+		}
+		return false
+	}
 	defer func() {
 		if rowCap >= 0 && len(result.rows) > rowCap {
 			result.rows = result.rows[:rowCap]

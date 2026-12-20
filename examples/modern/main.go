@@ -1,4 +1,20 @@
-// Modern cQlite features: encryption, vectors, geo, CDC, audit, backup.
+// A one-screen tour of the newer features.
+//
+// Scenario: a small knowledge-base app that wants everything at once: the file
+// is encrypted and compressed, writes are announced to a change feed, a custom
+// audit log records activity, documents have embeddings for similarity search
+// and coordinates for "near me" queries, and a verified backup is taken at the
+// end. Each is a line or two; the dedicated examples go deeper.
+//
+// Shows:    encryption and compression at rest, CDC, UUID / DECIMAL / masking
+//
+//	functions, distance units, vector and geo indexes, backup and the
+//	integrity check, Stats.
+//
+// Run:      go run ./examples/modern
+// Expect:   change-feed lines, query results for each feature, "integrity
+//
+//	problems: []" and a summary of the database.
 package main
 
 import (
@@ -119,7 +135,8 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Println("integrity problems:", problems)
-	fmt.Println("stats:", d.Stats())
+	st := d.Stats()
+	fmt.Printf("stats: %d tables, %d rows, %d transactions, encrypted=%v, page size %d\n", st.Tables, st.Rows, st.Transactions, st.Encrypted, st.PageSize)
 }
 
 func mustQuery(ctx context.Context, d *db.DB, sql string) *db.Rows {

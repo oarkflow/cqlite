@@ -30,24 +30,24 @@ func (g *Geometry) distanceInto(p Point, best *float64) {
 		}
 	}
 	for _, line := range g.Lines {
-		polylineDistance(p, line, best)
+		polylineDistance(p, line, best, false)
+	}
+	if len(g.Polys) > 0 && g.Contains(p) {
+		*best = 0
+		return
 	}
 	for _, pg := range g.Polys {
 		if *best == 0 {
 			return
 		}
-		if pg.Contains(p) {
-			*best = 0
-			return
-		}
 		// Outside the area (or inside a hole): distance to the nearest ring
 		// edge. Rings whose box is already farther than the best are skipped.
 		if pg.Outer.Box.minDistMeters(p)*0.9 <= *best {
-			polylineDistance(p, pg.Outer.Pts, best)
+			polylineDistance(p, pg.Outer.Pts, best, pg.seam != 0)
 		}
 		for _, h := range pg.Holes {
 			if h.Box.minDistMeters(p)*0.9 <= *best {
-				polylineDistance(p, h.Pts, best)
+				polylineDistance(p, h.Pts, best, pg.seam != 0)
 			}
 		}
 	}
@@ -69,7 +69,14 @@ func wrapLon(d float64) float64 {
 }
 
 // polylineDistance lowers *best to the distance from p to the polyline pts.
-func polylineDistance(p Point, pts []Point, best *float64) {
+//
+// Edges are straight in longitude/latitude, as RFC 7946 defines them (and as
+// Contains treats them). A planar pass in a frame centred on p finds a
+// candidate quickly; because that frame is only approximate at high latitudes
+// and for long edges, every edge that could still beat the candidate is then
+// refined on the sphere, so the result is exact to numerical precision
+// everywhere, including near the poles and across the antimeridian.
+func polylineDistance(p Point, pts []Point, best *float64, skipSeam bool) {
 	if len(pts) == 0 {
 		return
 	}
@@ -79,33 +86,138 @@ func polylineDistance(p Point, pts []Point, best *float64) {
 		}
 		return
 	}
-	// Planar frame centred on p, longitude scaled by cos(latitude).
-	cosLat := math.Cos(p.Lat * math.Pi / 180)
+	cosLat, sinLat := math.Cos(p.Lat*math.Pi/180), math.Sin(p.Lat*math.Pi/180)
+	// Pass 1: planar distance to every edge, in a frame centred on p. It seeds
+	// *best with a true (haversine) upper bound and finds the smallest planar
+	// squared distance.
 	bestSq := math.Inf(1)
 	var bestPt Point
 	for i := 0; i < len(pts)-1; i++ {
 		a, b := pts[i], pts[i+1]
-		ax, ay := wrapLon(a.Lon-p.Lon)*cosLat, a.Lat-p.Lat
-		bx, by := wrapLon(b.Lon-p.Lon)*cosLat, b.Lat-p.Lat
-		dx, dy := bx-ax, by-ay
-		t := 0.0
-		if l2 := dx*dx + dy*dy; l2 > 0 {
-			t = -(ax*dx + ay*dy) / l2
-			if t < 0 {
-				t = 0
-			} else if t > 1 {
-				t = 1
-			}
+		if skipSeam && isSeamEdge(a, b) {
+			continue
 		}
-		cx, cy := ax+t*dx, ay+t*dy
-		if sq := cx*cx + cy*cy; sq < bestSq {
+		sq, t := planarEdge(p, a, b, cosLat, sinLat)
+		if sq < bestSq {
 			bestSq = sq
-			bestPt = Point{Lat: a.Lat + t*(b.Lat-a.Lat), Lon: a.Lon + t*(b.Lon-a.Lon)}
+			bestPt = Point{Lat: a.Lat + t*(b.Lat-a.Lat), Lon: a.Lon + t*wrapLon(b.Lon-a.Lon)}
 		}
+	}
+	if math.IsInf(bestSq, 1) {
+		return
 	}
 	if d := HaversineMeters(p, bestPt); d < *best {
 		*best = d
 	}
+	// Pass 2: refine on the sphere only the edges that can still win. The
+	// planar frame is accurate for short edges away from the poles, so an edge
+	// whose planar distance is clearly worse than the best cannot beat it;
+	// near the poles or for long edges the frame says little, so all of those
+	// are refined.
+	nearPole := math.Abs(p.Lat) > 60
+	for i := 0; i < len(pts)-1; i++ {
+		a, b := pts[i], pts[i+1]
+		if skipSeam && isSeamEdge(a, b) {
+			continue
+		}
+		sq, t0 := planarEdge(p, a, b, cosLat, sinLat)
+		short := !nearPole && math.Abs(wrapLon(b.Lon-a.Lon)) < 3 && math.Abs(b.Lat-a.Lat) < 3
+		if short && sq > bestSq*1.006+1e-12 { // 0.6% on the squared distance = 0.3% on the distance
+			continue
+		}
+		var d float64
+		if short {
+			d = refineSegment(p, a, b, t0)
+		} else {
+			d = segmentDistanceMeters(p, a, b)
+		}
+		if d < *best {
+			*best = d
+		}
+	}
+}
+
+// planarEdge returns the squared planar distance (degrees, longitude scaled by
+// cos latitude) from p to the segment a-b and the parameter of the nearest point.
+//
+// Longitude is scaled by cos of the latitude midway between p and the edge
+// (a second-order expansion around p), which keeps the frame accurate for edges
+// at a different latitude than p.
+func planarEdge(p, a, b Point, cosLat, sinLat float64) (sq, t float64) {
+	dLon := wrapLon(b.Lon - a.Lon)
+	dl := ((a.Lat+b.Lat)/2 - p.Lat) / 2 * (math.Pi / 180)
+	cl := cosLat - sinLat*dl - 0.5*cosLat*dl*dl
+	ax, ay := wrapLon(a.Lon-p.Lon)*cl, a.Lat-p.Lat
+	dx, dy := dLon*cl, b.Lat-a.Lat
+	if l2 := dx*dx + dy*dy; l2 > 0 {
+		t = -(ax*dx + ay*dy) / l2
+		if t < 0 {
+			t = 0
+		} else if t > 1 {
+			t = 1
+		}
+	}
+	cx, cy := ax+t*dx, ay+t*dy
+	return cx*cx + cy*cy, t
+}
+
+// refineSegment minimises the haversine distance on a short segment in a
+// narrow bracket around the planar solution t0 (golden section, ~14 steps).
+func refineSegment(p, a, b Point, t0 float64) float64 {
+	dLat, dLon := b.Lat-a.Lat, wrapLon(b.Lon-a.Lon)
+	at := func(t float64) float64 {
+		return HaversineMeters(p, Point{Lat: a.Lat + t*dLat, Lon: a.Lon + t*dLon})
+	}
+	lo, hi := math.Max(0, t0-0.25), math.Min(1, t0+0.25)
+	const phi = 0.6180339887498949
+	x1, x2 := hi-phi*(hi-lo), lo+phi*(hi-lo)
+	f1, f2 := at(x1), at(x2)
+	for it := 0; it < 14; it++ {
+		if f1 < f2 {
+			hi, x2, f2 = x2, x1, f1
+			x1 = hi - phi*(hi-lo)
+			f1 = at(x1)
+		} else {
+			lo, x1, f1 = x1, x2, f2
+			x2 = lo + phi*(hi-lo)
+			f2 = at(x2)
+		}
+	}
+	// The ends of the bracket are candidates too (the minimum may sit on a vertex).
+	return math.Min(math.Min(f1, f2), math.Min(at(math.Max(0, t0-0.25)), at(math.Min(1, t0+0.25))))
+}
+
+// segmentDistanceMeters minimises the haversine distance from p along the
+// lon/lat-linear segment a-b: a coarse scan locates the basin and a golden
+// section search refines it.
+func segmentDistanceMeters(p, a, b Point) float64 {
+	dLat, dLon := b.Lat-a.Lat, wrapLon(b.Lon-a.Lon)
+	at := func(t float64) float64 {
+		return HaversineMeters(p, Point{Lat: a.Lat + t*dLat, Lon: a.Lon + t*dLon})
+	}
+	const n = 16
+	bi, bd := 0, math.Inf(1)
+	for i := 0; i <= n; i++ {
+		if d := at(float64(i) / n); d < bd {
+			bi, bd = i, d
+		}
+	}
+	lo, hi := math.Max(0, float64(bi-1)/n), math.Min(1, float64(bi+1)/n)
+	const phi = 0.6180339887498949
+	x1, x2 := hi-phi*(hi-lo), lo+phi*(hi-lo)
+	f1, f2 := at(x1), at(x2)
+	for it := 0; it < 40; it++ {
+		if f1 < f2 {
+			hi, x2, f2 = x2, x1, f1
+			x1 = hi - phi*(hi-lo)
+			f1 = at(x1)
+		} else {
+			lo, x1, f1 = x1, x2, f2
+			x2 = lo + phi*(hi-lo)
+			f2 = at(x2)
+		}
+	}
+	return math.Min(bd, math.Min(f1, f2))
 }
 
 // ---- relations between geometries ------------------------------------------
@@ -421,4 +533,10 @@ func RadiusBox(p Point, radius float64) BBox {
 		}
 	}
 	return b
+}
+
+// isSeamEdge reports an edge lying on the antimeridian: the cut that splitting
+// a polygon there introduces. It is not part of the real boundary.
+func isSeamEdge(a, b Point) bool {
+	return a.Lon == b.Lon && math.Abs(a.Lon) == 180
 }

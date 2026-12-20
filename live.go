@@ -1,0 +1,747 @@
+package cqlite
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/oarkflow/cqlite/internal/catalog"
+	sqlparser "github.com/oarkflow/cqlite/internal/sqlparser"
+	"github.com/oarkflow/cqlite/internal/sqlparser/ast"
+	"github.com/oarkflow/cqlite/internal/sqlparser/lexer"
+)
+
+// Live queries.
+//
+// A live query is an ordinary SELECT that stays open: it delivers the current
+// result as a snapshot and then a stream of added / updated / removed events
+// whenever a committed change alters the result.
+//
+//	lq, _ := db.Live(ctx, `SELECT id, total FROM orders WHERE status = ?`, LiveOptions{}, "pending")
+//	defer lq.Close()
+//	for ev := range lq.Events() {
+//		switch ev.Type { case LiveSnapshot: ...; case LiveAdded: ...; }
+//	}
+//
+// How it works. Commits already produce change events (CDC). A live query
+// listens to them, ignores commits that touch no table the query mentions, and
+// otherwise re-runs the query against the committed state and diffs the result
+// with the previous one. That makes joins, aggregates, ORDER BY / LIMIT and
+// subqueries work with no special cases; the cost is one query execution per
+// relevant commit batch (events of a burst of commits are coalesced), so it
+// suits result sets of up to thousands of rows, not million-row scans.
+//
+// Rows are matched across evaluations by key: LiveOptions.Key if given, else a
+// column named "id", else a single-row aggregate result, else the whole row (an
+// update then shows as removed + added). A row that stops matching the filter
+// is reported as removed with Reason "filter_mismatch"; the row still exists.
+
+// Live event types.
+const (
+	LiveSnapshot = "snapshot"
+	LiveAdded    = "added"
+	LiveUpdated  = "updated"
+	LiveRemoved  = "removed"
+)
+
+// LiveOptions configures DB.Live.
+type LiveOptions struct {
+	// Key names the column(s) identifying a row across evaluations.
+	Key []string
+	// Buffer is the capacity of the event channel (default 256). A consumer that
+	// falls behind blocks the live query's own goroutine only; writers are never
+	// slowed, and the commits it misses are merged into the next evaluation.
+	Buffer int
+	// Debounce delays an evaluation after a relevant commit so a burst of
+	// commits is evaluated once (default 0: evaluate as soon as the burst's
+	// events have been read).
+	Debounce time.Duration
+}
+
+// LiveChange is one column's old and new value in an updated row.
+type LiveChange struct {
+	Old any `json:"old"`
+	New any `json:"new"`
+}
+
+// LiveEvent is one message of a live query.
+type LiveEvent struct {
+	Type   string `json:"type"`
+	Cursor uint64 `json:"cursor"`
+	TxID   uint64 `json:"tx_id,omitempty"`
+	// Columns names the result columns (snapshot).
+	Columns []string `json:"columns,omitempty"`
+	// Rows is the full result (snapshot only).
+	Rows []map[string]any `json:"rows,omitempty"`
+	// Key identifies the row (added, updated, removed).
+	Key string `json:"key,omitempty"`
+	// Row is the new row (added, updated) or the last known row (removed).
+	Row map[string]any `json:"row,omitempty"`
+	// Changes lists the columns that differ (updated).
+	Changes map[string]LiveChange `json:"changes,omitempty"`
+	// Reason explains a removal: "filter_mismatch" (the row no longer matches,
+	// or was deleted).
+	Reason string `json:"reason,omitempty"`
+	// Err is set on a final event when the live query stopped on an error.
+	Err string `json:"error,omitempty"`
+}
+
+// LiveQuery is a running live query.
+type LiveQuery struct {
+	db     *DB
+	query  string
+	args   []any
+	opts   LiveOptions
+	tables map[string]bool
+	sub    *Subscription
+	out    chan LiveEvent
+	cancel context.CancelFunc
+	done   chan struct{}
+	once   sync.Once
+	cursor atomic.Uint64
+	errMu  sync.Mutex
+	err    error
+	plan   *livePlan // non-nil: single-table query maintained row by row
+}
+
+// Incremental reports whether the live query is maintained row by row from
+// change events (a single-table filter/projection) instead of by re-running
+// the query. Incremental maintenance costs time proportional to the changes,
+// not to the size of the result.
+func (l *LiveQuery) Incremental() bool { return l.plan != nil }
+
+// Events returns the channel of events: a snapshot first, then changes. It is
+// closed when the live query is closed or fails (see Err).
+func (l *LiveQuery) Events() <-chan LiveEvent { return l.out }
+
+// Cursor returns the cursor of the last event produced.
+func (l *LiveQuery) Cursor() uint64 { return l.cursor.Load() }
+
+// Err returns the error that stopped the live query, if any.
+func (l *LiveQuery) Err() error {
+	l.errMu.Lock()
+	defer l.errMu.Unlock()
+	return l.err
+}
+
+// Close stops the live query and closes its event channel. It is safe to call
+// more than once.
+func (l *LiveQuery) Close() {
+	l.once.Do(func() {
+		l.cancel()
+		l.sub.Close()
+		<-l.done
+	})
+}
+
+// Live starts a live query. The first event on Events is the snapshot of the
+// current result; later events describe changes. ctx bounds the query's life:
+// cancelling it closes the live query.
+func (d *DB) Live(ctx context.Context, query string, opts LiveOptions, args ...any) (*LiveQuery, error) {
+	if err := d.checkOpen(); err != nil {
+		return nil, err
+	}
+	if k := statementKind(query); k != "read" {
+		return nil, errors.New("live query must be a SELECT")
+	}
+	if opts.Buffer <= 0 {
+		opts.Buffer = 256
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	l := &LiveQuery{
+		db: d, query: query, args: args, opts: opts,
+		tables: d.liveDependencies(query),
+		out:    make(chan LiveEvent, opts.Buffer),
+		cancel: cancel, done: make(chan struct{}),
+	}
+	// Subscribe to commits before reading the snapshot so nothing that commits
+	// in between is missed.
+	l.sub = d.SubscribeHandle(1024)
+	cur, cols, err := l.evaluate(ctx)
+	if err != nil {
+		l.sub.Close()
+		cancel()
+		return nil, err
+	}
+	state := newLiveState(opts.Key, cols, cur, isSingleRowAggregate(query))
+	l.plan = d.simpleLivePlan(query, args, cols, state)
+	l.emit(ctx, LiveEvent{Type: LiveSnapshot, Columns: cols, Rows: state.rowsInOrder()})
+	go l.run(ctx, state)
+	return l, nil
+}
+
+// liveDependencies returns the tables a query may read: every identifier of the
+// statement that names a table or view. It is a superset (a column that shares
+// a table's name counts), which only costs an occasional extra evaluation.
+func (d *DB) liveDependencies(query string) map[string]bool {
+	d.mu.RLock()
+	names := map[string]bool{}
+	for _, t := range d.state.Catalog.Tables {
+		names[catalog.Normalize(t.Name)] = true
+	}
+	for _, v := range d.state.Catalog.Views {
+		names[catalog.Normalize(v.Name)] = true
+	}
+	d.mu.RUnlock()
+	deps := map[string]bool{}
+	lx := lexer.NewString(query)
+	for {
+		tok := lx.Next()
+		if tok.Type == lexer.EOF {
+			break
+		}
+		if n := catalog.Normalize(strings.Trim(string(tok.Raw), "\"`[]'")); names[n] {
+			deps[n] = true
+		}
+	}
+	return deps
+}
+
+func (l *LiveQuery) run(ctx context.Context, state *liveState) {
+	defer close(l.done)
+	defer close(l.out)
+	if l.plan != nil {
+		l.runIncremental(ctx, state)
+		return
+	}
+	var lastDropped uint64
+	for {
+		var txid uint64
+		relevant := false
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-l.sub.C:
+			if !ok {
+				return
+			}
+			if l.tables[catalog.Normalize(ev.Table)] {
+				relevant, txid = true, ev.TxID
+			}
+		}
+		if l.opts.Debounce > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(l.opts.Debounce):
+			}
+		}
+		// Coalesce the rest of the burst.
+	drain:
+		for {
+			select {
+			case ev, ok := <-l.sub.C:
+				if !ok {
+					return
+				}
+				if l.tables[catalog.Normalize(ev.Table)] {
+					relevant, txid = true, ev.TxID
+				}
+			default:
+				break drain
+			}
+		}
+		if d := l.sub.Dropped(); d != lastDropped { // events were lost: assume relevant
+			lastDropped, relevant = d, true
+		}
+		if !relevant {
+			continue
+		}
+		cur, cols, err := l.evaluate(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				l.errMu.Lock()
+				l.err = err
+				l.errMu.Unlock()
+				l.emit(ctx, LiveEvent{Type: "error", Err: err.Error()})
+			}
+			return
+		}
+		for _, ev := range state.diff(cols, cur) {
+			ev.TxID = txid
+			if !l.emit(ctx, ev) {
+				return
+			}
+		}
+	}
+}
+
+// emit stamps the event with the next cursor and sends it, blocking while the
+// consumer is behind. It reports false when the live query was cancelled.
+func (l *LiveQuery) emit(ctx context.Context, ev LiveEvent) bool {
+	ev.Cursor = l.cursor.Add(1)
+	select {
+	case l.out <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (l *LiveQuery) evaluate(ctx context.Context) ([][]any, []string, error) {
+	rows, err := l.db.Query(ctx, l.query, l.args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return expandRows(rows), rows.Columns, nil
+}
+
+// liveState is the previous result of a live query, indexed by row key.
+type liveState struct {
+	keyCols []string
+	cols    []string
+	order   []string
+	rows    map[string]map[string]any
+	// fullRow is set when no usable key exists: rows are matched on their whole
+	// content, so a changed row is reported as removed + added.
+	fullRow bool
+	single  bool
+	// aggregate is true for SELECT count(*) ... with no GROUP BY: exactly one row.
+	aggregate bool
+}
+
+func newLiveState(keyCols []string, cols []string, rows [][]any, aggregate bool) *liveState {
+	s := &liveState{cols: cols, aggregate: aggregate}
+	s.chooseKey(keyCols, cols, rows)
+	s.rows, s.order = s.index(cols, rows)
+	return s
+}
+
+func (s *liveState) chooseKey(keyCols []string, cols []string, rows [][]any) {
+	has := func(name string) bool {
+		for _, c := range cols {
+			if strings.EqualFold(c, name) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case len(keyCols) > 0:
+		s.keyCols = keyCols
+	case has("id"):
+		s.keyCols = []string{"id"}
+	case s.aggregate && len(cols) > 0:
+		s.single = true // an aggregate: the one row is the same row as it changes
+	default:
+		s.fullRow = true
+	}
+	if len(s.keyCols) > 0 {
+		seen := map[string]bool{}
+		for _, r := range rows {
+			k := s.keyOf(cols, r)
+			if seen[k] {
+				s.keyCols, s.fullRow = nil, true // duplicate keys: not a key
+				break
+			}
+			seen[k] = true
+		}
+	}
+}
+
+func (s *liveState) keyOf(cols []string, row []any) string {
+	switch {
+	case s.single:
+		return ""
+	case s.fullRow:
+		return fmt.Sprint(row...)
+	}
+	parts := make([]string, len(s.keyCols))
+	for i, kc := range s.keyCols {
+		for j, c := range cols {
+			if strings.EqualFold(c, kc) && j < len(row) {
+				parts[i] = fmt.Sprint(row[j])
+			}
+		}
+	}
+	return strings.Join(parts, "\x1f")
+}
+
+func (s *liveState) index(cols []string, rows [][]any) (map[string]map[string]any, []string) {
+	out := make(map[string]map[string]any, len(rows))
+	order := make([]string, 0, len(rows))
+	for _, r := range rows {
+		m := make(map[string]any, len(cols))
+		for i, c := range cols {
+			if i < len(r) {
+				m[c] = cloneChangeValue(r[i])
+			}
+		}
+		k := s.keyOf(cols, r)
+		if _, dup := out[k]; !dup {
+			order = append(order, k)
+		}
+		out[k] = m
+	}
+	return out, order
+}
+
+// liveOrder returns the keys of the current rows in first-seen order, dropping
+// keys that have since been removed (incremental maintenance removes lazily).
+func (s *liveState) liveOrder() []string {
+	seen := make(map[string]bool, len(s.rows))
+	out := s.order[:0]
+	for _, k := range s.order {
+		if _, ok := s.rows[k]; ok && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	s.order = out
+	return out
+}
+
+func (s *liveState) rowsInOrder() []map[string]any {
+	order := s.liveOrder()
+	out := make([]map[string]any, 0, len(order))
+	for _, k := range order {
+		out = append(out, s.rows[k])
+	}
+	return out
+}
+
+// diff compares the new result with the stored one, updates the stored one and
+// returns the events: removals first, then updates, then additions.
+func (s *liveState) diff(cols []string, rows [][]any) []LiveEvent {
+	next, order := s.index(cols, rows)
+	var removed, updated, added []LiveEvent
+	for _, k := range s.liveOrder() {
+		old := s.rows[k]
+		cur, ok := next[k]
+		if !ok {
+			removed = append(removed, LiveEvent{Type: LiveRemoved, Key: k, Row: old, Reason: "filter_mismatch"})
+			continue
+		}
+		if changes := rowChanges(old, cur); len(changes) > 0 {
+			updated = append(updated, LiveEvent{Type: LiveUpdated, Key: k, Row: cur, Changes: changes})
+		}
+	}
+	for _, k := range order {
+		if _, ok := s.rows[k]; !ok {
+			added = append(added, LiveEvent{Type: LiveAdded, Key: k, Row: next[k]})
+		}
+	}
+	s.rows, s.order, s.cols = next, order, cols
+	out := append(removed, updated...)
+	return append(out, added...)
+}
+
+func rowChanges(old, cur map[string]any) map[string]LiveChange {
+	var changes map[string]LiveChange
+	names := make([]string, 0, len(cur))
+	for c := range cur {
+		names = append(names, c)
+	}
+	sort.Strings(names)
+	for _, c := range names {
+		if !changeValueEqual(old[c], cur[c]) {
+			if changes == nil {
+				changes = map[string]LiveChange{}
+			}
+			changes[c] = LiveChange{Old: old[c], New: cur[c]}
+		}
+	}
+	return changes
+}
+
+// isSingleRowAggregate reports whether query is an aggregate select without
+// GROUP BY, which always yields exactly one row.
+func isSingleRowAggregate(query string) bool {
+	agg, _ := withQueryStatement(query, func(stmt ast.Statement) (bool, error) {
+		st, ok := stmt.(*ast.SelectStmt)
+		if !ok || len(st.GroupBy) > 0 || st.SetOp != nil {
+			return false, nil
+		}
+		for _, c := range st.Columns {
+			if fc, ok := c.Expr.(*ast.FuncCall); ok && isAggregateCall(fc) {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	return agg
+}
+
+// ---------------------------------------------------------------------------
+// Incremental maintenance of single-table live queries
+// ---------------------------------------------------------------------------
+
+type liveOutCol struct {
+	name string
+	src  string   // table column for * expansion
+	expr ast.Expr // otherwise the select expression
+}
+
+// livePlan describes a live query that can be maintained from change events:
+// SELECT <columns/expressions> FROM <table> [WHERE <predicate>] [ORDER BY ...],
+// with no joins, aggregates, DISTINCT, LIMIT or subqueries.
+type livePlan struct {
+	table string // lower-case
+	alias string
+	where ast.Expr
+	args  []any
+	cols  []liveOutCol
+	owned interface{} // keeps the parsed AST alive
+}
+
+func (d *DB) simpleLivePlan(query string, args []any, cols []string, state *liveState) *livePlan {
+	if state.single || state.fullRow || len(state.keyCols) == 0 {
+		return nil
+	}
+	owned, err := sqlparser.ParseStatementsOwned(query + ";")
+	if err != nil || len(owned.Stmts()) != 1 {
+		return nil
+	}
+	st, ok := owned.Stmts()[0].(*ast.SelectStmt)
+	if !ok || st.With != nil || st.SetOp != nil || st.Distinct || len(st.DistinctOn) > 0 || len(st.GroupBy) > 0 ||
+		st.Having != nil || st.Limit != nil || len(st.Windows) > 0 || len(st.From) != 1 {
+		return nil
+	}
+	simple, ok := st.From[0].(*ast.SimpleTable)
+	if !ok {
+		return nil
+	}
+	t, err := d.userTable(qname(simple.Name))
+	if err != nil {
+		return nil // a view, virtual table or CTE: re-run the query instead
+	}
+	unsafe := false
+	check := func(e ast.Expr) {
+		switch x := e.(type) {
+		case *ast.SubqueryExpr, *ast.ExistsExpr, *ast.SelectStmt:
+			unsafe = true
+		case *ast.InExpr:
+			if x.Subq != nil {
+				unsafe = true
+			}
+		case *ast.FuncCall:
+			if x.Over != nil || isAggregateCall(x) {
+				unsafe = true
+			}
+		}
+	}
+	p := &livePlan{table: catalog.Normalize(t.Name), where: st.Where, args: args, owned: owned}
+	if simple.Alias != nil {
+		p.alias = catalog.Normalize(simple.Alias.Unquoted)
+	}
+	walkExprNodes(st.Where, check)
+	for _, c := range st.Columns {
+		if c.Star {
+			for _, tc := range t.Columns {
+				p.cols = append(p.cols, liveOutCol{name: tc.Name, src: tc.Name})
+			}
+			continue
+		}
+		walkExprNodes(c.Expr, check)
+		p.cols = append(p.cols, liveOutCol{expr: c.Expr})
+	}
+	if unsafe || len(p.cols) != len(cols) {
+		return nil
+	}
+	for i := range p.cols {
+		p.cols[i].name = cols[i] // the names the first evaluation reported
+	}
+	for _, k := range state.keyCols {
+		found := false
+		for _, c := range p.cols {
+			if strings.EqualFold(c.name, k) {
+				found = true
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
+	return p
+}
+
+// project evaluates the query on one table row: whether it passes the filter,
+// and the output row.
+func (p *livePlan) project(row map[string]any) (map[string]any, bool, error) {
+	norm := make(map[string]any, len(row)*3)
+	for k, v := range row {
+		n := catalog.Normalize(k)
+		norm[n] = v
+		norm[p.table+"."+n] = v
+		if p.alias != "" {
+			norm[p.alias+"."+n] = v
+		}
+	}
+	if p.where != nil {
+		v, err := evalExpr(p.where, norm, &binder{args: p.args})
+		if err != nil {
+			return nil, false, err
+		}
+		if !truthy(v) {
+			return nil, false, nil
+		}
+	}
+	out := make(map[string]any, len(p.cols))
+	for _, c := range p.cols {
+		if c.expr == nil {
+			out[c.name] = cloneChangeValue(row[c.src])
+			continue
+		}
+		v, err := evalExpr(c.expr, norm, &binder{args: p.args})
+		if err != nil {
+			return nil, false, err
+		}
+		out[c.name] = v
+	}
+	return out, true, nil
+}
+
+func (s *liveState) keyOfMap(row map[string]any) string {
+	parts := make([]string, len(s.keyCols))
+	for i, kc := range s.keyCols {
+		for c, v := range row {
+			if strings.EqualFold(c, kc) {
+				parts[i] = fmt.Sprint(v)
+			}
+		}
+	}
+	return strings.Join(parts, "\x1f")
+}
+
+// applyChange folds one committed row change into the state and returns the
+// events it causes. It is state-based, so a change already reflected in the
+// snapshot (it committed between subscribing and reading) produces nothing.
+func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, error) {
+	p := l.plan
+	var out []LiveEvent
+	var afterKey string
+	var after map[string]any
+	matches := false
+	if ev.After != nil {
+		var err error
+		after, matches, err = p.project(ev.After)
+		if err != nil {
+			return nil, err
+		}
+		if matches {
+			afterKey = state.keyOfMap(after)
+		}
+	}
+	// The old version leaves the result when its key changed or the row was deleted.
+	if ev.Before != nil {
+		if before, was, err := p.project(ev.Before); err != nil {
+			return nil, err
+		} else if was {
+			bk := state.keyOfMap(before)
+			if _, present := state.rows[bk]; present && (!matches || bk != afterKey) {
+				out = append(out, LiveEvent{Type: LiveRemoved, Key: bk, Row: state.rows[bk], Reason: "filter_mismatch"})
+				delete(state.rows, bk)
+			}
+		}
+	}
+	if ev.After != nil && !matches {
+		// A row that no longer matches (its key is unknown from the projection
+		// when it was filtered out): find it by the unprojected key columns.
+		if k := p.rawKey(state, ev.After); k != "" {
+			if old, present := state.rows[k]; present {
+				out = append(out, LiveEvent{Type: LiveRemoved, Key: k, Row: old, Reason: "filter_mismatch"})
+				delete(state.rows, k)
+			}
+		}
+	}
+	if matches {
+		old, present := state.rows[afterKey]
+		switch {
+		case !present:
+			state.rows[afterKey] = after
+			state.order = append(state.order, afterKey)
+			out = append(out, LiveEvent{Type: LiveAdded, Key: afterKey, Row: after})
+		default:
+			if changes := rowChanges(old, after); len(changes) > 0 {
+				state.rows[afterKey] = after
+				out = append(out, LiveEvent{Type: LiveUpdated, Key: afterKey, Row: after, Changes: changes})
+			}
+		}
+	}
+	return out, nil
+}
+
+// rawKey computes the row key from a table row whose projection was filtered
+// out, using the key columns' source columns.
+func (p *livePlan) rawKey(state *liveState, row map[string]any) string {
+	parts := make([]string, len(state.keyCols))
+	for i, kc := range state.keyCols {
+		found := false
+		for _, c := range p.cols {
+			if strings.EqualFold(c.name, kc) && c.expr == nil {
+				parts[i], found = fmt.Sprint(row[c.src]), true
+			}
+		}
+		if !found {
+			// the key column is an expression: evaluate it
+			for _, c := range p.cols {
+				if strings.EqualFold(c.name, kc) && c.expr != nil {
+					norm := map[string]any{}
+					for k, v := range row {
+						norm[catalog.Normalize(k)] = v
+					}
+					if v, err := evalExpr(c.expr, norm, &binder{args: p.args}); err == nil {
+						parts[i], found = fmt.Sprint(v), true
+					}
+				}
+			}
+		}
+		if !found {
+			return ""
+		}
+	}
+	return strings.Join(parts, "\x1f")
+}
+
+func (l *LiveQuery) runIncremental(ctx context.Context, state *liveState) {
+	var lastDropped uint64
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-l.sub.C:
+			if !ok {
+				return
+			}
+			var events []LiveEvent
+			if catalog.Normalize(ev.Table) == l.plan.table {
+				var err error
+				if events, err = l.applyChange(state, ev); err != nil {
+					l.fail(ctx, err)
+					return
+				}
+			}
+			if d := l.sub.Dropped(); d != lastDropped {
+				// Events were lost: re-run the query once and diff.
+				lastDropped = d
+				cur, cols, err := l.evaluate(ctx)
+				if err != nil {
+					l.fail(ctx, err)
+					return
+				}
+				events = append(events, state.diff(cols, cur)...)
+			}
+			for _, e := range events {
+				e.TxID = ev.TxID
+				if !l.emit(ctx, e) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (l *LiveQuery) fail(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	l.errMu.Lock()
+	l.err = err
+	l.errMu.Unlock()
+	l.emit(ctx, LiveEvent{Type: "error", Err: err.Error()})
+}

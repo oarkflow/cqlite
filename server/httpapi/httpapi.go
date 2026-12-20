@@ -2,6 +2,10 @@
 //
 //	POST /query  {"sql":"SELECT ...","args":[1,"x"]}  -> {"columns":[...],"rows":[[...]]}
 //	POST /exec   {"sql":"INSERT ...","args":[...]}    -> {"rows_affected":1,"last_insert_id":1}
+//	POST /subscribe {"sql":"SELECT ...","args":[...],"key":["id"]}
+//	                                                   -> text/event-stream of live-query events
+//	Modern layer (see modern.go): /events/*, /log, /sync/*, /asof, /history,
+//	/workflows/*, /jobs, /advisor and, with an admin token, /admin/*.
 //	GET  /health                                       -> {"status":"ok"}
 //	GET  /stats                                        -> {"tables":N,"transactions":N,...}
 //
@@ -38,6 +42,15 @@ type Server struct {
 	TLSConfig    *tls.Config
 	MaxBodyBytes int64         // 0 = DefaultMaxBodyBytes
 	QueryTimeout time.Duration // 0 = no timeout
+	// AdminToken guards the /admin/ endpoints (policies, masks, branches, jobs,
+	// change logs, history, views). Empty disables them. A request that
+	// carries it is trusted: it bypasses sessions.
+	AdminToken string
+	// SessionResolver, when set, maps each /query and /exec request to the
+	// session whose policies apply (return nil for an unrestricted request).
+	// It must derive the session from authenticated facts, never from fields
+	// the client controls.
+	SessionResolver func(r *http.Request) (*cqlite.SessionConfig, error)
 }
 
 func (s *Server) maxBody() int64 {
@@ -52,9 +65,11 @@ func (s *Server) maxBody() int64 {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
-	mux.HandleFunc("/stats", s.auth(s.handleStats))
-	mux.HandleFunc("/query", s.auth(s.handleQuery))
-	mux.HandleFunc("/exec", s.auth(s.handleExec))
+	mux.HandleFunc("/stats", s.authAny(s.handleStats))
+	mux.HandleFunc("/query", s.authAny(s.handleQuery))
+	mux.HandleFunc("/exec", s.authAny(s.handleExec))
+	mux.HandleFunc("/subscribe", s.authAny(s.handleSubscribe))
+	s.registerModern(mux)
 	return mux
 }
 
@@ -155,14 +170,20 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 }
 
 type sqlRequest struct {
-	SQL  string `json:"sql"`
-	Args []any  `json:"args"`
+	SQL  string   `json:"sql"`
+	Args []any    `json:"args"`
+	Key  []string `json:"key,omitempty"` // /subscribe: columns identifying a row
 }
 
 func (s *Server) decodeRequest(w http.ResponseWriter, r *http.Request) (string, []any, bool) {
+	req, ok := s.decodeSQLRequest(w, r)
+	return req.SQL, req.Args, ok
+}
+
+func (s *Server) decodeSQLRequest(w http.ResponseWriter, r *http.Request) (sqlRequest, bool) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
-		return "", nil, false
+		return sqlRequest{}, false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxBody())
 	dec := json.NewDecoder(r.Body)
@@ -174,25 +195,26 @@ func (s *Server) decodeRequest(w http.ResponseWriter, r *http.Request) (string, 
 		if errors.As(err, &maxErr) {
 			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large",
 				fmt.Sprintf("request body exceeds %d bytes", s.maxBody()))
-			return "", nil, false
+			return sqlRequest{}, false
 		}
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON: "+err.Error())
-		return "", nil, false
+		return sqlRequest{}, false
 	}
 	if strings.TrimSpace(req.SQL) == "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "sql is required")
-		return "", nil, false
+		return sqlRequest{}, false
 	}
 	args := make([]any, 0, len(req.Args))
 	for _, a := range req.Args {
 		v, err := convertArg(a)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-			return "", nil, false
+			return sqlRequest{}, false
 		}
 		args = append(args, v)
 	}
-	return req.SQL, args, true
+	req.Args = args
+	return req, true
 }
 
 // convertArg maps JSON values to SQL values: integral numbers become int64,
@@ -243,9 +265,9 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	rows, err := s.DB.Query(ctx, sql, args...)
+	rows, err := s.runQuery(ctx, r, sql, args)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "sql_error", err.Error())
+		fail(w, err)
 		return
 	}
 	out := [][]any{}
@@ -270,13 +292,61 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	res, err := s.DB.Exec(ctx, sql, args...)
+	res, err := s.runExec(ctx, r, sql, args)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "sql_error", err.Error())
+		fail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rows_affected":  res.RowsAffected,
 		"last_insert_id": res.LastInsertID,
 	})
+}
+
+// handleSubscribe streams a live query as server-sent events: one "snapshot"
+// event with the current result, then "added", "updated" and "removed" events
+// as committed changes alter it. The stream ends when the client disconnects.
+func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
+	req, ok := s.decodeSQLRequest(w, r)
+	if !ok {
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "unsupported", "streaming is not supported by this connection")
+		return
+	}
+	lq, err := s.DB.Live(r.Context(), req.SQL, cqlite.LiveOptions{Key: req.Key}, req.Args...)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "sql_error", err.Error())
+		return
+	}
+	defer lq.Close()
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case ev, ok := <-lq.Events():
+			if !ok {
+				return
+			}
+			data, err := json.Marshal(ev)
+			if err != nil {
+				return
+			}
+			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Cursor, ev.Type, data)
+			flusher.Flush()
+		}
+	}
 }

@@ -1,6 +1,19 @@
-// Servers: expose one database over the HTTP JSON API, the native binary
-// protocol and the PostgreSQL wire protocol (simple-query subset), all
-// in-process on ephemeral loopback ports. This is what cmd/cqlited runs.
+// Servers: one database, three front doors.
+//
+// Scenario: the same database is reachable by a web client (HTTP JSON), a
+// high-throughput service (a compact binary protocol with pipelining) and any
+// PostgreSQL client or tool (the Postgres wire protocol). Each is protected by
+// a token. They all run in-process on ephemeral loopback ports here; this is
+// exactly what the cqlited server binary runs.
+//
+// Shows:    the HTTP API, the native binary protocol (pipelined requests), the
+//
+//	PostgreSQL simple-query protocol, token authentication.
+//
+// Run:      go run ./examples/servers
+// Expect:   a block per protocol with the rows it returned, a 401 when the
+//
+//	token is missing and a rejected bad token.
 package main
 
 import (

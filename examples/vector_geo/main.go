@@ -1,5 +1,20 @@
-// Vector similarity and geospatial search: SQL functions plus in-memory
-// HNSW and R-tree indexes.
+// Vector similarity and geospatial search: a travel recommender.
+//
+// Scenario: "show me places like this one" and "what is near me". Each place
+// has an embedding (a vector describing it) and coordinates. SQL functions give
+// exact answers on small tables; an in-memory HNSW index finds approximate
+// nearest neighbours fast on big ones, and an R-tree index answers nearest and
+// within-radius queries.
+//
+// Shows:    vector distance functions, BuildVectorIndex / SearchVector (HNSW),
+//
+//	great-circle distances, BuildGeoIndex / SearchGeoNearest (R-tree),
+//	and a query that combines both.
+//
+// Run:      go run ./examples/vector_geo
+// Expect:   the places closest in meaning and in distance, with the exact scan
+//
+//	and the indexes agreeing on the nearest results.
 package main
 
 import (

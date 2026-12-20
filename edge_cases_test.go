@@ -89,12 +89,19 @@ func TestEdgeScripts(t *testing.T) {
 		{"Query returns the last statement", rowsText(d, ctx, `SELECT 1; SELECT 2`), "[[2]]", false},
 		{"SELECT inside an Exec script is allowed", execText(d, ctx, `SELECT 1; CREATE TABLE s0(a)`), "ok affected=0", false},
 		{"failure names the statement", execText(d, ctx, `CREATE TABLE s1(a); INSERT INTO nope VALUES (1); CREATE TABLE s2(a)`), "statement 2 of 3", true},
-		{"statements before the failure stay (autocommit)", rowsText(d, ctx, `SELECT count(*) FROM s1`), "[[0]]", false},
+		{"a failing script is atomic: earlier statements are rolled back", rowsText(d, ctx, `SELECT count(*) FROM sqlite_schema WHERE name = 's1'`), "[[0]]", false},
 		{"statements after the failure do not run", rowsText(d, ctx, `SELECT count(*) FROM sqlite_schema WHERE name = 's2'`), "[[0]]", false},
 		{"explicit transaction commits", execText(d, ctx, `BEGIN; CREATE TABLE s3(a); INSERT INTO s3 VALUES (1); COMMIT;`), "ok affected=1", false},
 		{"explicit transaction rolls back", execText(d, ctx, `BEGIN; INSERT INTO s3 VALUES (2); ROLLBACK;`), "ok affected=1", false},
-		{"rolled back row is gone", rowsText(d, ctx, `SELECT count(*) FROM s3`), "[[1]]", false},
-		{"parameters are rejected", execText(d, ctx, `INSERT INTO s3 VALUES (?); SELECT 1`, int64(1)), "not supported in multi-statement", true},
+		{"rolled back row is gone", rowsText(d, ctx, `SELECT count(*) FROM s3 WHERE a = 2`), "[[0]]", false},
+		{"parameters are spread over the statements", execText(d, ctx, `INSERT INTO s3 VALUES (?); INSERT INTO s3 VALUES (?)`, int64(41), int64(42)), "ok affected=2", false},
+		{"each statement got its own parameter", rowsText(d, ctx, `SELECT a FROM s3 WHERE a IN (41, 42) ORDER BY a`), "[[41] [42]]", false},
+		{"named parameters reach every statement", execText(d, ctx, `INSERT INTO s3 VALUES (:v); INSERT INTO s3 VALUES (:v + 1)`, Named("v", int64(50))), "ok affected=2", false},
+		{"too few parameters", execText(d, ctx, `INSERT INTO s3 VALUES (?); INSERT INTO s3 VALUES (?)`, int64(1)), "not enough bind parameters", true},
+		{"too many parameters", execText(d, ctx, `INSERT INTO s3 VALUES (?); INSERT INTO s3 VALUES (1)`, int64(1), int64(2)), "bound parameters", true},
+		{"query script with parameters", rowsText(d, ctx, `INSERT INTO s3 VALUES (?); SELECT count(*) FROM s3 WHERE a = ?`, int64(77), int64(77)), "[[1]]", false},
+		{"a failing parameterised script rolls back", execText(d, ctx, `INSERT INTO s3 VALUES (?); INSERT INTO nope VALUES (?)`, int64(88), int64(1)), "statement 2 of 2", true},
+		{"nothing from the failed script remains", rowsText(d, ctx, `SELECT count(*) FROM s3 WHERE a = 88`), "[[0]]", false},
 		{"semicolon inside a string", execText(d, ctx, `INSERT INTO s3 VALUES ('a;b'); INSERT INTO s3 VALUES (9)`), "ok affected=2", false},
 		{"trigger body keeps its semicolons", execText(d, ctx, `CREATE TABLE lg(m); CREATE TRIGGER tg AFTER INSERT ON s3 BEGIN INSERT INTO lg VALUES ('x'); INSERT INTO lg VALUES (CASE WHEN 1 THEN 'y' END); END; INSERT INTO s3 VALUES (5)`), "ok affected=1", false},
 		{"trigger fired twice-per-row body", rowsText(d, ctx, `SELECT count(*) FROM lg`), "[[2]]", false},
@@ -180,16 +187,43 @@ func TestEdgeLogicAndPatterns(t *testing.T) {
 	})
 }
 
-func TestEdgeDivergencesAreDeliberate(t *testing.T) {
+func TestEdgeFormerDivergencesAreFixed(t *testing.T) {
 	// Documented differences from SQLite, pinned so a change is noticed.
 	d, ctx := edgeDB(t)
-	// Ambiguous unqualified column names resolve to one side instead of erroring.
+	// Qualified columns in a self-join through aliases are fine ...
 	if got := rowsText(d, ctx, `WITH t AS (SELECT 1 AS n UNION ALL SELECT 2) SELECT count(*) FROM t t1, t t2 WHERE t1.n < t2.n`); got != "[[1]]" {
 		t.Errorf("self-join through aliases: %s", got)
 	}
-	// An unknown function on a branch that is never evaluated is not reported.
-	if got := rowsText(d, ctx, `SELECT 0 AND no_such_fn(1)`); got != "[[0]]" {
+	// ... but an unqualified name present in both sources is ambiguous, as in SQLite.
+	for _, q := range []string{
+		`WITH t AS (SELECT 1 AS n UNION ALL SELECT 2) SELECT n FROM t t1, t t2`,
+		`WITH t AS (SELECT 1 AS n) SELECT 1 FROM t t1 JOIN t t2 ON n = 1`,
+		`WITH t AS (SELECT 1 AS n) SELECT t1.n FROM t t1, t t2 WHERE n > 0`,
+		`WITH t AS (SELECT 1 AS n) SELECT t1.n FROM t t1, t t2 ORDER BY n`,
+	} {
+		if got := rowsText(d, ctx, q); !strings.Contains(got, "ambiguous column name: n") {
+			t.Errorf("%s: want ambiguous column error, got %s", q, got)
+		}
+	}
+	// USING merges the column; a select alias wins in ORDER BY; qualified is fine.
+	for _, q := range []string{
+		`WITH t AS (SELECT 1 AS n) SELECT n FROM t t1 JOIN t t2 USING (n)`,
+		`WITH t AS (SELECT 1 AS n) SELECT n FROM t t1 NATURAL JOIN t t2`,
+		`WITH t AS (SELECT 1 AS n) SELECT t1.n AS n FROM t t1, t t2 ORDER BY n`,
+	} {
+		if got := rowsText(d, ctx, q); strings.Contains(got, "ambiguous") {
+			t.Errorf("%s: must not be ambiguous, got %s", q, got)
+		}
+	}
+	// An unknown function is reported even on a branch that is never evaluated.
+	if got := rowsText(d, ctx, `SELECT 0 AND no_such_fn(1)`); !strings.Contains(got, "no such function: no_such_fn") {
 		t.Errorf("short-circuited unknown function: %s", got)
+	}
+	if got := rowsText(d, ctx, `SELECT CASE WHEN 1 THEN 'ok' ELSE nope(2) END`); !strings.Contains(got, "no such function: nope") {
+		t.Errorf("unknown function in an untaken CASE arm: %s", got)
+	}
+	if got := rowsText(d, ctx, `SELECT 0 AND abs(1), coalesce(NULL, 3), count(*) OVER ()`); strings.Contains(got, "no such function") {
+		t.Errorf("built-in functions must resolve: %s", got)
 	}
 }
 
@@ -221,5 +255,113 @@ func TestEdgeOperatorWordsAsIdentifiers(t *testing.T) {
 		{"REGEXP operator still works", rowsText(d, ctx, `SELECT 'abc' REGEXP 'b'`), "[[1]]", false},
 		{"NOT REGEXP still works", rowsText(d, ctx, `SELECT 'abc' NOT REGEXP 'z'`), "[[1]]", false},
 		{"SIMILAR TO still works", rowsText(d, ctx, `SELECT 'abc' SIMILAR TO 'a%'`), "[[1]]", false},
+	})
+}
+
+func TestEdgeRecursiveCTEOuterLimit(t *testing.T) {
+	d, ctx := edgeDB(t)
+	SetMaxRecursiveCTERows(5000)
+	defer SetMaxRecursiveCTERows(0)
+	const cte = `WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r) `
+	checkEdges(t, []edgeCase{
+		{"outer LIMIT stops an unbounded CTE", rowsText(d, ctx, cte+`SELECT n FROM r LIMIT 5`), "[[1] [2] [3] [4] [5]]", false},
+		{"LIMIT with OFFSET", rowsText(d, ctx, cte+`SELECT n FROM r LIMIT 3 OFFSET 4`), "[[5] [6] [7]]", false},
+		{"WHERE keeps growing the budget until it is satisfied", rowsText(d, ctx, cte+`SELECT n FROM r WHERE n % 1000 = 0 LIMIT 3`), "[[1000] [2000] [3000]]", false},
+		{"LIMIT as a parameter", rowsText(d, ctx, cte+`SELECT n * 2 FROM r LIMIT ?`, int64(3)), "[[2] [4] [6]]", false},
+		{"LIMIT 0", rowsText(d, ctx, cte+`SELECT n FROM r LIMIT 0`), "[]", false},
+		{"a CTE that ends by itself", rowsText(d, ctx, `WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 3) SELECT n FROM r LIMIT 10`), "[[1] [2] [3]]", false},
+		{"ORDER BY still needs a bounded CTE", rowsText(d, ctx, cte+`SELECT n FROM r ORDER BY n LIMIT 2`), "exceeded 5000 rows", true},
+		{"an unsatisfiable WHERE still reports the cap", rowsText(d, ctx, cte+`SELECT n FROM r WHERE n < 0 LIMIT 1`), "exceeded 5000 rows", true},
+	})
+}
+
+func TestEdgeGeoAntimeridianPolygon(t *testing.T) {
+	d, ctx := edgeDB(t)
+	const fiji = `'{"type":"Polygon","coordinates":[[[177,-19],[-178,-19],[-178,-16],[177,-16],[177,-19]]]}'`
+	checkEdges(t, []edgeCase{
+		{"inside, east of the seam", rowsText(d, ctx, `SELECT geo_contains(`+fiji+`, -17.5, 179)`), "[[1]]", false},
+		{"inside, west of the seam", rowsText(d, ctx, `SELECT geo_contains(`+fiji+`, -17.5, -179)`), "[[1]]", false},
+		{"outside, the long way round", rowsText(d, ctx, `SELECT geo_contains(`+fiji+`, -17.5, 0)`), "[[0]]", false},
+		{"distance across the seam", rowsText(d, ctx, `SELECT geo_distance_to(`+fiji+`, -17.5, 175, 'km') BETWEEN 200 AND 215`), "[[1]]", false},
+	})
+}
+
+func TestEdgeUpsertFiresUpdateTriggersAndGroupAlias(t *testing.T) {
+	d, ctx := edgeDB(t)
+	checkEdges(t, []edgeCase{
+		{"setup", execText(d, ctx, `CREATE TABLE ua(id INTEGER PRIMARY KEY, v INT); CREATE TABLE ulog(x TEXT);
+			CREATE TRIGGER ua_u AFTER UPDATE ON ua BEGIN INSERT INTO ulog VALUES ('u:' || OLD.v || '>' || NEW.v); END;
+			CREATE TRIGGER ua_i AFTER INSERT ON ua BEGIN INSERT INTO ulog VALUES ('i:' || NEW.v); END;
+			INSERT INTO ua VALUES (1, 1)`), "ok affected=1", false},
+		{"ON CONFLICT DO UPDATE fires the UPDATE trigger", execText(d, ctx, `INSERT INTO ua VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET v = excluded.v`), "ok affected=1", false},
+		{"trigger log", rowsText(d, ctx, `SELECT x FROM ulog ORDER BY rowid`), "[[i:1] [u:1>2]]", false},
+		{"GROUP BY a select alias", rowsText(d, ctx, `SELECT upper(substr(name, 1, 1)) AS initial, count(*) FROM w GROUP BY initial ORDER BY initial LIMIT 2`), "[[A 2] [B 1]]", false},
+	})
+}
+
+func TestEdgeDMLSubqueryIsEvaluatedBeforeChanges(t *testing.T) {
+	d, ctx := edgeDB(t)
+	checkEdges(t, []edgeCase{
+		{"setup", execText(d, ctx, `CREATE TABLE dq(id INTEGER PRIMARY KEY, g TEXT); INSERT INTO dq VALUES (1,'a'),(2,'a'),(3,'a'),(4,'b')`), "ok affected=4", false},
+		{"delete exactly one row via LIMIT 1", execText(d, ctx, `DELETE FROM dq WHERE rowid IN (SELECT rowid FROM dq WHERE g = 'a' LIMIT 1)`), "ok affected=1", false},
+		{"update once, not once per row", execText(d, ctx, `UPDATE dq SET g = 'z' WHERE id = (SELECT min(id) FROM dq WHERE g = 'a')`), "ok affected=1", false},
+		{"counts", rowsText(d, ctx, `SELECT g, count(*) FROM dq GROUP BY g ORDER BY g`), "[[a 1] [b 1] [z 1]]", false},
+	})
+}
+
+func TestEdgeUpdatingIntegerPrimaryKeyMovesTheRow(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	d, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Exec(ctx, `CREATE TABLE pk(id INTEGER PRIMARY KEY, v TEXT)`)
+	d.Exec(ctx, `INSERT INTO pk VALUES (3,'a'),(4,'b')`)
+	checkEdges(t, []edgeCase{
+		{"update the key", execText(d, ctx, `UPDATE pk SET id = 30 WHERE id = 3`), "ok affected=1", false},
+		{"found by the new key", rowsText(d, ctx, `SELECT rowid, id, v FROM pk WHERE id = 30`), "[[30 30 a]]", false},
+		{"old key is gone", rowsText(d, ctx, `SELECT count(*) FROM pk WHERE id = 3`), "[[0]]", false},
+		{"delete by the new key", execText(d, ctx, `DELETE FROM pk WHERE id = 30`), "ok affected=1", false},
+		{"collision is rejected", execText(d, ctx, `UPDATE pk SET id = 4 WHERE id = 4`), "ok affected=1", false},
+	})
+	d.Exec(ctx, `INSERT INTO pk VALUES (5,'e')`)
+	d.Exec(ctx, `UPDATE pk SET id = 50 WHERE id = 5`)
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err = Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if got := rowsText(d, ctx, `SELECT rowid, id, v FROM pk ORDER BY id`); got != "[[4 4 b] [50 50 e]]" {
+		t.Errorf("after reopen: %s", got)
+	}
+}
+
+func TestEdgeJoinsAndSubqueriesKeepTheirMeaning(t *testing.T) {
+	d, ctx := edgeDB(t)
+	checkEdges(t, []edgeCase{
+		{"setup", execText(d, ctx, `CREATE TABLE ja(id INTEGER PRIMARY KEY, k TEXT, n INTEGER); CREATE TABLE jb(id INTEGER PRIMARY KEY, k TEXT, n REAL, ci TEXT COLLATE NOCASE);
+			INSERT INTO ja VALUES (1,'a',1),(2,'b',2),(3,NULL,3),(4,'a',4),(5,'z',5),(6,'q',6),(7,'r',7),(8,'s',8),(9,'t',9),(10,'u',10);
+			INSERT INTO jb VALUES (1,'a',1.0,'X'),(2,'a',2.0,'Y'),(3,NULL,3.0,'x'),(4,'c',4.0,'y'),(5,'z',9.5,'Z'),(6,'q',6.0,'a'),(7,'r',7.0,'a'),(8,'s',8.0,'a'),(9,'t',9.0,'a'),(10,'u',10.0,'a')`), "ok affected=20", false},
+		{"inner join on text key", rowsText(d, ctx, `SELECT ja.id, jb.id FROM ja JOIN jb ON ja.k = jb.k ORDER BY ja.id, jb.id LIMIT 5`), "[[1 1] [1 2] [4 1] [4 2] [5 5]]", false},
+		{"int = real key", rowsText(d, ctx, `SELECT count(*) FROM ja JOIN jb ON ja.n = jb.n`), "[[9]]", false},
+		{"NULL keys never match", rowsText(d, ctx, `SELECT count(*) FROM ja JOIN jb ON ja.k = jb.k WHERE ja.id = 3`), "[[0]]", false},
+		{"left join keeps unmatched left rows", rowsText(d, ctx, `SELECT ja.id, jb.id FROM ja LEFT JOIN jb ON ja.k = jb.k AND jb.n > 1.5 WHERE ja.id IN (1,3) ORDER BY ja.id`), "[[1 2] [3 <nil>]]", false},
+		{"right join", rowsText(d, ctx, `SELECT count(*) FROM ja RIGHT JOIN jb ON ja.k = jb.k`), "[[12]]", false},
+		{"USING", rowsText(d, ctx, `SELECT count(*) FROM ja JOIN jb USING (k)`), "[[10]]", false},
+		{"NOCASE collation is respected", rowsText(d, ctx, `SELECT count(*) FROM jb a JOIN jb b ON a.ci = b.ci WHERE a.id < 3 AND b.id < 5`), "[[4]]", false},
+		{"comma join with WHERE equality", rowsText(d, ctx, `SELECT count(*) FROM ja, jb WHERE ja.k = jb.k AND jb.n > 1.5`), "[[8]]", false},
+		{"comma join, equality under OR is not used to prune", rowsText(d, ctx, `SELECT count(*) FROM ja, jb WHERE ja.id = 1 AND (ja.k = jb.k OR jb.id = 4)`), "[[3]]", false},
+		{"correlated EXISTS through an aliased table", rowsText(d, ctx, `SELECT id FROM ja WHERE NOT EXISTS (SELECT 1 FROM ja x WHERE x.n > ja.n) ORDER BY id`), "[[10]]", false},
+		{"uncorrelated IN", rowsText(d, ctx, `SELECT id FROM ja WHERE k IN (SELECT k FROM jb WHERE n > 5) ORDER BY id`), "[[5] [6] [7] [8] [9] [10]]", false},
+		{"scalar subquery computed once per statement", rowsText(d, ctx, `SELECT id FROM ja WHERE n = (SELECT max(n) FROM ja)`), "[[10]]", false},
+		{"update with a subquery in WHERE", execText(d, ctx, `UPDATE ja SET n = n + 100 WHERE k IN (SELECT k FROM jb WHERE n > 5)`), "ok affected=6", false},
+		{"trigger sees the changes made by earlier steps", execText(d, ctx, `CREATE TABLE tg(x INTEGER); CREATE TABLE tl(c INTEGER);
+			CREATE TRIGGER tg_i AFTER INSERT ON tg BEGIN INSERT INTO tl SELECT count(*) FROM tl; END;
+			INSERT INTO tg VALUES (1); INSERT INTO tg VALUES (2)`), "ok affected=2", false},
+		{"subquery in a trigger is not stale", rowsText(d, ctx, `SELECT group_concat(c) FROM (SELECT c FROM tl ORDER BY rowid)`), "[[0,1]]", false},
 	})
 }

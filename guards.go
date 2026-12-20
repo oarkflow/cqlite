@@ -123,6 +123,7 @@ func (d *DB) withQueryTimeout(ctx context.Context) (context.Context, context.Can
 // audit records a statement outcome when an audit logger is registered
 // (see audit.go: SetAuditLogger). It is a no-op otherwise.
 func (d *DB) audit(kind, query string, rowsAffected int64, err error, start time.Time) {
+	d.recordStats(query, start)
 	if d.auditLogger() == nil {
 		return
 	}

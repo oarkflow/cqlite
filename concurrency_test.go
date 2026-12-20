@@ -690,41 +690,34 @@ func TestTriggerScopeDoesNotLeakAcrossDatabases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	triggerScopeMu.Lock()
-	restore := withTriggerRows(nil, map[string]any{"value": int64(99)})
-	result := make(chan *Rows, 1)
-	queryErr := make(chan error, 1)
+	// Bindings belong to the goroutine that installed them: a query running
+	// concurrently on another goroutine must neither see them nor wait for them.
+	restore := withTriggerRows(nil, nil, map[string]any{"value": int64(99)})
+	defer restore()
+	type outcome struct {
+		rows *Rows
+		err  error
+	}
+	result := make(chan outcome, 1)
 	go func() {
-		rows, err := d.Query(ctx, `SELECT old.value FROM ordinary WHERE id = 1`)
-		if err != nil {
-			queryErr <- err
-			return
-		}
-		result <- rows
+		rows, err := d.Query(ctx, `SELECT new.value FROM ordinary WHERE id = 1`)
+		result <- outcome{rows, err}
 	}()
 	select {
-	case <-result:
-		restore()
-		triggerScopeMu.Unlock()
-		t.Fatal("ordinary query ran while a trigger scope was active")
-	case err := <-queryErr:
-		restore()
-		triggerScopeMu.Unlock()
-		t.Fatal(err)
-	case <-time.After(30 * time.Millisecond):
-	}
-	restore()
-	triggerScopeMu.Unlock()
-	select {
-	case err := <-queryErr:
-		t.Fatal(err)
-	case rows := <-result:
-		row, ok := rows.Next()
+	case o := <-result:
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		row, ok := o.rows.Next()
 		if !ok || row[0] != int64(7) {
-			t.Fatalf("ordinary old.value result = %#v ok=%v, want the ordinary row value", row, ok)
+			t.Fatalf("ordinary new.value result = %#v ok=%v, want the ordinary row value 7, not the other goroutine's binding", row, ok)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("query did not resume after trigger scope ended")
+		t.Fatal("ordinary query was blocked by another goroutine's trigger scope")
+	}
+	// The binding is still visible on its own goroutine.
+	if v, ok := triggerLookup(nil, "new", "value"); !ok || v != int64(99) {
+		t.Fatalf("own binding = %v ok=%v", v, ok)
 	}
 }
 

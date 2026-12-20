@@ -1,0 +1,354 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	cqlite "github.com/oarkflow/cqlite"
+	"github.com/oarkflow/cqlite/cluster/raft"
+)
+
+type lateTransport struct {
+	mu sync.Mutex
+	t  raft.Transport
+}
+
+func (l *lateTransport) get() raft.Transport  { l.mu.Lock(); defer l.mu.Unlock(); return l.t }
+func (l *lateTransport) set(t raft.Transport) { l.mu.Lock(); l.t = t; l.mu.Unlock() }
+func (l *lateTransport) RequestVote(ctx context.Context, to string, r raft.VoteRequest) (raft.VoteResponse, error) {
+	return l.get().RequestVote(ctx, to, r)
+}
+func (l *lateTransport) AppendEntries(ctx context.Context, to string, r raft.AppendRequest) (raft.AppendResponse, error) {
+	return l.get().AppendEntries(ctx, to, r)
+}
+func (l *lateTransport) InstallSnapshot(ctx context.Context, to string, r raft.SnapshotRequest) (raft.SnapshotResponse, error) {
+	return l.get().InstallSnapshot(ctx, to, r)
+}
+
+type testNode struct {
+	n       *Node
+	db      *cqlite.DB
+	rdb     *cqlite.DB
+	dataDir string
+}
+
+type testGroup struct {
+	t     *testing.T
+	net   *raft.Network
+	ids   []string
+	dir   string
+	nodes map[string]*testNode
+	snap  int
+}
+
+func newGroup(t *testing.T, n, snap int) *testGroup {
+	g := &testGroup{t: t, net: raft.NewNetwork(), dir: t.TempDir(), nodes: map[string]*testNode{}, snap: snap}
+	for i := 1; i <= n; i++ {
+		g.ids = append(g.ids, fmt.Sprint("n", i))
+	}
+	for _, id := range g.ids {
+		g.start(id)
+	}
+	t.Cleanup(func() {
+		for id := range g.nodes {
+			g.stop(id)
+		}
+	})
+	return g
+}
+
+func (g *testGroup) start(id string) {
+	dataDir := filepath.Join(g.dir, id, "data")
+	db, err := cqlite.Open(dataDir, cqlite.Options{})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	rdb, err := cqlite.Open(filepath.Join(g.dir, id, "raft"), cqlite.Options{})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	st, err := NewDBStorage(rdb)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	lt := &lateTransport{}
+	n, err := Open(Config{ID: id, Peers: g.ids, DB: db, Storage: st, Transport: lt, ElectionTimeout: 200 * time.Millisecond, SnapshotThreshold: g.snap})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	lt.set(g.net.Join(id, n.RaftHandler()))
+	g.nodes[id] = &testNode{n: n, db: db, rdb: rdb, dataDir: dataDir}
+	n.Start()
+}
+
+func (g *testGroup) stop(id string) {
+	tn := g.nodes[id]
+	tn.n.Close()
+	g.net.Leave(id)
+	tn.db.Close()
+	tn.rdb.Close()
+	delete(g.nodes, id)
+}
+
+func (g *testGroup) leader() *Node {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, tn := range g.nodes {
+			if tn.n.Raft().IsLeader() {
+				return tn.n
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	g.t.Fatal("no leader")
+	return nil
+}
+
+func (g *testGroup) exec(sql string, args ...any) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, err := g.leader().Exec(ctx, sql, args...)
+		cancel()
+		var nl *raft.NotLeaderError
+		if err == nil || !errors.As(err, &nl) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return raft.ErrTimeout
+}
+
+// scalar reads one value from a node's own copy (a stale read).
+func (g *testGroup) scalar(id, sql string) any {
+	rows, err := g.nodes[id].n.Query(context.Background(), Stale, sql)
+	if err != nil {
+		return "ERR " + err.Error()
+	}
+	r, ok := rows.Next()
+	if !ok {
+		return nil
+	}
+	return r[0]
+}
+
+func (g *testGroup) waitScalar(id, sql string, want any) {
+	g.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if fmt.Sprint(g.scalar(id, sql)) == fmt.Sprint(want) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	g.t.Fatalf("%s: %q = %v, want %v", id, sql, g.scalar(id, sql), want)
+}
+
+func TestReplicatedDatabase(t *testing.T) {
+	g := newGroup(t, 3, -1)
+	if err := g.exec(`CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.exec(`INSERT INTO acct VALUES (1, 100), (2, 50)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range g.ids {
+		g.waitScalar(id, `SELECT sum(bal) FROM acct`, 150)
+	}
+	// Arguments of every type survive replication.
+	if err := g.exec(`CREATE TABLE t (i INTEGER, f REAL, s TEXT, b BLOB, n TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.exec(`INSERT INTO t VALUES (?, ?, ?, ?, ?)`, int64(7), 2.5, "héllo", []byte{0, 1, 2}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range g.ids {
+		g.waitScalar(id, `SELECT i || '|' || f || '|' || s || '|' || hex(b) || '|' || ifnull(n, 'NULL') FROM t`, "7|2.5|héllo|000102|NULL")
+	}
+	// A failing statement fails identically and does not break the log.
+	err := g.exec(`INSERT INTO acct VALUES (1, 1)`)
+	var se *SQLError
+	if !errors.As(err, &se) {
+		t.Fatalf("want a SQL error, got %v", err)
+	}
+	if err := g.exec(`UPDATE acct SET bal = bal + 1 WHERE id = 2`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range g.ids {
+		g.waitScalar(id, `SELECT bal FROM acct WHERE id = 2`, 51)
+	}
+	// Followers refuse writes and name the leader.
+	l := g.leader()
+	for id, tn := range g.nodes {
+		if tn.n == l {
+			continue
+		}
+		_, err := tn.n.Exec(context.Background(), `INSERT INTO acct VALUES (9, 9)`)
+		var nl *raft.NotLeaderError
+		if !errors.As(err, &nl) || nl.Leader == "" {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+	// Linearizable reads on the leader see the latest write; a follower refuses.
+	if rows, err := l.Query(context.Background(), Linearizable, `SELECT bal FROM acct WHERE id = 2`); err != nil {
+		t.Fatal(err)
+	} else if r, _ := rows.Next(); r[0] != int64(51) {
+		t.Fatalf("linearizable read saw %v", r[0])
+	}
+	// Non-deterministic statements are refused before they reach the log.
+	for _, q := range []string{`INSERT INTO acct VALUES (random(), 1)`, `SELECT now()`, `UPDATE t SET s = datetime('now')`, `PRAGMA foreign_keys = ON`, `INSERT INTO t(s) VALUES (uuid())`} {
+		if _, err := l.Exec(context.Background(), q); err == nil {
+			t.Errorf("%s was accepted", q)
+		}
+	}
+	if err := Check(`INSERT INTO t(s) VALUES ('this random now text')`); err != nil {
+		t.Errorf("text containing those words is fine: %v", err)
+	}
+}
+
+// Transfers keep the total constant and nothing is applied twice, across a
+// leader crash and restarts of every node (the applied index lives in the
+// database, so a replay cannot repeat a statement).
+func TestFailoverRestartsAndExactlyOnce(t *testing.T) {
+	g := newGroup(t, 3, 20)
+	g.exec(`CREATE TABLE ctr (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)`)
+	g.exec(`INSERT INTO ctr VALUES (1, 0)`)
+	total := 0
+	bump := func(k int) {
+		for i := 0; i < k; i++ {
+			if err := g.exec(`UPDATE ctr SET n = n + 1 WHERE id = 1`); err != nil {
+				if errors.Is(err, raft.ErrLeadershipLost) || errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("outcome unknown during a calm phase: %v", err)
+				}
+				t.Fatal(err)
+			}
+			total++
+		}
+	}
+	bump(30)
+	// Crash the leader.
+	old := g.leader()
+	var oldID string
+	for id, tn := range g.nodes {
+		if tn.n == old {
+			oldID = id
+		}
+	}
+	g.stop(oldID)
+	bump(30)
+	// Restart it, then restart every node in turn.
+	g.start(oldID)
+	bump(10)
+	for _, id := range g.ids {
+		g.stop(id)
+		g.start(id)
+		g.leader()
+		bump(5)
+	}
+	for _, id := range g.ids {
+		g.waitScalar(id, `SELECT n FROM ctr WHERE id = 1`, total)
+	}
+}
+
+func TestSnapshotCatchUp(t *testing.T) {
+	g := newGroup(t, 3, 10)
+	g.exec(`CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)`)
+	l := g.leader()
+	var lag string
+	for id, tn := range g.nodes {
+		if tn.n != l {
+			lag = id
+			break
+		}
+	}
+	g.net.Isolate(lag)
+	for i := 1; i <= 60; i++ {
+		if err := g.exec(`INSERT INTO kv VALUES (?, ?)`, int64(i), fmt.Sprint("v", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.net.Heal()
+	if st := g.leader().Status(); st.SnapIndex == 0 {
+		t.Fatalf("the leader never compacted its log: %+v", st)
+	}
+	g.waitScalar(lag, `SELECT count(*) FROM kv`, 60)
+	g.waitScalar(lag, `SELECT v FROM kv WHERE k = 60`, "v60")
+	// It keeps following afterwards.
+	g.exec(`INSERT INTO kv VALUES (61, 'last')`)
+	g.waitScalar(lag, `SELECT count(*) FROM kv`, 61)
+}
+
+func TestOverHTTP(t *testing.T) {
+	ids := []string{"a", "b", "c"}
+	urls := map[string]string{}
+	servers := map[string]*httptest.Server{}
+	handlers := map[string]*http.Handler{}
+	for _, id := range ids {
+		var h http.Handler
+		hp := &h
+		handlers[id] = hp
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { (*hp).ServeHTTP(w, r) }))
+		servers[id], urls[id] = s, s.URL
+		defer s.Close()
+	}
+	nodes := map[string]*Node{}
+	for _, id := range ids {
+		db, _ := cqlite.Open(":memory:", cqlite.Options{})
+		defer db.Close()
+		n, err := Open(Config{ID: id, Peers: ids, DB: db, Storage: raft.NewMemoryStorage(),
+			Transport: &HTTPTransport{Peers: urls, Token: "secret"}, ElectionTimeout: 300 * time.Millisecond, SnapshotThreshold: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		*handlers[id] = RaftHandler(n.RaftHandler(), "secret")
+		nodes[id] = n
+	}
+	for _, n := range nodes {
+		n.Start()
+		defer n.Close()
+	}
+	var l *Node
+	for deadline := time.Now().Add(10 * time.Second); l == nil && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		for _, n := range nodes {
+			if n.Raft().IsLeader() {
+				l = n
+			}
+		}
+	}
+	if l == nil {
+		t.Fatal("no leader over HTTP")
+	}
+	if _, err := l.Exec(context.Background(), `CREATE TABLE h (x INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Exec(context.Background(), `INSERT INTO h VALUES (42)`); err != nil {
+		t.Fatal(err)
+	}
+	for id, n := range nodes {
+		var got any
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if rows, err := n.Query(context.Background(), Stale, `SELECT x FROM h`); err == nil {
+				if r, ok := rows.Next(); ok {
+					got = r[0]
+					break
+				}
+			}
+		}
+		if got != int64(42) {
+			t.Fatalf("%s: %v", id, got)
+		}
+	}
+	// A request without the token is refused.
+	resp, err := http.Post(urls["a"]+"/raft/vote", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated raft rpc: %v %v", resp, err)
+	}
+	resp.Body.Close()
+}

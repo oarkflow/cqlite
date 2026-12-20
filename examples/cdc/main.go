@@ -1,4 +1,21 @@
-// Change data capture: stream row-level insert/update/delete events.
+// Change data capture: a live feed of order changes.
+//
+// Scenario: a search indexer, a cache invalidator and an analytics sink all need
+// to hear about every committed change to the orders table, with the row as it
+// was before and after. Subscribing gives each of them a stream of change
+// events. Delivery never blocks the writers: a subscriber that falls behind
+// loses events (counted, never silent) instead of stalling the application, and
+// a rolled-back transaction produces no events at all.
+//
+// Shows:    SubscribeHandle / Subscription.C, insert/update/delete events with
+//
+//	before and after images, transaction ids, Dropped(), and the
+//	simpler Subscribe callback.
+//
+// Run:      go run ./examples/cdc
+// Expect:   one line per committed change (the rolled-back insert is absent),
+//
+//	"dropped events: 0", and a final line from the simple subscriber.
 package main
 
 import (

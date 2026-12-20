@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -134,5 +136,59 @@ func TestHTTPAPILimitsAndValidation(t *testing.T) {
 	code, out := post(t, ts, "/query", "", buf.String())
 	if code != http.StatusOK {
 		t.Fatalf("blob query code=%d out=%v", code, out)
+	}
+}
+
+func TestSubscribeStreamsLiveQuery(t *testing.T) {
+	ts := startAPI(t, "tok", 0)
+	post(t, ts, "/exec", "tok", `{"sql":"CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)"}`)
+	post(t, ts, "/exec", "tok", `{"sql":"INSERT INTO orders VALUES (1, 'pending')"}`)
+
+	if code, _ := post(t, ts, "/subscribe", "", `{"sql":"SELECT id FROM orders"}`); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated subscribe = %d", code)
+	}
+	if code, _ := post(t, ts, "/subscribe", "tok", `{"sql":"DELETE FROM orders"}`); code != http.StatusBadRequest {
+		t.Fatalf("non-SELECT subscribe = %d", code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/subscribe",
+		strings.NewReader(`{"sql":"SELECT id, status FROM orders WHERE status = ?","args":["pending"]}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content type %q", ct)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	next := func() (event string, data map[string]any) {
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &data)
+			case line == "" && event != "":
+				return event, data
+			}
+		}
+		t.Fatalf("stream ended: %v", sc.Err())
+		return "", nil
+	}
+	if ev, data := next(); ev != "snapshot" || len(data["rows"].([]any)) != 1 {
+		t.Fatalf("snapshot = %s %v", ev, data)
+	}
+	post(t, ts, "/exec", "tok", `{"sql":"INSERT INTO orders VALUES (2, 'pending')"}`)
+	if ev, data := next(); ev != "added" || data["key"] != "2" {
+		t.Fatalf("added = %s %v", ev, data)
+	}
+	post(t, ts, "/exec", "tok", `{"sql":"UPDATE orders SET status = 'done' WHERE id = 1"}`)
+	if ev, data := next(); ev != "removed" || data["key"] != "1" {
+		t.Fatalf("removed = %s %v", ev, data)
 	}
 }

@@ -65,6 +65,9 @@ type BackupManifest struct {
 // exist. The backup is written to a temporary file in the destination
 // directory, fsynced, and atomically linked into place.
 func (d *DB) Backup(ctx context.Context, destPath string) error {
+	if err := d.requireTrusted(ctx, "Backup"); err != nil {
+		return err
+	}
 	if err := d.checkOpen(); err != nil {
 		return err
 	}

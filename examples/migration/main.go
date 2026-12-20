@@ -1,6 +1,21 @@
-// Migration: import a real SQLite 3 database file into cQlite, then dump it
-// as portable SQL. The legacy file is generated with the sqlite3 CLI; if it
-// is not installed the example explains and exits cleanly.
+// Migration: moving an existing SQLite application onto cQlite.
+//
+// Scenario: you have a production SQLite database (a bookshop's catalogue, say)
+// and want to try cQlite without a rewrite or a risky export/import script.
+// Point ImportSQLiteFile at the old file: tables, rows, indexes and views come
+// across, then you query them with cQlite and can dump everything back out as
+// portable SQL to keep a way back. The legacy file is generated with the
+// sqlite3 command-line tool; if it is not installed the example says so and
+// exits cleanly.
+//
+// Shows:    ImportSQLiteFile (reads a real SQLite 3 file), querying the imported
+//
+//	data, and exporting a portable SQL dump.
+//
+// Run:      go run ./examples/migration
+// Expect:   "created legacy SQLite file", an aggregate over the imported books
+//
+//	per author, and the first lines of the SQL dump.
 package main
 
 import (

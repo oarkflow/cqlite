@@ -79,6 +79,11 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 	if kind == ast.NaturalJoin {
 		kind = ast.InnerJoin
 	}
+	// The ON condition compares columns of both sides, so their declared
+	// collations (COLLATE NOCASE) and affinities must be visible to it.
+	prevTables := s.currentTables
+	s.currentTables = append(append([]*catalog.Table{}, lt...), rt...)
+	defer func() { s.currentTables = prevTables }()
 	match := func(l, right rowContext) (bool, error) {
 		for _, c := range eqCols {
 			lv, lok := l.Values[c]
@@ -116,9 +121,28 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 	}
 	var out []rowContext
 	rightMatched := make([]bool, len(rr))
+	// Hash only the equality conjuncts of ON (USING / NATURAL columns are
+	// equalities too); the full predicate still decides every candidate pair.
+	var index *joinIndex
+	if len(rr) > 8 && len(lr) > 0 {
+		pairs := equiConjuncts(r.On, sampleKeys(lr), sampleKeys(rr))
+		for _, c := range eqCols {
+			pairs = append(pairs, equiPair{left: c, right: c})
+		}
+		index = buildJoinIndexNamed(append(append([]*catalog.Table{}, lt...), rt...), pairs, lr, rr)
+	}
+	allRight := make([]int, len(rr))
+	for i := range allRight {
+		allRight[i] = i
+	}
 	for _, l := range lr {
 		matched := false
-		for i, right := range rr {
+		cands := allRight
+		if index != nil {
+			cands = index.candidates(l)
+		}
+		for _, i := range cands {
+			right := rr[i]
 			ok, err := match(l, right)
 			if err != nil {
 				return nil, nil, err

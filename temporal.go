@@ -1,0 +1,291 @@
+package cqlite
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Temporal tables.
+//
+// EnableHistory keeps every version of every row of a table in
+// _cq_hist_<table>, maintained by triggers inside the writing transaction, so
+// the history is exactly as durable and consistent as the data. Each version
+// has a validity interval [valid_from, valid_to) in microseconds since the
+// epoch (valid_to is NULL for the current version).
+//
+//	db.EnableHistory(ctx, "products")
+//	rows, _ := db.QueryAsOf(ctx, ts, "SELECT * FROM products WHERE id = ?", id)
+//
+// QueryAsOf runs an ordinary SELECT in which every history-enabled table shows
+// the rows as they were at ts, joins and subqueries included. Versions before
+// EnableHistory was called are unknown: existing rows get valid_from = the time
+// history was enabled. A table without a primary key is tracked by row
+// content; RestoreAsOf then is unavailable.
+
+// HistoryOptions configures EnableHistory.
+type HistoryOptions struct {
+	// Retention, when positive, is applied by PurgeHistory: closed versions
+	// older than this are deleted.
+	Retention time.Duration
+}
+
+func histName(table string) string { return "_cq_hist_" + strings.ToLower(table) }
+
+// EnableHistory starts recording row versions of table (idempotent; call it
+// again after adding columns to refresh the triggers).
+func (d *DB) EnableHistory(ctx context.Context, table string, opts ...HistoryOptions) error {
+	t, err := d.userTable(table)
+	if err != nil {
+		return err
+	}
+	pk := pkColumns(t)
+	hist := quoteIdent(histName(t.Name))
+	var colDefs, cols, newVals []string
+	for _, c := range t.Columns {
+		typ := c.DeclType
+		if typ == "" {
+			typ = string(c.Type)
+		}
+		colDefs = append(colDefs, quoteIdent(c.Name)+" "+typ)
+		cols = append(cols, quoteIdent(c.Name))
+		newVals = append(newVals, "NEW."+quoteIdent(c.Name))
+	}
+	exists := d.tableExists(histName(t.Name))
+	if !exists {
+		ddl := fmt.Sprintf(`CREATE TABLE %s (_h_id INTEGER PRIMARY KEY AUTOINCREMENT, _valid_from INTEGER NOT NULL, _valid_to INTEGER, _op TEXT, %s)`, hist, strings.Join(colDefs, ", "))
+		if err := d.execAll(ctx, ddl); err != nil {
+			return err
+		}
+		// Closing and looking up a row's versions goes by key; with the index the
+		// engine finds them directly instead of scanning the whole history.
+		if len(pk) > 0 {
+			if _, err := d.Exec(ctx, fmt.Sprintf(`CREATE INDEX %s ON %s(%s)`, quoteIdent("_cq_hist_k_"+t.Name), hist, quoteIdent(pk[0]))); err != nil {
+				return err
+			}
+		}
+	} else {
+		// New columns since the last call: add them.
+		ht, _ := d.userTable(histName(t.Name))
+		have := map[string]bool{}
+		for _, c := range ht.Columns {
+			have[strings.ToLower(c.Name)] = true
+		}
+		for i, c := range t.Columns {
+			if !have[strings.ToLower(c.Name)] {
+				if _, err := d.Exec(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s`, hist, colDefs[i])); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	// With a primary key a version is found by key. Without one, rows are
+	// identified by their whole content (a multiset): closing a version closes
+	// exactly one open copy of the old row.
+	var closeOld string
+	if len(pk) > 0 {
+		matchOld := make([]string, len(pk))
+		for i, c := range pk {
+			matchOld[i] = quoteIdent(c) + " = OLD." + quoteIdent(c)
+		}
+		closeOld = fmt.Sprintf(`UPDATE %s SET _valid_to = cq_now_us() WHERE _valid_to IS NULL AND %s`, hist, strings.Join(matchOld, " AND "))
+	} else {
+		match := make([]string, len(t.Columns))
+		for i, c := range t.Columns {
+			match[i] = quoteIdent(c.Name) + " IS OLD." + quoteIdent(c.Name)
+		}
+		closeOld = fmt.Sprintf(`UPDATE %s SET _valid_to = cq_now_us() WHERE _h_id = (SELECT min(_h_id) FROM %s WHERE _valid_to IS NULL AND %s)`, hist, hist, strings.Join(match, " AND "))
+	}
+	insertNew := func(op string) string {
+		return fmt.Sprintf(`INSERT INTO %s(_valid_from, _valid_to, _op, %s) VALUES (cq_now_us(), NULL, '%s', %s)`, hist, strings.Join(cols, ", "), op, strings.Join(newVals, ", "))
+	}
+	trig := func(suffix, event, body string) []string {
+		n := quoteIdent("_cq_hist_" + t.Name + "_" + suffix)
+		return []string{"DROP TRIGGER IF EXISTS " + n, fmt.Sprintf("CREATE TRIGGER %s AFTER %s ON %s BEGIN %s; END", n, event, quoteIdent(t.Name), body)}
+	}
+	var stmts []string
+	// A replacing insert (INSERT OR REPLACE) must close the version it replaces.
+	if len(pk) > 0 {
+		stmts = append(stmts, trig("i", "INSERT", closeOld2(hist, pk)+"; "+insertNew("insert"))...)
+	} else {
+		stmts = append(stmts, trig("i", "INSERT", insertNew("insert"))...)
+	}
+	stmts = append(stmts, trig("u", "UPDATE", closeOld+"; "+insertNew("update"))...)
+	stmts = append(stmts, trig("d", "DELETE", closeOld)...)
+	if err := d.execAll(ctx, stmts...); err != nil {
+		return err
+	}
+	if !exists {
+		// Seed the history with the rows that exist now.
+		_, err = d.Exec(ctx, fmt.Sprintf(`INSERT INTO %s(_valid_from, _valid_to, _op, %s) SELECT cq_now_us(), NULL, 'insert', %s FROM %s`,
+			hist, strings.Join(cols, ", "), strings.Join(cols, ", "), quoteIdent(t.Name)))
+		return err
+	}
+	return nil
+}
+
+// DisableHistory stops recording (the recorded history is kept).
+func (d *DB) DisableHistory(ctx context.Context, table string) error {
+	for _, s := range []string{"i", "u", "d"} {
+		if _, err := d.Exec(ctx, "DROP TRIGGER IF EXISTS "+quoteIdent("_cq_hist_"+table+"_"+s)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) historyTables() map[string]string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := map[string]string{}
+	for name := range d.state.Catalog.Tables {
+		if strings.HasPrefix(name, "_cq_hist_") {
+			out[strings.TrimPrefix(name, "_cq_hist_")] = name
+		}
+	}
+	return out
+}
+
+// QueryAsOf runs a SELECT with every history-enabled table it mentions showing
+// its state at ts.
+func (d *DB) QueryAsOf(ctx context.Context, ts time.Time, sql string, args ...any) (*Rows, error) {
+	if k := statementKind(sql); k != "read" {
+		return nil, errors.New("QueryAsOf only runs SELECT statements")
+	}
+	toks := scanSQL(sql)
+	hist := d.historyTables()
+	var ctes []string
+	seen := map[string]bool{}
+	for _, tk := range toks {
+		if _, ok := hist[tk.name]; ok && !seen[tk.name] {
+			seen[tk.name] = true
+			t, err := d.userTable(tk.name)
+			if err != nil {
+				continue // history of a dropped table
+			}
+			cols := make([]string, len(t.Columns))
+			for i, c := range t.Columns {
+				cols[i] = quoteIdent(c.Name)
+			}
+			us := ts.UnixMicro()
+			ctes = append(ctes, fmt.Sprintf(`%s AS (SELECT %s FROM %s WHERE _valid_from <= %d AND (_valid_to IS NULL OR _valid_to > %d))`,
+				quoteIdent(t.Name), strings.Join(cols, ", "), quoteIdent(hist[tk.name]), us, us))
+		}
+	}
+	return d.Query(ctx, addCTEs(sql, toks, ctes), args...)
+}
+
+// RowVersion is one recorded state of a row.
+type RowVersion struct {
+	Op        string // insert or update
+	ValidFrom time.Time
+	ValidTo   time.Time // zero while this is the current version
+	Row       map[string]any
+}
+
+// History lists the versions of the row with the given primary key (or, for a
+// table without one, the row with these column values in table order), oldest first.
+func (d *DB) History(ctx context.Context, table string, key ...any) ([]RowVersion, error) {
+	t, err := d.userTable(table)
+	if err != nil {
+		return nil, err
+	}
+	pk := pkColumns(t)
+	if len(pk) == 0 { // identify the row by all its columns
+		for _, c := range t.Columns {
+			pk = append(pk, c.Name)
+		}
+	}
+	if len(key) != len(pk) {
+		return nil, fmt.Errorf("%s needs %d key values", table, len(pk))
+	}
+	where := make([]string, len(pk))
+	for i, c := range pk {
+		where[i] = quoteIdent(c) + " IS ?"
+	}
+	rows, err := d.queryMaps(ctx, fmt.Sprintf(`SELECT * FROM %s WHERE %s ORDER BY _h_id`, quoteIdent(histName(t.Name)), strings.Join(where, " AND ")), key...)
+	if err != nil {
+		return nil, err
+	}
+	var out []RowVersion
+	for _, r := range rows {
+		v := RowVersion{Op: fmt.Sprint(r["_op"]), ValidFrom: time.UnixMicro(toInt64(r["_valid_from"])), Row: map[string]any{}}
+		if r["_valid_to"] != nil {
+			v.ValidTo = time.UnixMicro(toInt64(r["_valid_to"]))
+		}
+		for _, c := range t.Columns {
+			v.Row[c.Name] = r[c.Name]
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// RestoreAsOf makes the current row with the given key look like it did at ts
+// (re-creating it if it was deleted since). The change is a normal write, so
+// the intervening history is preserved. It fails if the row did not exist at ts.
+func (d *DB) RestoreAsOf(ctx context.Context, table string, ts time.Time, key ...any) error {
+	vs, err := d.History(ctx, table, key...)
+	if err != nil {
+		return err
+	}
+	var at *RowVersion
+	for i := range vs {
+		v := &vs[i]
+		if !v.ValidFrom.After(ts) && (v.ValidTo.IsZero() || v.ValidTo.After(ts)) {
+			at = v
+		}
+	}
+	if at == nil {
+		return fmt.Errorf("%s row %v did not exist at %s", table, key, ts.Format(time.RFC3339Nano))
+	}
+	t, _ := d.userTable(table)
+	pk := pkColumns(t)
+	if len(pk) == 0 {
+		return fmt.Errorf("%w: RestoreAsOf needs a primary key to know which row to restore", errNoPK)
+	}
+	isPK := map[string]bool{}
+	for _, c := range pk {
+		isPK[strings.ToLower(c)] = true
+	}
+	var cols, ph, sets []string
+	var args []any
+	for _, c := range t.Columns {
+		cols = append(cols, quoteIdent(c.Name))
+		ph = append(ph, "?")
+		args = append(args, at.Row[c.Name])
+		if !isPK[strings.ToLower(c.Name)] {
+			sets = append(sets, quoteIdent(c.Name)+" = excluded."+quoteIdent(c.Name))
+		}
+	}
+	pkq := make([]string, len(pk))
+	for i, c := range pk {
+		pkq[i] = quoteIdent(c)
+	}
+	q := fmt.Sprintf(`INSERT INTO %s(%s) VALUES (%s) ON CONFLICT(%s) DO `, quoteIdent(t.Name), strings.Join(cols, ", "), strings.Join(ph, ", "), strings.Join(pkq, ", "))
+	if len(sets) == 0 {
+		q += "NOTHING"
+	} else {
+		q += "UPDATE SET " + strings.Join(sets, ", ")
+	}
+	_, err = d.Exec(ctx, q, args...)
+	return err
+}
+
+// PurgeHistory deletes closed versions that ended more than olderThan ago.
+func (d *DB) PurgeHistory(ctx context.Context, table string, olderThan time.Duration) (int64, error) {
+	res, err := d.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE _valid_to IS NOT NULL AND _valid_to < ?`, quoteIdent(histName(table))), nowMicros()-olderThan.Microseconds())
+	return res.RowsAffected, err
+}
+
+// closeOld2 closes the open version matching NEW's primary key (used by the
+// insert trigger so a replacing insert does not leave two open versions).
+func closeOld2(hist string, pk []string) string {
+	m := make([]string, len(pk))
+	for i, c := range pk {
+		m[i] = quoteIdent(c) + " = NEW." + quoteIdent(c)
+	}
+	return fmt.Sprintf(`UPDATE %s SET _valid_to = cq_now_us() WHERE _valid_to IS NULL AND %s`, hist, strings.Join(m, " AND "))
+}

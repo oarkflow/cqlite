@@ -3,6 +3,51 @@
 ## Unreleased
 
 ### Added
+- **New examples**, each a self-checking scenario with a header explaining what it
+  shows: `upsert_import` (idempotent supplier feed), `job_queue` (durable queue
+  with crashes, retries, dead letters and delayed jobs), `metrics_retention`
+  (rollups and retention on a schedule), `inventory` (no overselling under
+  contention) and `ledger` (double-entry rules in triggers). The basics
+  (`quickstart`, `transactions`, `data_types`, `database_sql`, `concurrency`,
+  `sql_features`) were rewritten as small stories. `go test ./examples/` runs
+  every example and checks each one is documented.
+- **`MergeWith` / `MergeOptions{ApplySchema}`.** A branch's schema changes can
+  now be promoted to the target in the same transaction as its row changes, so
+  everything lands or nothing does. Applied: added columns, dropped columns
+  (unless the branch also added one to that table, which may be a rename and
+  would lose data), created/changed/dropped indexes (built after the rows are
+  merged, so a unique index on a backfilled column works), indexes of new tables,
+  and dropped tables (only if the target's rows are unchanged since the fork).
+  Refused with an explanation: renames, primary-key changes, changes to an
+  existing column's definition, and a target that was migrated independently.
+  `MergeResult.SchemaApplied` lists what was done; `Merge` and `MergeRows` are
+  unchanged and still refuse a branch whose columns differ.
+- **Branch expiry.** `CreateBranchWithOptions(name, BranchOptions{TTL or
+  ExpiresAt})` gives a branch a lifetime. `ExpireBranches` deletes expired
+  branches and their files, `RunBranchJanitor` does so on a timer, an expired
+  branch cannot be opened (`ErrBranchExpired`) and is deleted when it is,
+  `ExtendBranch` / `SetBranchExpiry` move or clear the deadline and
+  `BranchInfos` lists branches with their expiry. Only branches are ever deleted,
+  never the database they were forked from.
+- **Column-level merge.** `Branch.Merge` now merges a row changed on both sides
+  column by column and reports a conflict only for a column both sides changed
+  to different values. `Branch.MergeRows` keeps whole-row conflict detection for
+  tables with cross-column rules.
+- **Event rules.** `DB.EmitOn(EventRule{...})` turns row changes into events
+  declaratively, so applications no longer call `Tx.Emit` for them. A rule
+  compiles to `AFTER INSERT/UPDATE/DELETE` triggers that append to `_cq_events`
+  inside the writing transaction (a rollback emits nothing). Default payload is
+  `{table, op, before, after}` plus `dirty`, the list of changed columns, on
+  updates; no-op updates (and updates that only touch excluded columns) emit
+  nothing. Options: `Topic` (`{table}`/`{op}`), `When` predicate, `Columns`
+  (fire only when one of them changes), `Include`/`Exclude` (keep secrets out of
+  events; BLOBs are omitted by default), custom `Payload` expressions (with
+  `$dirty`), `Key` (defaults to the primary key), and `IncludeRemote` (changes
+  applied by `Sync` do not re-emit by default). Rules persist in
+  `_cq_event_rules`; `ALTER TABLE` (also inside a transaction) regenerates the triggers so new
+  columns show up in later events.
+  Also `DropEventRule`, `EventRules`. `Tx.Emit`/`DB.Emit` remain for events that
+  are not a row change.
 - **GeoJSON storage and queries.** `DB.ImportGeoJSON` loads a FeatureCollection
   (or Feature/geometry) into a table in one transaction, with name, verbatim
   properties, compact geometry and bounding-box columns; `DB.ExportGeoJSON`
@@ -36,8 +81,234 @@
   order, `Query` returns the last statement's rows. Trigger bodies, strings and
   comments are split correctly. Bound parameters are not allowed in scripts.
 - Example `examples/geojson_nepal` (downloads real boundaries).
+- **Durable change log and resumable subscriptions.** `EnableChangeLog(tables...)`
+  installs triggers that append every insert/update/delete to `_cq_log` inside
+  the writing transaction (rolled-back work leaves nothing). `ReadLog`,
+  `ConsumeLog(name, ...)` (a named consumer whose position is stored in the
+  database, so it resumes after a restart; at-least-once; a failing batch stops
+  the consumer instead of being skipped), `TrimLog`, `BackfillChangeLog`.
+- **Events.** Transactional outbox (`Tx.Emit` commits with the data or not at
+  all), topics with consumer groups (`Consume`: workers of a group share events,
+  groups each see all), retries with exponential backoff, dead-letter queue
+  (`DeadLetters`, `RetryDeadLetter`), scheduled events (`EmitOptions.At`),
+  HMAC-signed webhooks (`WebhookHandler`, `VerifyWebhookSignature`) and
+  `ForwardLog` (change log -> topic).
+- **Jobs and durable workflows.** `ScheduleJob`/`RunJobs` keep SQL schedules in
+  the database. `RegisterWorkflow`/`StartWorkflow`/`RunWorkflows`: ordered
+  steps with retries, backoff, timeouts and compensation, progress saved after
+  every step so a crashed process resumes at the step in flight.
+- **Row-level security, column masks, sessions.** `CreatePolicy` (per command,
+  per role, `session.<name>` variables), `CreateMask`, `db.Session(...)`. Reads
+  see protected tables through filtered/masked CTEs of the same name; UPDATE and
+  DELETE get the policy added to their WHERE; every write is verified against
+  the policies (including rows changed by triggers) and rolled back with
+  `ErrPolicyViolation`. Scripts, DDL, PRAGMA, `_cq_` tables, views over
+  protected tables and CTEs that reuse a protected name are refused.
+- **Temporal tables.** `EnableHistory` (trigger-maintained versions with
+  validity intervals), `QueryAsOf(ts, select)` (joins and subqueries see the
+  past), `History`, `RestoreAsOf`, `PurgeHistory`.
+- **Branches.** `CreateBranch` forks a consistent snapshot into an independent
+  database; `Diff`; `Branch.Merge` is a three-way merge against the fork point
+  with conflict detection (`ConflictManual|Theirs|Ours`), new-table support and
+  an atomic apply. (A full copy, not copy-on-write.)
+- **Materialized views.** `CreateMaterializedView` (any query; refresh applies
+  only the row differences; `RunMaterializedViews` keeps them fresh) and
+  `CreateAggregateView` (count/sum with GROUP BY and WHERE, maintained
+  incrementally from the change log: a change touches one group row).
+- **Local-first sync and replication.** `Sync(a, b)` exchanges change-log
+  entries both ways with last-writer-wins per row and no echo; `Replicate`
+  follows a primary; a server can relay between clients. Each transfer batch is
+  applied atomically with its position.
+- **Search and analytics helpers.** `text_score`, `similarity`, `hybrid_score`,
+  `fuzzy_match`, `levenshtein`, `time_bucket`; an index advisor
+  (`EnableQueryStats`, `RecommendIndexes`, `ApplyIndexRecommendation`); a result
+  cache invalidated by writes (`EnableQueryCache`, `QueryCached`); key-value
+  namespaces with TTL (`KV`); optimistic concurrency (`UpdateVersioned`);
+  CSV/JSONL import and export.
+- Examples for each: `examples/changelog`, `events`, `rls`, `temporal`,
+  `branching`, `views_jobs`, `search_advisor`, `workflow`, `sync`, `live`.
+- **Live queries.** `DB.Live(ctx, query, LiveOptions{}, args...)` keeps a SELECT
+  open: a `snapshot` event with the current result, then `added` / `updated`
+  (with per-column old/new values) / `removed` events whenever a commit changes
+  the result, each with a monotonically increasing cursor. Filters, joins (a
+  change to either table updates the joined rows), aggregates, ORDER BY and
+  subqueries all work because the query is re-run on relevant commits and
+  diffed; bursts of commits are coalesced and slow consumers never slow
+  writers. `POST /subscribe` on the HTTP API streams the same events as
+  server-sent events. Example `examples/live`.
+- **Scripts take bound parameters.** Positional arguments are consumed in order,
+  each statement taking as many as it has placeholders; named arguments are
+  visible to every statement.
+- **Polygons across the antimeridian.** A ring whose edge jumps from 178 to
+  -178 is read the short way round and stored cut at +/-180, so
+  `geo_contains`, `geo_distance_to`, areas, intersects/within and the R-tree
+  index work for Fiji, Chukotka and similar shapes.
 
 ### Fixed
+- **Trigger `OLD`/`NEW` could read as NULL after a garbage collection.** Names the
+  parser lowercased (`OLD`, `NEW`, capitalised identifiers) were heap strings
+  referenced only from the parser's arena, memory the collector does not scan, so
+  a collection could free them while a reused trigger body still pointed at them.
+  Change-log entries were then written with every value NULL (about 1 run in 14
+  of a replication test). Lowercased identifiers are now interned in a bounded
+  table, and the other heap objects an arena node pointed to (row-value item
+  lists, `RAISE` action literals, multi-word type names) are stored in the arena.
+- **Change-log and history timestamps could repeat.** `cq_now_us()` returned the
+  raw clock, so two changes in the same microsecond (an insert then a delete of
+  one row) had identical stamps, and last-writer-wins sync, which treats an equal
+  stamp from the same peer as "the very change being re-applied", could skip the
+  second. With the real clock the stamp is now strictly increasing; a clock
+  installed with `SetClock` is still used as given.
+- **The index advisor recommended indexes on the engine's own tables**
+  (`_cq_workflows`, `_cq_events`, ...), which are polled constantly and so always
+  looked hot, and the automatic indexer could have created them. Both now ignore
+  `_cq_*` tables.
+- **`INSERT OR REPLACE` deleted rows it did not collide with.** A partial unique
+  index (`... WHERE active = 1`) only constrains rows inside its `WHERE`, but
+  replace treated any two rows with the same indexed value as colliding, so
+  replacing one inactive row deleted another. It now respects the predicate.
+- **Declared unique indexes were checked by exact type, and scanned in the general
+  path.** A unique index on a `NOCASE` column let `'A'` and `'a'` coexist, one
+  on numeric-looking text let `'1'` and `'1.0'` coexist (the engine treats them
+  as equal everywhere else), and two rows with NULL in a composite unique index
+  were reported as a duplicate (SQL says NULLs never collide). They are now
+  checked with lookups keyed the way the engine compares values, with the NULL
+  rule, which also removes the per-row table scan from inserts, updates, upserts
+  and `REPLACE`.
+- **`TxOptions.Isolation: SerializableIsolation` did nothing** (and neither did
+  `sql.LevelSerializable` through the driver). A serializable transaction that
+  writes now commits only if nothing else committed since it began, which rules
+  out write skew; snapshot isolation (the default) keeps first-committer-wins on
+  rows. Documented on `TxOptions`.
+- **Lost updates between concurrent transactions.** `ErrConflict` was documented
+  as "rows changed since snapshot" but only ever fired for schema changes. When
+  another commit landed first, a transaction's statements were replayed on the
+  new state, so two buyers each taking stock from the same row both committed
+  (62 units sold from 40) and a conditional `UPDATE` that matched in one
+  transaction quietly did nothing at commit while the `INSERT` beside it still
+  ran. Commit now does first-committer-wins on rows: if another commit changed
+  or deleted a row this transaction also changed or deleted, the commit returns
+  `ErrConflict` and the caller retries on fresh data. Transactions that touch
+  different rows, or only insert, still commit side by side.
+- **Parent and child rows could end up attached to the wrong parent.** A
+  transaction that inserted an order and then items using the generated id had
+  the order renumbered when its statements were replayed after another commit,
+  while the items kept the old id (1 of 20 pointed at its own order). A newly
+  inserted row whose rowid another commit already used is now a conflict, so the
+  retry gets a fresh id and everything stays together. Inserts that name their
+  own ids never conflict.
+- **`CHECK` constraints only understood AND-ed comparisons.** `IN`, `NOT IN`,
+  `BETWEEN`, `LIKE`, `OR`, `NOT`, `CASE`, arithmetic and function calls such as
+  `length()` made every insert fail with "unsupported check expression". `CHECK`
+  now evaluates any expression (parsed once and reused), matching SQLite on
+  every case tested including NULL.
+- **A `CREATE VIEW` written across several lines produced a view that could never
+  be queried**, because its body was found by searching for the text `" as "`
+  and `AS` followed by a newline or tab was missed. The body is now located by
+  tokenizing. Views that start with `WITH` (common table expressions) could not
+  be created or queried at all; both now work.
+- **`GROUP BY 1, 2` grouped by the constants** `1` and `2` (everything in one
+  group), and `ORDER BY 1` in an aggregate query ordered by nothing. Column
+  positions are now resolved as in SQLite.
+- **Expressions around aggregates over no rows returned NULL.** An aggregate
+  query without `GROUP BY` always returns one row; `COALESCE(max(x), 0)`,
+  `IFNULL(sum(x), 0)` and `count(*) + 1` over an empty table now give 0, 0 and 1
+  instead of NULL (a common "highest id so far, or 0" idiom).
+- **`strftime()` was off by one second at exact boundaries**:
+  `strftime('%H:%M:%S', 1773136800, 'unixepoch')` gave `09:59:59` for `10:00:00`
+  and `%s` returned one less than the epoch. It now works in whole milliseconds
+  like `datetime()`. `%W` (Monday-first week number, 00-53) used the wrong
+  convention, and `%U` and `%u` were missing.
+- **An upsert reported a change when its `DO UPDATE ... WHERE` was false.**
+  `RowsAffected` is now 0 in that case, as in SQLite, so an import can count the
+  rows it really changed.
+- **`RetryDeadLetter` silently did nothing once the consumer group had moved on.**
+  Groups skip events at or below a low-water mark that advances past finished and
+  dead events; the retried event sat behind it. The mark is now moved back.
+- **A crash ("ran out of hash bits") after the parser's arena was reused.** A
+  function name written in capitals was lowered into the parser's reusable arena
+  and then cached as a map key; the next parse changed the key's bytes. Strings
+  the parser returns no longer live in the arena.
+- **`ON CONFLICT` ignored its target.** `ON CONFLICT(code) DO UPDATE` updated
+  whichever row collided on any unique key, so a row that collided only on the
+  primary key was silently upserted by that key instead of failing, and
+  `ON CONFLICT DO NOTHING` swallowed every insert error, including `NOT NULL`
+  and `CHECK` failures. The clause now acts on the row its target collides with
+  and nothing else, matching SQLite (verified against the `sqlite3` binary):
+  a collision on a different key, or a constraint other than uniqueness, is an
+  error; a collision on the target wins even if the new row also collides
+  elsewhere.
+- **A multi-row `UPDATE` could give a unique column the same value on several
+  rows.** Each row was checked against stale data. The second row now sees the
+  first's new value and the statement fails.
+- **UNIQUE constraints ignored an existing row whose rowid is 0.** Inserts passed
+  `0` as "no row of my own" to the constraint check, so the row holding rowid 0
+  was taken for the row being written and nothing could ever conflict with it
+  (any `UNIQUE` column, unique index or text primary key). Inserts now use a
+  dedicated sentinel.
+- **Quadratic inserts into tables with a non-rowid unique key.** Column-level
+  `UNIQUE` and non-integer single-column `PRIMARY KEY` constraints, and unique
+  indexes against rows staged in the current transaction, were checked by
+  scanning every row (32,000 inserts took over a minute). They now use runtime
+  indexes maintained with the real ones, and a keyed lookup over staged rows
+  (32,000 inserts take about 70 ms in a transaction and about 1 s one by one).
+  The keys mirror the engine's own equality (numbers compare as numbers,
+  numeric-looking text as numbers, NOCASE and RTRIM fold), so the lookup finds
+  exactly the duplicates a scan would, for every collation and column type.
+  `INSERT OR REPLACE` and `ON CONFLICT` find the colliding row through the same
+  indexes instead of scanning the table and rebuilding every index per statement.
+- **Data loss merging a branch that changed a table's primary key.** The row
+  keys no longer matched, so the target's rows were deleted under one key and not
+  re-inserted under the other (the table ended up empty while `Merge` reported
+  rows applied). `Merge` now refuses, before changing anything, when the primary
+  key or the column set differs between the branch and its target, with an error
+  saying to migrate the target first. Previously an added or renamed column
+  failed half way, and a dropped column was silently ignored. Index changes on a
+  branch are now reported (`Result.Schema`, `Diff`) instead of being invisible;
+  they are never applied by a merge.
+- **Runtime crash `fatal error: found bad pointer in Go heap`.** The parser
+  reuses its arena between statements but did not zero it. AST nodes are written
+  into the arena through typed pointers, so each store carries a GC write
+  barrier; while a collection was marking, the barrier read the stale text left
+  by an earlier parse (for example `old`) as a pointer and aborted the process.
+  It needed a GC cycle to overlap a parse, so it was rare (about one run in four
+  of the full test suite, more often under `GOGC=10`). `arena.reset` now zeroes
+  the memory it keeps.
+- **AST lifetime hardening.** Parsed ASTs live in arena memory the garbage
+  collector does not scan, so a tree is valid only while its parser and source
+  string stay reachable. `sqlparser.ParseExpression` dropped its parser and could
+  return a tree spanning several slabs; it now guarantees a single slab.
+  `parseOneUnpooled` and `parseViewSelectStatement` returned an AST with nothing
+  keeping the parser alive; they now return a release function that pins it,
+  which every caller defers.
+- **Quadratic bulk `UPDATE`.** Every updated row re-scanned the whole table to
+  check unique and primary-key constraints, even when the update did not touch
+  those columns. An unchanged key is now skipped (an 8,000-row update went from
+  1.3 s to 28 ms, and cost is linear in rows). A new row whose `INTEGER PRIMARY
+  KEY` is the rowid is checked with the rowid lookup instead of a scan, which
+  makes insert-heavy trigger bodies (such as event rules) linear too.
+- **Global trigger lock.** Statements on tables with triggers took a
+  process-wide exclusive lock and every query took its read side, so unrelated
+  databases and readers serialized behind trigger-firing writes. OLD/NEW
+  bindings are now scoped to the executing state (and goroutine), the lock is
+  gone, and parsed trigger programs are reused instead of re-parsed per row.
+- `ORDER BY ja.id, jb.id` with two output columns named `id` sorted by the wrong
+  one; a join's `ON` ignored column collations (`COLLATE NOCASE`).
+- `DropBranch` removes the branches directory once its last branch is gone
+  (it was left behind, one empty directory per database), including after the
+  database was reopened under a different internal path.
+- `Branch.Diff` / `Merge` now report a column added by `ALTER TABLE` as a schema
+  change; the comparison only looked at the stored `CREATE TABLE` text, which
+  `ALTER TABLE` does not rewrite.
+- Updating an `INTEGER PRIMARY KEY` left the old rowid in place, so
+  `WHERE id = <new value>` found nothing and the row could not be deleted.
+- A subquery in the WHERE of an `UPDATE`/`DELETE` was re-evaluated after the
+  statement had changed earlier rows (`DELETE ... WHERE rowid IN (SELECT ...
+  LIMIT 1)` removed every matching row).
+- A data race between `Exec` and concurrent readers on the connection counters.
+- `INSERT ... ON CONFLICT DO UPDATE` did not fire UPDATE triggers.
+- `GROUP BY <select alias>` grouped every row together when the alias named an
+  expression.
 - **Crash:** `LIMIT 9223372036854775807 OFFSET n` (and similar sums near the
   int64 limit) panicked the process; limit windows are now overflow-safe.
 - **`IN` / `NOT IN` three-valued logic.** `x NOT IN (..., NULL)` now yields no
@@ -106,25 +377,110 @@
 - The generic SELECT path no longer clones every row map for the first table
   (about 2x faster).
 
+### Changed (former known limitations, now fixed)
+- **Replicated database (`cluster`, `cluster/raft`).** A dependency-free Raft
+  implementation (pre-vote, log replication, commit by majority, snapshots and
+  compaction, linearizable reads, fault-injecting in-memory network) and
+  `cluster.Node`, which replicates SQL statements: every node executes the same
+  statements in the same order against its own cqlite database, the applied
+  index is committed with each statement (a restart cannot repeat one), logs
+  live in a cqlite database (`DBStorage`) and nodes talk over HTTP
+  (`HTTPTransport`, `RaftHandler`). Non-deterministic statements (`random()`,
+  `now()`, `uuid()`, `date('now')`) are refused. Tested with partitions,
+  crashes, restarts, snapshot catch-up and a chaos run (thousands of writes,
+  none lost). Membership is fixed at start-up. Example `examples/cluster`.
+- **Engine performance** (see `BENCHMARKS.md`): hash joins (a 1,000 × 1,000
+  join 1.5 s → 5 ms), `UPDATE ... SET v = ? WHERE id = ?` no longer scans the
+  table (9.7 ms → 0.19 ms), equality conjuncts inside `AND` use indexes, OLD/NEW
+  in triggers count as constants, and uncorrelated subqueries run once per
+  statement (a 7 s update → 3 ms).
+- **Benchmarks** for every feature and change: `BENCHMARKS.md`, `make
+  bench-modern`, `make bench-compare` (A/B against a git ref). They led to:
+  consumer-group claims without a join (about 170× faster), sync reading the
+  destination log once per batch (10–20× faster), a cheaper exact
+  polygon-distance pass (4–5× faster than the first version), removal of a
+  racy primary-key cache, and `Options.NonAtomicScripts` (scripts of two or
+  more writes are atomic by default, about 5× the cost of the old
+  statement-by-statement run).
+- **HTTP API** exposes the modern layer: `/events/*` (emit, poll, ack, nack,
+  dead letters), `/log`, `/log/cursor`, `/sync/push`, `/sync/cursor`, `/asof`,
+  `/history`, `/workflows/*`, `/jobs`, `/advisor`, and under `/admin/*` (needs
+  `AdminToken`, `cqlited --admin-token`) change logs, history, policies,
+  masks, jobs, views and branches (create, query, exec, diff, merge, drop).
+  `SessionResolver` maps each request to a policy session.
+- **Branches are file-level copy-on-write.** Segment files are write-once, so
+  a branch (and its merge base) hard-links them instead of copying the data.
+- **Policies can be enforced on plain handles**: `Options.EnforcePolicies` /
+  `SetEnforcePolicies`; `Trusted(ctx)` opts trusted code out;
+  `ErrProtectedTable`.
+- **Index advisor can act**: `AutoIndexOnce` / `EnableAutoIndexing` create the
+  most valuable missing indexes within caps (`MaxIndexes`, `MaxPerPass`) and
+  retire the `cq_auto_*` indexes nothing wants any more.
+- **Consumer groups work across handles and processes**: claims are
+  compare-and-set statements on the delivery row.
+- **Column merge strategies for sync**: `SetMergeStrategy` with `counter`
+  (concurrent increments/decrements all count), `max`, `min`, `set` (union).
+- **Tables without a primary key** work with history (rows identified by
+  content), branch merge and sync (rows treated as a multiset).
+- **Live queries on a single table are incremental** (filter + projection,
+  expressions allowed): cost is proportional to the changes, not the result.
+- **Ambiguous columns are an error.** An unqualified name present in two joined
+  sources (`SELECT n FROM t t1, t t2`) now fails with `ambiguous column name: n`
+  as in SQLite. USING / NATURAL columns, select-list aliases in ORDER BY /
+  GROUP BY / HAVING and qualified names are unaffected. The check is static and
+  only reports collisions it can prove (it skips derived tables and
+  table-valued functions), so it can miss an ambiguity but never invents one.
+- **Unknown functions are reported up front**, even in a branch that never runs
+  (`0 AND no_such_fn(1)` -> `no such function: no_such_fn`). CREATE statements
+  are not checked, so a view or trigger may name a function registered later.
+- **Recursive CTEs honour an outer LIMIT.** `WITH RECURSIVE r(n) AS (SELECT 1
+  UNION ALL SELECT n+1 FROM r) SELECT n FROM r [WHERE ...] LIMIT 10` generates
+  only as many rows as needed (the budget grows until the LIMIT is met, up to
+  `SetMaxRecursiveCTERows`). This applies when the outer query reads that one
+  CTE with no ORDER BY, aggregate, DISTINCT, join or subquery; otherwise the
+  CTE still needs its own termination condition.
+- **Multi-statement scripts are atomic.** A script of plain data/DDL statements
+  runs in one transaction (or behind a savepoint inside `BEGIN` / a `Tx`): if a
+  statement fails, none of the earlier ones stays applied. Scripts that manage
+  their own transaction, or run PRAGMA / ATTACH / VACUUM, keep the
+  statement-by-statement behaviour of `sqlite3_exec`.
+- **Distances to polygon edges are exact** (sphere, any latitude, any edge
+  length) instead of approximate near the poles. Edges are straight in
+  longitude/latitude as RFC 7946 defines them.
+
 ### Known limitations
-- Ambiguous unqualified column names (the same name in two joined tables) are
-  resolved to one of them instead of raising "ambiguous column name"; qualify
-  columns in joins.
-- An unknown function that sits in a branch that is never evaluated
-  (`0 AND no_such_fn(1)`) is not reported, because functions are resolved when
-  evaluated.
-- Recursive CTEs are materialised eagerly: one that only stops because an outer
-  `LIMIT` is reached needs a termination condition (or `LIMIT`) inside the CTE.
-  The guard is 1,000,000 rows, adjustable with `SetMaxRecursiveCTERows`.
-- Multi-statement scripts cannot take bound parameters, and statements already
-  run before a failing one are not rolled back unless the script uses
-  `BEGIN ... COMMIT` (the same as `sqlite3_exec`).
-- Geometry: polygon edges that themselves cross the antimeridian are not
-  supported (GeoJSON data is split at +-180, as RFC 7946 requires); distance to
-  an edge uses a local flat projection (well under 1% error for edges up to a
-  few hundred km, degrading within about a degree of a pole); `geo_within` is
-  exact for simple shapes and polygons with holes but does not repair invalid
-  (self-intersecting) polygons.
+- Geometry: `geo_within` is exact for simple shapes and polygons with holes
+  but does not repair invalid (self-intersecting) polygons. A ring that
+  encircles a pole cannot be cut at the antimeridian and is stored as given.
+  A point exactly on longitude +-180 is treated as inside a cut polygon when it
+  is inside on either side.
+- Not implemented (out of scope for an embedded single-process engine, or
+  future work): distributed consensus, sharding, multi-region replication,
+  WebAssembly extensions, graph `MATCH` queries, columnar/LSM/tiered storage,
+  GraphQL/gRPC endpoints, CRDT *text* types, resource-group quotas, Parquet and
+  Arrow, and new SQL syntax (`SUBSCRIBE`, `AS OF`, `CREATE BRANCH`, `CREATE
+  POLICY` are Go APIs, mirrored over HTTP).
+- Live queries over joins, aggregates, DISTINCT, LIMIT, subqueries, views and
+  CTEs are maintained by re-running the query per relevant commit batch, so
+  they suit result sets of up to thousands of rows; only single-table
+  filter/projection queries are maintained row by row (`LiveQuery.Incremental`).
+  Live queries are not durable and have no per-user authorization beyond the
+  database's own.
+- Branches hard-link the write-once checkpoint segment files, so creating one
+  costs time proportional to the number of files plus the catalog and
+  write-ahead log, not to the data; a filesystem without hard links falls back
+  to copying. A changed table writes new segments in its own directory;
+  unchanged ones stay shared.
+- Counter and set merge strategies count each change once per peer, so peers
+  must form a tree (clients around a server, or a chain), not a mesh with two
+  routes between peers. Text columns still merge last-writer-wins.
+- With `EnforcePolicies`, a statement is blocked by the names it mentions (a
+  column named like a protected table is blocked too), and the change log and
+  history of protected tables are unreadable without a trusted context.
+  Administrative functions on protected tables (history seeding, import,
+  materialized views, branches, backup) need `Trusted(ctx)`. Without it, `DB`
+  handles are trusted and only a `Session` enforces policies.
+- Automatic indexing only creates and retires indexes it named `cq_auto_*`.
 - GeoJSON indexes are in-memory snapshots; call `RefreshGeoJSONIndex` after the
   table changes. `ImportGeoJSON` reads the whole document into memory
   (`MaxBytes`, default 512 MiB).

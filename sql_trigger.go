@@ -3,8 +3,10 @@ package cqlite
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	catalog "github.com/oarkflow/cqlite/internal/catalog"
 	"github.com/oarkflow/cqlite/internal/sqlparser"
@@ -28,40 +30,65 @@ func raiseSignal(action, message string) error {
 	return &triggerSignal{action: action, message: message}
 }
 
-// activeTriggerRows holds the OLD/NEW bindings for the trigger currently
-// firing. triggerScopeMu excludes unrelated statement evaluation while these
-// bindings are installed.
-var activeTriggerRows map[string]map[string]any
+// Trigger OLD/NEW bindings are scoped to the goroutine running the statement.
+// A statement (including every trigger program it fires) executes
+// synchronously on one goroutine, so concurrent statements on any number of
+// databases bind their own rows without excluding one another. trigActive is a
+// cheap gate: while no trigger is running anywhere, lookups cost one atomic load.
+var (
+	trigBindings sync.Map // goroutine id -> map[string]map[string]any
+	trigActive   atomic.Int64
+)
 
-// triggerScopeMu protects activeTriggerRows. Ordinary statement evaluation
-// takes a shared lock; statements that may fire triggers take the exclusive
-// lock for the whole execution so OLD/NEW bindings cannot leak across DBs.
-var triggerScopeMu sync.RWMutex
-
-func lockTriggerScopeForStatement(s *persistedState, stmt ast.Statement) func() {
-	if s != nil && len(s.Catalog.Triggers) > 0 {
-		switch stmt.(type) {
-		case *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt:
-			triggerScopeMu.Lock()
-			return triggerScopeMu.Unlock
+// goroutineID returns the current goroutine's id (never reused within a process).
+func goroutineID() uint64 {
+	var buf [32]byte
+	n := runtime.Stack(buf[:], false)
+	// "goroutine 123 [running]..."
+	var id uint64
+	for _, c := range buf[10:n] {
+		if c < '0' || c > '9' {
+			break
 		}
+		id = id*10 + uint64(c-'0')
 	}
-	triggerScopeMu.RLock()
-	return triggerScopeMu.RUnlock
+	return id
+}
+
+// currentTriggerRows returns the OLD/NEW bindings of the trigger running on
+// this goroutine, or nil.
+func currentTriggerRows() map[string]map[string]any {
+	if trigActive.Load() == 0 {
+		return nil
+	}
+	if v, ok := trigBindings.Load(goroutineID()); ok {
+		return v.(map[string]map[string]any)
+	}
+	return nil
 }
 
 // triggerLookup resolves an identifier against the active trigger's OLD/NEW
 // pseudo-rows. A missing binding reports not-ok so ordinary row resolution
-// still applies.
-func triggerLookup(qualifier, name string) (any, bool) {
-	if activeTriggerRows == nil {
+// still applies. When the evaluator knows its state (b.state) the bindings come
+// from it directly; otherwise they are found by goroutine.
+func triggerLookup(b *binder, qualifier, name string) (any, bool) {
+	if qualifier == "" || trigActive.Load() == 0 {
 		return nil, false
 	}
 	q := catalog.Normalize(qualifier)
 	if q != "old" && q != "new" {
 		return nil, false
 	}
-	row, ok := activeTriggerRows[q]
+	var rows map[string]map[string]any
+	if b != nil && b.state != nil && b.state.trig != nil {
+		rows = b.state.trig
+	} else {
+		rows = currentTriggerRows()
+	}
+	if rows == nil {
+		return nil, false
+	}
+	row, ok := rows[q]
 	if !ok {
 		return nil, false
 	}
@@ -70,9 +97,11 @@ func triggerLookup(qualifier, name string) (any, bool) {
 }
 
 // withTriggerRows installs OLD/NEW bindings for the duration of one trigger
-// program and returns a restore function.
-func withTriggerRows(oldRow, newRow map[string]any) func() {
-	prev := activeTriggerRows
+// program, on the executing state and on this goroutine, and returns a restore
+// function.
+func withTriggerRows(s *persistedState, oldRow, newRow map[string]any) func() {
+	id := goroutineID()
+	prev, hadPrev := trigBindings.Load(id)
 	scope := make(map[string]map[string]any, 2)
 	if oldRow != nil {
 		scope["old"] = oldRow
@@ -80,8 +109,24 @@ func withTriggerRows(oldRow, newRow map[string]any) func() {
 	if newRow != nil {
 		scope["new"] = newRow
 	}
-	activeTriggerRows = scope
-	return func() { activeTriggerRows = prev }
+	trigBindings.Store(id, scope)
+	trigActive.Add(1)
+	var prevState map[string]map[string]any
+	if s != nil {
+		prevState = s.trig
+		s.trig = scope
+	}
+	return func() {
+		if s != nil {
+			s.trig = prevState
+		}
+		if hadPrev {
+			trigBindings.Store(id, prev)
+		} else {
+			trigBindings.Delete(id)
+		}
+		trigActive.Add(-1)
+	}
 }
 
 // execCreateTrigger persists a trigger definition.
@@ -177,6 +222,71 @@ func execDropTrigger(s *persistedState, st *ast.DropTriggerStmt) (Result, error)
 	return Result{}, nil
 }
 
+// Parsed trigger programs are pooled by their SQL text, so a trigger firing once
+// per row does not re-parse its WHEN clause and body each time. A pool hands an
+// AST to one goroutine at a time, so no AST is ever executed concurrently.
+var (
+	bodyPools sync.Map // body SQL -> *sync.Pool of *sqlparser.OwnedStatements
+	whenPools sync.Map // WHEN SQL -> *sync.Pool of ast.Expr
+)
+
+func poolFor(m *sync.Map, key string, _ func() (any, error)) *sync.Pool {
+	if v, ok := m.Load(key); ok {
+		return v.(*sync.Pool)
+	}
+	v, _ := m.LoadOrStore(key, &sync.Pool{})
+	return v.(*sync.Pool)
+}
+
+// borrowTriggerBody returns a parsed body and a function giving it back.
+func borrowTriggerBody(body string) (*sqlparser.OwnedStatements, func(), error) {
+	pool := poolFor(&bodyPools, body, nil)
+	if v := pool.Get(); v != nil {
+		owned := v.(*sqlparser.OwnedStatements)
+		return owned, func() { pool.Put(owned) }, nil
+	}
+	owned, err := parseTriggerBody(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	return owned, func() { pool.Put(owned) }, nil
+}
+
+// pooledWhen keeps a parsed WHEN expression together with its source text. The
+// AST aliases the source string through arena memory that the garbage collector
+// does not scan, so the string must stay reachable for as long as the AST does.
+type pooledWhen struct {
+	expr ast.Expr
+	src  string
+}
+
+func borrowTriggerWhen(when string) (ast.Expr, func(), error) {
+	expr, giveBack, err := borrowExpr(when)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid trigger WHEN clause: %w", err)
+	}
+	return expr, giveBack, nil
+}
+
+// borrowExpr returns a parsed expression for src from a pool keyed by its text,
+// and a function that gives it back. An expression is handed to one goroutine at
+// a time, so evaluating it never races, and it is parsed once however often it
+// runs (a trigger's WHEN, a CHECK constraint).
+func borrowExpr(src string) (ast.Expr, func(), error) {
+	pool := poolFor(&whenPools, src, nil)
+	if v := pool.Get(); v != nil {
+		pw := v.(*pooledWhen)
+		return pw.expr, func() { pool.Put(pw) }, nil
+	}
+	own := strings.Clone(src) // private copy: its lifetime is tied to the pooled entry, not the caller's
+	expr, err := sqlparser.ParseExpression(own)
+	if err != nil {
+		return nil, nil, err
+	}
+	pw := &pooledWhen{expr: expr, src: own}
+	return pw.expr, func() { pool.Put(pw) }, nil
+}
+
 // parseTriggerBody splits a trigger body into statements. The returned list
 // owns its parse arena: trigger steps execute further SQL, and those nested
 // parses must not clobber the body's AST.
@@ -249,7 +359,7 @@ func updateOfTouches(triggerCols, changedCols []string) bool {
 // It returns false when the body raised RAISE(IGNORE).
 func runOneTrigger(s *persistedState, tr *catalog.Trigger, ctx triggerContext) (bool, error) {
 	if tr.WhenSQL != "" {
-		restore := withTriggerRows(ctx.oldRow, ctx.newRow)
+		restore := withTriggerRows(s, ctx.oldRow, ctx.newRow)
 		pass, err := evalTriggerWhen(s, tr.WhenSQL, ctx)
 		restore()
 		if err != nil {
@@ -263,11 +373,12 @@ func runOneTrigger(s *persistedState, tr *catalog.Trigger, ctx triggerContext) (
 			return true, nil
 		}
 	}
-	owned, err := parseTriggerBody(tr.BodySQL)
+	owned, giveBack, err := borrowTriggerBody(tr.BodySQL)
 	if err != nil {
 		return false, err
 	}
-	restore := withTriggerRows(ctx.oldRow, ctx.newRow)
+	defer giveBack()
+	restore := withTriggerRows(s, ctx.oldRow, ctx.newRow)
 	defer restore()
 	for _, stmt := range owned.Stmts() {
 		if err := execTriggerStep(s, stmt); err != nil {
@@ -286,10 +397,11 @@ func runOneTrigger(s *persistedState, tr *catalog.Trigger, ctx triggerContext) (
 
 // evalTriggerWhen evaluates a trigger WHEN clause.
 func evalTriggerWhen(s *persistedState, whenSQL string, _ triggerContext) (bool, error) {
-	expr, err := sqlparser.ParseExpression(whenSQL)
+	expr, giveBack, err := borrowTriggerWhen(whenSQL)
 	if err != nil {
-		return false, fmt.Errorf("invalid trigger WHEN clause: %w", err)
+		return false, err
 	}
+	defer giveBack()
 	b := binder{}
 	v, err := evalExprState(s, expr, map[string]any{}, &b)
 	if err != nil {
@@ -300,6 +412,10 @@ func evalTriggerWhen(s *persistedState, whenSQL string, _ triggerContext) (bool,
 
 // execTriggerStep runs one statement of a trigger program.
 func execTriggerStep(s *persistedState, stmt ast.Statement) error {
+	// A trigger changes data in the middle of the statement that fired it, so
+	// cached subquery results from before it are stale.
+	s.resetSubqueryCache()
+	defer s.resetSubqueryCache()
 	switch st := stmt.(type) {
 	case *ast.RaiseTriggerStmt:
 		action := strings.ToLower(string(st.Action))

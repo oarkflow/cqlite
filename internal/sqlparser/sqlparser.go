@@ -142,3 +142,6 @@ func Tokenize(src []byte, buf []Token) []Token {
 func TokenizeAll(src []byte, buf []Token) []Token {
 	return lexer.TokenizeAll(src, buf)
 }
+
+// FuncNames returns the lower-case names of the function calls seen while parsing.
+func (p *Parser) FuncNames() []string { return p.p.FuncNames() }

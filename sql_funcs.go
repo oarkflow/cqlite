@@ -264,7 +264,7 @@ func callExtendedFunc(name string, args []any) (any, error) {
 // trigger program and raises a control-flow signal rather than a value:
 // RAISE(IGNORE) with no message, or RAISE(level, message) with both.
 func fnRaise(args []any) (any, error) {
-	if activeTriggerRows == nil {
+	if currentTriggerRows() == nil {
 		return nil, errors.New("RAISE() may only be used within a trigger-program")
 	}
 	if len(args) == 1 {

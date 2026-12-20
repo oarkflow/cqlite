@@ -49,6 +49,9 @@ type DB struct {
 	explicitMu   sync.Mutex
 	explicitTx   *Tx
 	hasAttached  atomic.Bool
+	// flags holds hot-path switches of the modern layer (query stats on,
+	// policy enforcement overridden/on) so a statement checks one atomic word.
+	flags atomic.Uint32
 	// attached holds databases opened by ATTACH, keyed by schema name.
 	attachedMu sync.RWMutex
 	attached   map[string]*attachedDB
@@ -542,9 +545,13 @@ func (d *DB) Begin(ctx context.Context, opts TxOptions) (*Tx, error) {
 	}
 	d.mu.Lock()
 	writes := d.state.clone()
+	var base persistedState
+	if !opts.ReadOnly && !d.opts.ReadOnly {
+		base = d.state.clone() // shares rows copy-on-write: O(tables), not O(rows)
+	}
 	baseApplied := d.applied
 	d.mu.Unlock()
-	return &Tx{db: d, tx: d.txmgr.Begin(opts.Isolation), writes: writes, baseApplied: baseApplied, readOnly: opts.ReadOnly || d.opts.ReadOnly}, nil
+	return &Tx{db: d, tx: d.txmgr.Begin(opts.Isolation), writes: writes, base: base, baseApplied: baseApplied, readOnly: opts.ReadOnly || d.opts.ReadOnly}, nil
 }
 
 // acquireWriteLock waits for a cross-process writer to finish instead of
@@ -604,6 +611,9 @@ func (d *DB) acquireWriteGate(ctx context.Context) error {
 func (d *DB) releaseWriteGate() { d.writeGate <- struct{}{} }
 
 func (d *DB) Exec(ctx context.Context, query string, args ...any) (Result, error) {
+	if err := d.guardPolicies(ctx, query); err != nil {
+		return Result{}, err
+	}
 	if stmts, err := d.scriptOf(query); err != nil {
 		return Result{}, err
 	} else if stmts != nil {
@@ -619,13 +629,20 @@ func (d *DB) Exec(ctx context.Context, query string, args ...any) (Result, error
 	defer cancel()
 	res, err := d.execGuarded(ctx, query, args...)
 	if err == nil {
+		// Readers copy d.state under d.mu, so publish conn under it too.
+		d.mu.Lock()
 		if d.state.conn == nil {
 			d.state.conn = &connStats{}
 		}
-		d.state.conn.changes.Store(res.RowsAffected)
-		d.state.conn.totalChanges.Add(res.RowsAffected)
+		conn := d.state.conn
+		d.mu.Unlock()
+		conn.changes.Store(res.RowsAffected)
+		conn.totalChanges.Add(res.RowsAffected)
 		if res.LastInsertID != 0 {
-			d.state.conn.lastInsertRow.Store(res.LastInsertID)
+			conn.lastInsertRow.Store(res.LastInsertID)
+		}
+		if kind == "ddl" {
+			d.afterDDL(ctx, query)
 		}
 	}
 	d.audit(kind, query, res.RowsAffected, err, start)
@@ -977,9 +994,7 @@ func (d *DB) execDirect(ctx context.Context, query string, args ...any) (Result,
 		d.state.ensureRuntime()
 		before := deepCloneState(d.state)
 		d.state.NextTx = next
-		triggerScopeMu.RLock()
 		res, fast, err := fastDirectDML(&d.state, stmt, args)
-		triggerScopeMu.RUnlock()
 		if err != nil {
 			d.state = before
 			return directExecution{handled: true, err: err}, nil
@@ -1461,22 +1476,160 @@ func (d *DB) recordCommitTableLocked(txid uint64, table string, ids map[int64]bo
 	d.appendCommitLogLocked(commitWriteSet{txid: txid, tables: tables})
 }
 
-// checkWriteConflicts reports ErrConflict when tx's write set (diffed
-// against its snapshot base) overlaps commits after baseApplied.
+// checkWriteConflicts implements first-committer-wins snapshot isolation.
+//
+// A transaction works on a snapshot. If other transactions committed since it
+// began, it may still commit as long as they touched different rows; but if one
+// of them changed or deleted a row this transaction also changed or deleted, the
+// transaction's decision was based on data that is no longer true (a "take 3
+// units if at least 3 are left" that read 5 when another buyer has since taken
+// 4) and committing it would silently overwrite the other change. That is
+// ErrConflict, and the caller retries on fresh data.
+//
+// A newly inserted row conflicts only when another commit used the same rowid.
+// That is what happens when both took the next automatic id from the same
+// snapshot, and it matters: committing replays the transaction's statements on
+// the latest state, which would renumber the row, while any row the transaction
+// wrote that refers to the generated id (an order's items) would keep the old
+// number and end up pointing at someone else's order. Inserts that do not
+// collide, including ones that name their own ids, never conflict.
 func (d *DB) checkWriteConflicts(tx *Tx) error {
 	if d.applied == tx.baseApplied {
 		return nil
 	}
-	// Compute tx write set vs its base snapshot is not stored; approximate
-	// with tables touched by ops. Whole-table overlap with an intervening
-	// commit on the same table is a conflict only when the intervening
-	// commit changed rows (not pure inserts with fresh rowids) — we cannot
-	// distinguish cheaply, so only conflict when both sides are known
-	// row-level or the schema changed.
 	if tx.writes.Pragmas.SchemaVer != d.state.Pragmas.SchemaVer {
 		return ErrConflict
 	}
+	// Serializable: a transaction that writes commits only if it is still the
+	// next one in line, i.e. nothing else committed since it began. Anything it
+	// read is then still true, which rules out write skew (two transactions each
+	// checking a rule on rows the other changes). It is stricter than needed (a
+	// commit to an unrelated table also conflicts) but never wrong.
+	if tx.tx != nil && tx.tx.Isolation == txn.SerializableIsolation {
+		return ErrConflict
+	}
+	mine := changedRows(tx.base, tx.writes)
+	if len(mine) == 0 {
+		return nil
+	}
+	theirs := d.rowsChangedSince(tx)
+	for table, rows := range mine {
+		other, touched := theirs[table]
+		if !touched {
+			continue
+		}
+		if other == nil { // the whole table changed (dropped, rewritten)
+			return ErrConflict
+		}
+		for id := range rows {
+			if other[id] {
+				return ErrConflict
+			}
+		}
+	}
 	return nil
+}
+
+// allRows is a table's rows including staged inserts.
+func allRows(td *tableData) []rowVersion {
+	if td == nil {
+		return nil
+	}
+	if len(td.Pending) == 0 {
+		return td.Rows
+	}
+	out := make([]rowVersion, 0, len(td.Rows)+len(td.Pending))
+	out = append(out, td.Rows...)
+	return append(out, td.Pending...)
+}
+
+// changedRows returns, per table, the rowids that after changed relative to
+// base: rows that existed and were modified or deleted, and rows that are new.
+func changedRows(base, after persistedState) map[string]map[int64]bool {
+	var out map[string]map[int64]bool
+	for name, afterData := range after.Tables {
+		baseData := base.Tables[name]
+		if baseData == nil || afterData == nil {
+			continue
+		}
+		before, now := allRows(baseData), allRows(afterData)
+		upserts, deletes := diffRows(before, now)
+		if len(upserts) == 0 && len(deletes) == 0 {
+			continue
+		}
+		changed := make(map[int64]bool, len(upserts)+len(deletes))
+		for _, id := range deletes {
+			changed[id] = true
+		}
+		for _, r := range upserts {
+			changed[r.RowID] = true
+		}
+		if len(changed) > 0 {
+			if out == nil {
+				out = map[string]map[int64]bool{}
+			}
+			out[name] = changed
+		}
+	}
+	return out
+}
+
+// rowsChangedSince returns, per table, the rowids changed by commits made after
+// tx began. It reads the commit log when that covers every intervening commit
+// and otherwise compares the current state with the transaction's snapshot.
+func (d *DB) rowsChangedSince(tx *Tx) map[string]map[int64]bool {
+	want := d.applied - tx.baseApplied
+	covered := uint64(0)
+	out := map[string]map[int64]bool{}
+	for _, ws := range d.commitLog {
+		if ws.txid <= tx.baseApplied || ws.txid > d.applied {
+			continue
+		}
+		covered++
+		for table, rows := range ws.tables {
+			if rows == nil {
+				out[table] = nil
+				continue
+			}
+			if cur, seen := out[table]; seen && cur == nil {
+				continue
+			}
+			if out[table] == nil {
+				out[table] = map[int64]bool{}
+			}
+			for id := range rows {
+				out[table][id] = true
+			}
+		}
+	}
+	if covered == want {
+		return out
+	}
+	// The log is bounded and does not record every kind of commit: compare.
+	out = map[string]map[int64]bool{}
+	for name, cur := range d.state.Tables {
+		baseData := tx.base.Tables[name]
+		if cur == nil {
+			continue
+		}
+		if baseData == nil {
+			out[name] = nil
+			continue
+		}
+		upserts, deletes := diffRows(allRows(baseData), allRows(cur))
+		if len(upserts)+len(deletes) == 0 {
+			continue
+		}
+		set := make(map[int64]bool, len(upserts)+len(deletes))
+		for _, r := range upserts {
+			set[r.RowID] = true
+		}
+		for _, id := range deletes {
+			set[id] = true
+		}
+		out[name] = set
+	}
+	return out
 }
 
 // syncOff reports synchronous=OFF: no fsync anywhere, including
@@ -2285,6 +2438,9 @@ func syncDir(path string) error {
 }
 
 func (d *DB) Query(ctx context.Context, query string, args ...any) (*Rows, error) {
+	if err := d.guardPolicies(ctx, query); err != nil {
+		return nil, err
+	}
 	if stmts, err := d.scriptOf(query); err != nil {
 		return nil, err
 	} else if stmts != nil {
@@ -2381,7 +2537,8 @@ func (d *DB) queryMaintenancePragma(ctx context.Context, query string) (*Rows, b
 
 func (d *DB) queryGuarded(ctx context.Context, query string, args ...any) (*Rows, error) {
 	if d.hasAttached.Load() {
-		if stmt, err := parseOneUnpooled(query); err == nil {
+		if stmt, release, err := parseOneUnpooled(query); err == nil {
+			defer release()
 			if selectStmt, ok := stmt.(*ast.SelectStmt); ok {
 				schemas := selectSchemaNames(selectStmt)
 				if len(schemas) > 1 {
@@ -2453,8 +2610,6 @@ func (d *DB) queryAttachedSelect(ctx context.Context, query string, args []any, 
 		}
 		addCompositeSchema(&view, schema, ad.db.snapshotForRead(), false)
 	}
-	triggerScopeMu.RLock()
-	defer triggerScopeMu.RUnlock()
 	rows, err := queryRows(ctx, &view, query, args...)
 	if err != nil {
 		return nil, d.rewriteMissingQualifiedTableError(query, err)
@@ -2503,8 +2658,6 @@ func (d *DB) queryLocal(ctx context.Context, query string, args ...any) (*Rows, 
 		d.mu.Unlock()
 	}
 	defer d.mu.RUnlock()
-	triggerScopeMu.RLock()
-	defer triggerScopeMu.RUnlock()
 	stateView := d.state
 	stateView.ctes = nil
 	rows, err := queryRows(ctx, &stateView, query, args...)
@@ -2622,7 +2775,8 @@ func (d *DB) foreignTarget(query string) (*attachedDB, error) {
 	if !strings.ContainsRune(q, '.') {
 		return nil, nil
 	}
-	stmt, parseErr := parseOneUnpooled(q)
+	stmt, releaseStmt, parseErr := parseOneUnpooled(q)
+	defer releaseStmt()
 	if parseErr == nil && statementHasMultipleSchemas(stmt) {
 		return nil, errors.New("cross-database statements spanning attached schemas are not supported")
 	}
@@ -3840,6 +3994,7 @@ type Tx struct {
 	db             *DB
 	tx             *txn.Tx
 	writes         persistedState
+	base           persistedState // the snapshot the transaction started from, for conflict detection
 	baseApplied    uint64
 	savepoints     []savepoint
 	ops            []logicalRecord
@@ -3863,6 +4018,9 @@ type pendingInsertRun struct {
 }
 
 func (t *Tx) Exec(ctx context.Context, query string, args ...any) (Result, error) {
+	if err := t.db.guardPolicies(ctx, query); err != nil {
+		return Result{}, err
+	}
 	if err := t.check(); err != nil {
 		return Result{}, err
 	}
@@ -3905,9 +4063,7 @@ func (t *Tx) Exec(ctx context.Context, query string, args ...any) (Result, error
 		if !insert || !planOK {
 			t.writes.ensureRuntime()
 		}
-		triggerScopeMu.RLock()
 		res, fast, err := fastDirectDML(&t.writes, stmt, args)
-		triggerScopeMu.RUnlock()
 		return directResult{res, fast, err}, nil
 	})
 	if parseErr == nil && (direct.fast || direct.err != nil) {
@@ -3919,6 +4075,7 @@ func (t *Tx) Exec(ctx context.Context, query string, args ...any) (Result, error
 	res, err := execute(ctx, &t.writes, query, args...)
 	if err == nil {
 		t.logOp(query, args)
+		t.afterDDL(ctx, query)
 	}
 	return res, err
 }
@@ -3990,6 +4147,9 @@ func insertSQLForTable(t *catalog.Table) string {
 }
 
 func (t *Tx) Query(ctx context.Context, query string, args ...any) (*Rows, error) {
+	if err := t.db.guardPolicies(ctx, query); err != nil {
+		return nil, err
+	}
 	if err := t.check(); err != nil {
 		return nil, err
 	}
@@ -3999,8 +4159,6 @@ func (t *Tx) Query(ctx context.Context, query string, args ...any) (*Rows, error
 		return runScriptQuery(ctx, t, stmts, args)
 	}
 	t.writes.materializePending()
-	triggerScopeMu.RLock()
-	defer triggerScopeMu.RUnlock()
 	stateView := t.writes
 	stateView.ctes = nil
 	return queryRows(ctx, &stateView, query, args...)
@@ -4071,7 +4229,11 @@ func (t *Tx) execTransactionControl(query string) (bool, error) {
 		return true, nil
 	case "rollback":
 		if name == "" {
+			t.db.mu.RLock()
 			t.writes = t.db.state.clone()
+			t.base = t.db.state.clone()
+			t.baseApplied = t.db.applied
+			t.db.mu.RUnlock()
 			t.savepoints = nil
 			t.ops = nil
 			t.pendingInserts = nil

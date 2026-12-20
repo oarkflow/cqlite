@@ -363,7 +363,8 @@ func computeGenerated(t *catalog.Table, values map[string]any) error {
 }
 
 func parseScalarExpr(sql string) (ast.Expr, error) {
-	stmt, err := parseViewSelectStatement("SELECT " + sql)
+	stmt, release, err := parseViewSelectStatement("SELECT " + sql)
+	defer release()
 	if err != nil {
 		return nil, err
 	}

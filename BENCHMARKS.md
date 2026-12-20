@@ -1,0 +1,349 @@
+# Benchmarks
+
+Measured on an Apple M2 Pro (10 cores), Go 1.27, `:memory:` databases unless a
+benchmark says otherwise (one commits to disk). Each number is the mean of at
+least two runs of `-benchtime=100ms..300ms`; A/B comparisons interleave the two
+builds (3 rounds × 2 runs) and use `benchstat`. The machine was not idle, so
+differences under about 5% are noise.
+
+Reproduce:
+
+```bash
+make bench-modern                    # every modern-layer benchmark, HTTP and geo
+make bench-compare BASE=HEAD         # core + geo A/B against a git ref
+go test -run '^$' -bench . -benchmem ./server/httpapi ./internal/geo
+```
+
+Files: `bench_core_test.go` (runs on old and new code), `bench_modern_test.go`,
+`server/httpapi/bench_test.go`, `internal/geo/bench_test.go`,
+`scripts/bench-compare.sh`.
+
+## What the changes cost
+
+Baseline is commit `91ad9ad` (the tree before the work in `CHANGELOG.md`
+"Unreleased" below the geo section). The core benchmarks are copied into it
+unchanged.
+
+| Benchmark | Before | After | Change |
+|---|---:|---:|---:|
+| CoreInsertAutocommit | 29.1 µs | 28.6 µs | ≈ same |
+| CoreInsertBatch100InTx | 105.1 µs | 101.5 µs | ≈ same |
+| CoreSelectByPK | 2.5 µs | 2.6 µs | ≈ same |
+| CoreScanFilter10k | 940.5 µs | 947.4 µs | ≈ same |
+| CoreGroupBy10k | 9.20 ms | 9.29 ms | ≈ same |
+| CoreGroupByAlias10k | 9.57 ms | 9.52 ms | ≈ same |
+| CoreJoin1k | 1.53 s | 1.52 s | ≈ same |
+| CoreUpdateByPK | 9.55 ms | 9.54 ms | ≈ same |
+| CoreUpdateSubqueryWhere | 7.28 s | 7.20 s | ≈ same |
+| CoreUpsert | 59.9 µs | 61.8 µs | ≈ same |
+| CoreUpsertWithTrigger | 76.7 µs | 80.2 µs | ≈ same |
+| CoreScriptThreeStatements | 147.5 µs | 852.3 µs | +478% |
+| CoreFunctionCalls | 271.1 µs | 273.9 µs | ≈ same |
+| CoreTinyQuery | 3.0 µs | 3.1 µs | +5% |
+| CoreRecursiveCTE1000 | 1.03 ms | 1.07 ms | ≈ same |
+| CoreTriggeredInsert | 630.2 µs | 642.9 µs | ≈ same |
+| CorePrepareAndRun | 2.5 µs | 2.5 µs | ≈ same |
+| CoreFTSMatch | 5.7 µs | 5.7 µs | ≈ same |
+| CoreGeoContains | 3.9 µs | 3.9 µs | ≈ same |
+| CoreGeoDistanceToPolygon | 4.2 µs | 4.9 µs | +16% |
+| CoreFileCommit | 30.7 µs | 30.3 µs | ≈ same |
+
+* **No regression** in inserts, selects, scans, aggregates, joins, updates,
+  upserts, triggers, FTS, prepared statements or commits. The static checks
+  added to every statement (function names, ambiguous columns, policy guard,
+  statistics hook) cost about 150–200 ns on a 3 µs statement (`CoreTinyQuery`).
+* **Scripts are about 5× slower** (`CoreScriptThreeStatements`): a script of two
+  or more data statements now runs in a transaction so that it is atomic.
+  Transactions begin by snapshotting the table state, which grows with the
+  number of rows not yet checkpointed. Set `Options.NonAtomicScripts` to get the
+  previous speed and semantics. Scripts with a single write are not wrapped.
+* **Upserts that fire triggers** are about 5% slower because `ON CONFLICT DO
+  UPDATE` now fires the UPDATE trigger (it used to skip it: a bug fix).
+* **Distance to a polygon is exact now and costs more**:
+
+| Benchmark | Before | After | Change |
+|---|---:|---:|---:|
+| GeoParsePolygon | 1.3 µs | 1.3 µs | ≈ same |
+| GeoContainsPolygon | 26 ns | 26 ns | ≈ same |
+| GeoDistanceOutsidePolygon | 128 ns | 1.3 µs | +903% |
+| GeoDistanceLargeRing | 13.4 µs | 190.8 µs | +1320% |
+| GeoDistanceNearPole | 142 ns | 11.7 µs | +8130% |
+| GeoAntimeridianParse | 1.0 µs | 1.7 µs | +67% |
+| GeoAntimeridianContains | 2 ns | 11 ns | +475% |
+| ContainsBigRing/slab | 28 ns | 29 ns | ≈ same |
+| ContainsBigRing/naive | 68.1 µs | 69.3 µs | ≈ same |
+
+  Containment and parsing are unchanged. Exact distances cost about 10× for a
+  small polygon (1.3 µs), 14× for a 5,000-vertex ring (0.19 ms) and 80× within
+  10° of a pole (11.7 µs), where the cheap planar frame cannot be trusted and
+  every edge is refined on the sphere. Antimeridian polygons parse 67% slower
+  (they are cut in two) and add 9 ns to a containment test.
+
+## The modern layer
+
+Every group has a baseline row (the same work without the feature).
+
+### Change log
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| LogInsertWithoutLog | 73.6 µs | 7.8 KiB | 62 |  |
+| LogInsertWithLog | 135.6 µs | 44.6 KiB | 182 |  |
+| LogUpdateWithLog | 4.69 ms | 5.4 MiB | 88,706 |  |
+| LogReadLog1000 | 1.27 ms | 1.5 MiB | 20,520 | 782,359 entries/s |
+| LogConsumeThroughput | 3.34 ms | 3.5 MiB | 42,552 | 605,470 entries/s |
+
+### Events, workflows, jobs
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| EventsEmit | 86.0 µs | 22.5 KiB | 108 |  |
+| EventsOutboxInTx | 362.4 µs | 323.8 KiB | 2,366 |  |
+| EventsPollAck | 629.6 µs | 568.9 KiB | 5,534 |  |
+| EventsConsume1Worker | 195.49 ms | 172.0 MiB | 1,725,246 | 1,534 events/s |
+| EventsConsume4Workers | 279.43 ms | 194.5 MiB | 2,227,096 | 1,082 events/s |
+| WorkflowThreeSteps | 1.01 ms | 983.3 KiB | 8,759 | 996 workflows/s |
+| JobsRunDue | 123.5 µs | 33.9 KiB | 228 |  |
+
+### Row-level security
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| SecRawPointQuery | 2.5 µs | 871 B | 11 |  |
+| SecSessionPointQuery | 7.53 ms | 13.2 MiB | 169,916 |  |
+| SecRawScan10k | 9.36 ms | 13.1 MiB | 168,527 |  |
+| SecSessionScan10k | 12.74 ms | 13.2 MiB | 169,940 |  |
+| SecRawUpdate | 3.65 ms | 2.0 MiB | 34,589 |  |
+| SecSessionUpdateVerified | 7.05 ms | 7.5 MiB | 75,853 |  |
+| SecEnforceOffBaseline | 4.0 µs | 1.2 KiB | 25 |  |
+| SecEnforceGuardOverhead | 6.1 µs | 3.5 KiB | 45 |  |
+
+### Temporal tables
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| TemporalUpdateWithoutHistory | 5.84 ms | 5.4 MiB | 89,022 |  |
+| TemporalUpdateWithHistory | 14.92 ms | 17.4 MiB | 207,174 |  |
+| TemporalQueryAsOfPoint | 1.90 ms | 3.3 MiB | 30,681 |  |
+| TemporalQueryAsOfAggregate | 2.07 ms | 3.4 MiB | 30,706 |  |
+| TemporalHistoryOfRow | 1.39 ms | 3.0 MiB | 23,762 |  |
+
+### Branches
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| BranchCreateHardlink1k | 27.50 ms | 924.1 KiB | 4,069 |  |
+| BranchCreateBackupRestore1k | 25.33 ms | 543.3 KiB | 647 |  |
+| BranchCreateHardlink10k | 26.04 ms | 6.7 MiB | 32,362 |  |
+| BranchCreateBackupRestore10k | 32.61 ms | 837.8 KiB | 1,582 |  |
+| BranchCreateHardlink20k | 43.28 ms | 13.3 MiB | 63,804 |  |
+| BranchCreateBackupRestore20k | 40.26 ms | 806.5 KiB | 2,548 |  |
+| BranchDiffAndMerge | 159.72 ms | 160.5 MiB | 790,014 |  |
+
+### Views
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| ViewFullRecomputeGroupBy | 9.00 ms | 14.4 MiB | 186,309 |  |
+| ViewMatViewRefreshOneRowChanged | 29.68 ms | 15.3 MiB | 187,194 |  |
+| ViewAggregateIncrementalApply | 1.71 ms | 2.3 MiB | 9,118 |  |
+
+### Sync and replication
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| SyncReplicate1000Changes | 40.73 ms | 26.6 MiB | 222,900 | 24,982 changes/s |
+| SyncBidirectional500Each | 52.21 ms | 30.9 MiB | 271,835 | 19,264 changes/s |
+| SyncCounterMerge500 | 21.67 ms | 21.6 MiB | 188,166 |  |
+
+### Live queries
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| LiveSnapshot10k | 4.05 ms | 6.1 MiB | 50,183 |  |
+| LiveUpdateLatencyIncremental20k | 32.73 ms | 46.6 MiB | 450,798 |  |
+| LiveUpdateLatencyRerun2k | 5.46 s | 7.0 GiB | 32,137,726 |  |
+
+### Advisor, auto-indexing, cache
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| AdvisorStatsOff | 2.5 µs | 869 B | 11 |  |
+| AdvisorStatsOn | 2.6 µs | 869 B | 11 |  |
+| AdvisorRecommend500Shapes | 373.8 µs | 537.9 KiB | 4,030 |  |
+| AutoIndexPass | 121.6 µs | 69.8 KiB | 500 |  |
+| CacheUncachedAggregate10k | 7.63 ms | 13.7 MiB | 179,549 |  |
+| CacheHitAggregate10k | 3.0 µs | 5.9 KiB | 104 |  |
+| CacheWriteInvalidationOverhead | 1.51 ms | 2.3 MiB | 20,635 |  |
+
+### Search functions (5,000 rows)
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| SearchTextScan5k | 6.17 ms | 8.6 MiB | 118,533 | 779,687 rows/s |
+| SearchSimilarity32dScan5k | 23.63 ms | 16.9 MiB | 137,948 | 214,033 rows/s |
+| SearchHybridTop10of5k | 32.16 ms | 18.7 MiB | 207,965 | 155,213 rows/s |
+| SearchFuzzyScan5k | 23.27 ms | 15.8 MiB | 203,541 | 208,650 rows/s |
+| SearchTimeBucketGroup5k | 5.32 ms | 7.5 MiB | 119,827 | 1,029,037 rows/s |
+
+### Utilities
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| KVPutGet | 401.3 µs | 597.7 KiB | 6,980 |  |
+| UpdateVersioned | 44.5 µs | 9.0 KiB | 95 |  |
+| ImportCSV10k | 23.38 ms | 26.9 MiB | 214,118 | 424,004 rows/s |
+| ExportCSV10k | 1.54 ms | 2.2 MiB | 38,921 | 6,509,386 rows/s |
+
+### Changes to the engine
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| ChangeAmbiguityCheckJoin | 51.28 ms | 72.0 MiB | 325,638 |  |
+| ChangeLazyRecursiveLimit | 358.1 µs | 624.9 KiB | 8,590 |  |
+| ChangeScriptWithParams | 62.8 µs | 197.2 KiB | 62 |  |
+| ChangePKUpdateMovesRow | 9.56 ms | 13.5 MiB | 184,308 |  |
+
+### Reading the numbers
+
+* **Change log**: an insert with logging costs 1.8× an insert without it
+  (`LogInsertWithLog` vs `LogInsertWithoutLog`); a consumer reads about 600,000
+  entries/s.
+* **Events**: 86 µs to emit, 0.36 ms to emit inside a transaction (outbox),
+  0.63 ms for a poll + ack. A consumer group handles about 1,500 events/s with
+  one worker. **Four workers are slower than one on a small queue** (1,080 vs
+  1,530 events/s): every claim is a write, writes serialise, and the extra
+  workers mostly retry lost claims. Add workers for slow handlers, not for
+  throughput of tiny ones.
+* **Row-level security**: sessions cost about 1.4× on scans and 2× on verified
+  updates. **A point lookup through a session reads the whole table**: 7.5 ms
+  vs 2.5 µs on 10,000 rows with a mask (about 0.8 ms without one). The policy
+  is a CTE that shadows the table, the engine materialises it before the outer
+  `WHERE id = ?` can apply, and the generic row path costs about 0.7 µs per row.
+  Use sessions for report-style reads, not for hot point lookups on large
+  tables, until predicates can be pushed into the shadow CTE.
+  Enforcing policies on plain handles adds 2.2 µs to a statement on an
+  unprotected table (it tokenises the SQL).
+* **Temporal tables**: history roughly 2.5× the cost of an update; `AS OF`
+  queries cost a pass over the history table (1.9 ms for 300 rows × 4
+  versions).
+* **Branches**: no gain below about 20,000 rows, where the fixed cost
+  (checkpoint, locking, the catalog) dominates. At 123 MB (60,000 rows of 1 KB)
+  creating a branch with hard links took 79 ms against 262 ms for backup +
+  restore, and the branch shares those files on disk instead of duplicating
+  them.
+* **Views**: the incremental aggregate view is 5× cheaper than recomputing
+  (1.7 ms vs 9.0 ms). **The diff-refreshed materialized view is 3× slower than
+  a recompute** (29.7 ms vs 9.0 ms) because it recomputes the query, reads the
+  stored table and then writes the differences; it saves writes, not reads.
+* **Live queries**: a single-table live query costs the update itself plus
+  about 1 ms to maintain (32 ms at 20,000 rows, almost all of it the engine's
+  update). A live query over a join re-runs the join: 5.4 s per event on a 2,000-row
+  self-join when this was measured, 12 ms after the hash join (see below).
+* **Cache**: a hit is 3 µs against 7.6 ms for the 10,000-row aggregate
+  (2,500×); the `CacheWriteInvalidationOverhead` row is an update on a 1,000-row table with the cache enabled, to compare with `TemporalUpdateWithoutHistory`-style plain updates.
+* **Advisor**: recording statements costs 3%. A pass of the auto-indexer
+  costs 0.12 ms.
+* **Search**: 5,000 rows scored in 6 ms (text), 24 ms (32-dimension cosine),
+  32 ms (hybrid with sort) or 23 ms (fuzzy), i.e. 150,000–800,000 rows/s.
+
+## HTTP
+
+Over a loopback `httptest` server, including JSON encoding and one TCP round
+trip per call.
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|---|
+| HTTPQueryPoint | 66.6 µs | 10.9 KiB | 144 |  |
+| HTTPQueryPointViaSession | 145.8 µs | 95.4 KiB | 746 |  |
+| HTTPEventsEmit | 134.7 µs | 34.2 KiB | 232 |  |
+| HTTPEventsPollAck | 760.3 µs | 448.6 KiB | 4,084 |  |
+| HTTPSyncPush100Entries | 12.68 ms | 6.4 MiB | 49,172 | 10,464 entries/s |
+| HTTPAsOf | 416.8 µs | 401.4 KiB | 4,421 |  |
+
+A request through a session costs 2.3× a plain one (the policy rewrite and the
+CTE). Pushing 100 change-log entries takes 10–16 ms (6,000–10,000 entries/s).
+
+## Problems the benchmarks found and fixed
+
+These were measured, then fixed in this change (before → after):
+
+| Benchmark | Before the fix | After | Speed-up |
+|---|---:|---:|---:|
+| EventsEmit | 76.5 µs | 86.0 µs | 1× |
+| EventsOutboxInTx | 412.7 µs | 362.4 µs | 1× |
+| EventsPollAck | 12.66 ms | 629.6 µs | 20× |
+| EventsConsume1Worker | 32.80 s | 195.49 ms | 168× |
+| EventsConsume4Workers | 37.13 s | 279.43 ms | 133× |
+| SyncReplicate1000Changes | 364.25 ms | 40.73 ms | 9× |
+| SyncBidirectional500Each | 1.14 s | 52.21 ms | 22× |
+| SyncCounterMerge500 | 222.41 ms | 21.67 ms | 10× |
+
+* Consumer-group claims joined `_cq_events` with `_cq_deliveries`, and the
+  engine's nested-loop join made each claim quadratic. Claims now scan the
+  events table by primary-key range from a per-group low-water mark and read
+  the delivery rows with one range query.
+* Sync looked up the destination's change log once per incoming entry. It now
+  reads it once per batch.
+* The exact edge-distance pass refined every edge; it now refines only edges
+  within 0.3% of the best planar candidate (all edges near the poles).
+* `integerPrimaryKeyColumn` wrote a per-table cache under a read lock, a data
+  race that the new cross-handle consumer test exposed. The cache saved
+  nothing measurable and is gone.
+
+## Engine fixes made after these measurements
+
+The benchmarks showed four problems in the engine itself. They are fixed;
+before and after, same machine and benchmark files:
+
+| Benchmark | Before | After | |
+|---|---:|---:|---:|
+| `CoreJoin1k` (1,000 × 1,000 equi-join) | 1.52 s | 5.4 ms | 280× |
+| `CoreUpdateByPK` (10,000 rows) | 9.7 ms | 0.19 ms | 50× |
+| `CoreUpdateSubqueryWhere` (2,000 rows) | 7.2 s | 2.9 ms | 2,500× |
+| `ChangeAmbiguityCheckJoin` (200 × 200) | 51 ms | 0.89 ms | 58× |
+| `LiveUpdateLatencyRerun2k` (live query over a join) | 5.4 s | 12 ms | 440× |
+| `TemporalUpdateWithHistory` | 14.9 ms | 0.43 ms | 35× |
+| `LogUpdateWithLog` | 4.7 ms | 0.23 ms | 20× |
+| `SecRawUpdate` (UPDATE ... WHERE id = ? AND grp = ?) | 3.6 ms | 0.045 ms | 80× |
+| `ChangePKUpdateMovesRow` | 9.6 ms | 1.8 ms | 5× |
+
+* **Hash join.** The equality conjuncts of `ON` / `USING` (and of the `WHERE`
+  of comma-separated sources) index one side by key; every candidate pair still
+  goes through the full original predicate, so results, order and outer-join
+  behaviour are those of the nested loop. It is skipped when keys are not
+  safely hashable (mixed types, BLOBs, non-binary collations).
+* **Updates.** `UPDATE ... SET v = ? WHERE id = ?` sliced the argument list, so
+  the primary-key lookup failed and every row was scanned and copied. Equality
+  conjuncts inside `AND` now narrow the candidate rows too, and `OLD.` / `NEW.`
+  values in a trigger count as constants (history and log triggers use this).
+* **Uncorrelated subqueries** run once per statement instead of once per row
+  (static correlation check; anything it cannot prove independent still runs per
+  row; trigger steps clear the cache).
+* Two wrong-result bugs found while testing the join: `ORDER BY ja.id, jb.id`
+  with two output columns named `id` sorted by the wrong one, and a join's `ON`
+  ignored column collations (`COLLATE NOCASE`).
+
+Still slow: `CoreGroupBy10k` (9 ms, the generic path builds a map per row) and
+`CoreScriptThreeStatements` (the price of atomic scripts).
+
+## Replicated database (`cluster`)
+
+Three nodes in one process over the in-memory network (a send and its reply
+each cross it), Raft log in memory unless noted. Writes are sequential from one
+client.
+
+| Benchmark | Result |
+|---|---|
+| `ClusterExecSingleNode` | 0.41 ms/write (2,400 writes/s) |
+| `ClusterExec3NodesMemoryLog` | 0.39 ms/write (2,600 writes/s) |
+| `ClusterExec3NodesDurableLog` (log in a cqlite database) | 0.75 ms/write (1,300 writes/s) |
+| `ClusterExec5NodesMemoryLog` | 0.41 ms/write (2,400 writes/s) |
+| `ClusterLinearizableRead` | 0.13 ms |
+| `ClusterStaleRead` | 2.4 µs |
+
+A write costs the same on 1, 3 or 5 nodes here because the in-memory network
+has no latency; over real links add one round trip to the slowest quorum
+member. Most of the 0.4 ms is applying the statement in a transaction that also
+records the applied index. A linearizable read costs one heartbeat round
+(confirming leadership with a quorum) and no log entry.

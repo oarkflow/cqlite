@@ -31,6 +31,7 @@ func main() {
 	pgAddr := flag.String("postgres-addr", "127.0.0.1:5433", "PostgreSQL wire listen address")
 	httpAddr := flag.String("http-addr", "127.0.0.1:8080", "HTTP/JSON listen address")
 	token := flag.String("token", "", "auth token (or CQLITE_TOKEN)")
+	adminToken := flag.String("admin-token", "", "enables the HTTP /admin endpoints and trusts requests that carry it (or CQLITE_ADMIN_TOKEN)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file")
 	tlsKey := flag.String("tls-key", "", "TLS key file")
 	version := flag.Bool("version", false, "print version and exit")
@@ -38,6 +39,9 @@ func main() {
 	if *version {
 		fmt.Println("cqlited", db.Version)
 		return
+	}
+	if *adminToken == "" {
+		*adminToken = os.Getenv("CQLITE_ADMIN_TOKEN")
 	}
 	if *token == "" {
 		*token = os.Getenv("CQLITE_TOKEN")
@@ -86,7 +90,7 @@ func main() {
 			srv := &postgres.Server{DB: database, Addr: *pgAddr, Token: *token, TLSConfig: tlsConfig}
 			serve("postgres "+*pgAddr, srv.ListenAndServe)
 		case "http":
-			srv := &httpapi.Server{DB: database, Addr: *httpAddr, Token: *token, TLSConfig: tlsConfig}
+			srv := &httpapi.Server{DB: database, Addr: *httpAddr, Token: *token, AdminToken: *adminToken, TLSConfig: tlsConfig}
 			serve("http "+*httpAddr, srv.ListenAndServe)
 		case "":
 		default:

@@ -6,6 +6,8 @@
 //
 //	go run ./examples/geojson_nepal            # downloads once, then cached
 //	go run ./examples/geojson_nepal -cache ./nepal-data
+//
+// Run:      go run ./examples/geojson_nepal
 package main
 
 import (

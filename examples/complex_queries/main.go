@@ -1,3 +1,21 @@
+// Complex queries: order-management reporting on a realistic schema.
+//
+// Scenario: accounts, orders and settings tables behind a back-office tool.
+// The same questions are asked through both front doors, the embedded API and
+// database/sql, to show they behave identically: parameterised selects with
+// mixed positional and named arguments, an update followed by a read, a
+// portable upsert, a join with a subquery and aggregates, views, indexes,
+// EXPLAIN QUERY PLAN, and scanning rows into structs and maps.
+//
+// Shows:    joins, aggregates, subqueries, views, indexes, EXPLAIN QUERY PLAN,
+//
+//	struct and map row binding, the database/sql driver beside the
+//	embedded API.
+//
+// Run:      go run ./examples/complex_queries
+// Expect:   one titled result block per query. It writes its two demo databases
+//
+//	to examples/complex_queries/data/ (safe to delete).
 package main
 
 import (

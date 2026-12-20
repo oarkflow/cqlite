@@ -1,5 +1,21 @@
-// Security: encryption at rest, key rotation, RBAC, resource limits,
-// read-only handles and a tamper-evident audit log.
+// Security: protecting a vault of secrets.
+//
+// Scenario: a password-vault service must keep data safe at rest and in use.
+// The file is encrypted (a wrong passphrase is refused and the key can be
+// rotated), a read-only handle cannot write, roles limit what each user may do
+// and mask sensitive columns, and every administrative action lands in a
+// tamper-evident, hash-chained audit log that can be verified.
+//
+// Shows:    encryption at rest, ErrWrongKey, Rekey, read-only handles, RBAC
+//
+//	grants, column masking, resource limits, the audit log and
+//	VerifyAuditLog.
+//
+// Run:      go run ./examples/security
+// Expect:   "encrypted: true", a refused wrong passphrase, a denied write on
+//
+//	a read-only handle, a denied DELETE for the reader role, masked
+//	values, and a verified audit chain.
 package main
 
 import (

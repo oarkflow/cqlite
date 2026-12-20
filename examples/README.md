@@ -1,80 +1,175 @@
 # cQlite examples
 
-Runnable Go examples for the embedded engine and its `database/sql` driver.
-Run commands from the repository root with Go 1.26 or newer:
+Runnable Go programs for the embedded engine and its `database/sql` driver.
+Each one tells a small, realistic story (a shop, a bank, a support desk), prints
+what happens, **checks its own results and exits non-zero if something is
+wrong**. Every file starts with a header comment saying what it shows, how to run
+it and what to expect.
+
+Run any of them from the repository root with Go 1.26 or newer:
 
 ```sh
 go run ./examples/quickstart
-go run ./examples/transactions
-go run ./examples/data_types
-go run ./examples/database_sql
-go run ./examples/concurrency
-go run ./examples/sql_features
-go run ./examples/complex_queries
-go run ./examples/modern
-go run ./examples/security
-go run ./examples/durability
-go run ./examples/cdc
-go run ./examples/vector_geo
-go run ./examples/extensibility
-go run ./examples/servers
-go run ./examples/migration
-go run ./examples/geojson_nepal   # needs network the first time
 ```
 
-All examples except `complex_queries` use private temporary databases, so they
-can be rerun without cleanup. `complex_queries` demonstrates a larger
-persistent application schema and stores its demo files in
-`examples/complex_queries/data/`.
+`go test ./examples/` builds and runs all of them (about a minute) and checks
+that every example is documented here. `go test -short ./examples/` skips them.
 
-## Example guide
+All examples use private temporary databases, so they can be rerun without
+cleanup. Exceptions: `complex_queries` stores its demo files in
+`examples/complex_queries/data/`, and `geojson_nepal` downloads data the first
+time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 
-- **quickstart** — open and close a database, create a schema, bind positional
-  and named parameters, query rows, and checkpoint a file-backed database.
-- **transactions** — commit a group of changes atomically and roll back a
-  second transaction.
-- **data_types** — bind integers, floating-point values, text, blobs, booleans,
-  NULL, timestamps, JSON, and Go structs; inspect the returned values.
-- **database_sql** — open the `cqlite` driver with `database/sql`, prepared statements, `sql.Named`,
-  transactions, `QueryRow`, and `Scan`.
-- **concurrency** — share one `*DB` across goroutines, mix reads and writes,
-  and stop work through a context.
-- **sql_features** — run CTE and window queries, JSON extraction, a trigger,
-  and FTS5 full-text search.
-- **complex_queries** — see joins, aggregates, subqueries, views, indexes,
-  `EXPLAIN QUERY PLAN`, struct/map row binding, and the driver in one application.
-- **modern** — a quick tour: encryption, compression, audit log, CDC, HNSW and
-  R-tree search, backup, and integrity check in one program.
-- **security** — AES-256-GCM encryption at rest with `ErrWrongKey` and
-  `Rekey`, read-only handles, `RBACAuthorizer` grants, resource limits
-  (`MaxResultRows`, `MaxSQLBytes`), and a hash-chained audit log whose
-  tampering `VerifyAuditLog` detects.
-- **durability** — checkpoints and WAL truncation, verified `Backup` /
-  `RestoreBackup`, point-in-time recovery after an accidental `DELETE`,
-  SQL dump/load, `Analyze`, `Vacuum`, and `IntegrityCheck`.
-- **cdc** — row-level insert/update/delete events with before/after images,
-  transactional delivery (rollbacks emit nothing), and drop accounting.
-- **vector_geo** — `vector_distance_*` SQL functions, the HNSW index
-  (`BuildVectorIndex`/`SearchVector`), `geo_distance_km`/`haversine_m`, the
-  R-tree (`BuildGeoIndex`/`SearchGeoNearest`), and a hybrid query.
-- **extensibility** — `RegisterFunction`, STRICT tables with UUID / DECIMAL /
-  BOOLEAN / JSONB columns, generated columns, prepared statements, upsert with
-  `RETURNING`, `QueryEach`, window functions, FTS5, and savepoints.
-- **servers** — the HTTP JSON API, native binary protocol (pipelined), and
-  PostgreSQL wire protocol on one database, each with token auth, in-process
-  on ephemeral ports. The Postgres demo uses a tiny hand-rolled client.
-- **migration** — import a real SQLite 3 file with `ImportSQLiteFile` and
-  export portable SQL. Needs the `sqlite3` CLI to generate the legacy file and
-  skips cleanly without it.
-- **geojson_nepal** — downloads Nepal's real administrative boundaries
-  (country, provinces, districts, municipalities), stores them with
-  `ImportGeoJSON`, proves a lossless `ExportGeoJSON` round trip after a
-  close/reopen, and queries them: which region contains a place, largest
-  districts by area, bounding-box windows, centroid joins and nearest
-  municipalities. It also treats every municipality as a polygon place: nearest
-  places by boundary distance (0 inside), a radius search, region intersection and
-  neighbour detection. It ends with a speed comparison of the R-tree index versus
-  SQL. Data is cached under the user cache dir after the first run.
+## Where to start
+
+| If you want to... | Read |
+|---|---|
+| open a database and run your first queries | `quickstart`, then `transactions` |
+| use it through `database/sql`, ORMs or `sqlx` | `database_sql` |
+| understand types and parameter binding | `data_types` |
+| know what is safe under concurrency | `concurrency`, `inventory` |
+| react to changes (events, queues, feeds) | `events`, `cdc`, `job_queue`, `live` |
+| keep rules in the database | `ledger`, `rls`, `sql_features` |
+| load data safely and repeatedly | `upsert_import` |
+| work with time (history, metrics, retention) | `temporal`, `metrics_retention`, `views_jobs` |
+| try changes safely before they go live | `branching`, `branch_environments` |
+| sync devices or replicate | `sync`, `cluster` |
+| run it as a server | `servers`, `http_modern` |
+| secure, back up and recover | `security`, `durability`, `modern` |
+| move off SQLite | `migration` |
+
+## The examples
+
+### Basics
+
+- **quickstart** (`go run ./examples/quickstart`): a customer directory in one
+  file. Schema with constraints, positional and named parameters, JSON profiles
+  queried and updated in SQL, a duplicate rejected by `UNIQUE`, then close and
+  reopen to show the data persisted.
+- **transactions** (`go run ./examples/transactions`): moving money between two
+  accounts. A committed transfer, an overdraft refused by a `CHECK` and rolled
+  back, an abandoned transaction, and a savepoint that undoes only part of one.
+- **data_types** (`go run ./examples/data_types`): sensor readings. The Go type
+  that comes back for each stored kind of value (integers, floats, booleans as
+  0/1, blobs, timestamps, JSON, NULL) and binding a whole struct as columns.
+- **database_sql** (`go run ./examples/database_sql`): a notes repository over
+  the standard library: prepared statements, `sql.Named`, a transaction,
+  `sql.NullString`, `sql.ErrNoRows` and a connection pool with concurrent readers.
+- **sql_features** (`go run ./examples/sql_features`): sales analytics in single
+  statements: CTEs, `RANK`, running totals with `SUM() OVER`, `LAG`, `GROUP BY`
+  column positions, JSON, an audit trigger, an upsert counter and full-text search.
+- **complex_queries** (`go run ./examples/complex_queries`): order-management
+  reporting through both the embedded API and `database/sql`: joins, aggregates,
+  subqueries, views, indexes, `EXPLAIN QUERY PLAN` and struct/map row binding.
+- **extensibility** (`go run ./examples/extensibility`): your own SQL functions,
+  typed STRICT columns (UUID, DECIMAL, JSONB), generated columns, upsert with
+  `RETURNING`, streaming with `QueryEach`, window functions, FTS5 and savepoints.
+
+### Correctness under concurrency
+
+- **concurrency** (`go run ./examples/concurrency`): a box office where four
+  buyers race for 200 seats, each seat sold exactly once, with readers that never
+  see the count go backwards, and context cancellation and deadlines.
+- **inventory** (`go run ./examples/inventory`): a flash sale that must never
+  oversell. 120 shoppers against 40 pairs, handled two ways: one atomic
+  conditional `UPDATE`, and read-decide-write with retry on `ErrConflict`. The
+  books are checked afterwards.
+- **upsert_import** (`go run ./examples/upsert_import`): a nightly supplier feed
+  imported idempotently with `ON CONFLICT DO UPDATE ... WHERE`, counting only
+  real changes, logging price changes with a trigger, discontinuing dropped
+  products, and why `INSERT OR REPLACE` loses history.
+- **ledger** (`go run ./examples/ledger`): double-entry bookkeeping whose rules
+  live in triggers: journals post only when balanced, posted entries are
+  immutable, a failed post rolls back, mistakes are fixed by reversal.
+
+### Reacting to change
+
+- **events** (`go run ./examples/events`): a shop's order lifecycle. Event rules
+  (`EmitOn`) turn inserts and status changes into `order.created`,
+  `order.paid` (with the changed columns), `fraud.review` and `order.cancelled`
+  inside the checkout transaction; a rolled-back checkout emits nothing and
+  `card_token` never leaves the table. Consumer groups, dead letters and a
+  signed, retried webhook follow.
+- **cdc** (`go run ./examples/cdc`): a live feed of order changes with before and
+  after images, delivered without ever blocking writers.
+- **changelog** (`go run ./examples/changelog`): a bank's audit trail: before and
+  after images including deletes, a search indexer that crashes mid-batch and
+  resumes at-least-once after a restart, independent cursors, trimming.
+- **job_queue** (`go run ./examples/job_queue`): a durable work queue for image
+  thumbnails: workers `Poll` and `Ack`; a worker that crashes mid-job loses
+  nothing (the visibility timeout hands the job to another); a corrupt file fails
+  three times and lands in the dead-letter list, then succeeds after an operator
+  retry; a delayed job waits for its time.
+- **live** (`go run ./examples/live`): a support desk's "urgent, unassigned"
+  wallboard that updates itself as tickets arrive, are assigned and resolved.
+- **workflow** (`go run ./examples/workflow`): an order-fulfilment saga with
+  retries, idempotency keys and compensation (release the stock when the charge
+  fails for good), resumable after a crash.
+- **views_jobs** (`go run ./examples/views_jobs`): a sales dashboard kept up to
+  date incrementally (aggregate and materialized views) plus a scheduled archive
+  job.
+- **metrics_retention** (`go run ./examples/metrics_retention`): API latency
+  samples every minute for three simulated hours. A scheduled job rolls finished
+  five-minute buckets up with an idempotent upsert and another deletes raw
+  samples older than an hour, so the rollup keeps full history while raw data
+  stays bounded.
+
+### Time, branches and sync
+
+- **temporal** (`go run ./examples/temporal`): subscription prices as of any date,
+  full version history and restoring a mistyped price.
+- **branching** (`go run ./examples/branching`): rehearse a Black Friday sale on
+  a branch, see its impact and diff, merge column by column (only a column both
+  sides changed is a conflict; `MergeRows` is the strict whole-row variant), then
+  rehearse a schema migration and promote it to live with
+  `MergeOptions{ApplySchema: true}`.
+- **branch_environments** (`go run ./examples/branch_environments`): branches as
+  long-lived environments: a month-end snapshot that stays put while live trades,
+  a sales demo scrubbed of real customers, a QA copy carrying next week's
+  migration. They have lifetimes (`BranchOptions{TTL}`), are extended or swept
+  (`ExtendBranch`, `ExpireBranches`, `RunBranchJanitor`), reopened by name after a
+  restart, and a job inside the demo ages out old data. It also shows that a
+  branch keeps its pre-scrub base on disk, so hand out the export, not the branch.
+- **sync** (`go run ./examples/sync`): technicians' phone and laptop edit offline
+  and sync through the office server (last writer wins per row, inserts merge); a
+  read replica feeds the reports.
+- **cluster** (`go run ./examples/cluster`): three nodes replicate through Raft.
+  Writes are acknowledged by a majority, the leader is killed, a new one takes
+  over and nothing acknowledged is lost.
+
+### Search
+
+- **search_advisor** (`go run ./examples/search_advisor`): hybrid keyword + vector
+  product search, typo tolerance, time buckets, an index recommended from real
+  traffic and a result cache invalidated by writes.
+- **vector_geo** (`go run ./examples/vector_geo`): a travel recommender:
+  similarity search (exact and HNSW) and nearest/within-radius queries (R-tree).
+- **geojson_nepal** (`go run ./examples/geojson_nepal`): real administrative
+  boundaries stored and queried: which region contains a point, largest
+  districts, nearest municipalities, lossless round trip, R-tree speed-up.
+  Downloads its data on first run.
+
+### Security, serving, durability
+
+- **rls** (`go run ./examples/rls`): a multi-tenant invoicing SaaS: tenant
+  isolation, a finance role, e-mail masking and confined writes.
+- **security** (`go run ./examples/security`): a vault: encryption at rest, a
+  refused wrong passphrase, key rotation, read-only handles, RBAC with masking,
+  resource limits and a tamper-evident audit log.
+- **servers** (`go run ./examples/servers`): one database behind HTTP JSON, a
+  binary protocol and the PostgreSQL wire protocol, each with token auth.
+- **http_modern** (`go run ./examples/http_modern`): row-level security, an event
+  queue, as-of queries, branches and change-log push, all over HTTP.
+- **durability** (`go run ./examples/durability`): a disaster-recovery drill:
+  checkpoint, verified backup and restore, point-in-time recovery after an
+  accidental `DELETE`, dump and load, vacuum and integrity check.
+- **modern** (`go run ./examples/modern`): a one-screen tour: encryption and
+  compression, change feed, audit log, vectors, geo and backup.
+
+### Migration
+
+- **migration** (`go run ./examples/migration`): import a real SQLite 3 file and
+  export portable SQL (needs the `sqlite3` tool to build the sample file).
 
 ## Basic API
 

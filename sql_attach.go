@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -281,15 +282,22 @@ func compositeTableData(src *tableData) *tableData {
 // parseOneUnpooled parses a single statement on a private arena. The pooled
 // parser shares mutable arena storage across goroutines and is only safe under
 // parseMu, so connection-level schema inspection must not use it.
-func parseOneUnpooled(query string) (ast.Statement, error) {
+//
+// The AST lives in arena memory the garbage collector does not scan, so it is
+// only valid while the parser that owns the arena is reachable. The returned
+// release function pins the parser: call it (usually deferred) once the
+// statement is no longer used. It is never nil.
+func parseOneUnpooled(query string) (ast.Statement, func(), error) {
 	p := sqlparser.NewString(query)
-	return p.Next()
+	stmt, err := p.Next()
+	return stmt, func() { runtime.KeepAlive(p) }, err
 }
 
 // statementTargetName returns the first fully-qualified table name a statement
 // names, used to phrase "no such table" errors the way SQLite does.
 func statementTargetName(query string) string {
-	stmt, err := parseOneUnpooled(query)
+	stmt, release, err := parseOneUnpooled(query)
+	defer release()
 	if err != nil {
 		return ""
 	}
@@ -326,7 +334,8 @@ func statementTargetName(query string) string {
 // statementSchemaOfQuery resolves the schema a query names, reporting false
 // when the statement cannot be parsed or names no schema.
 func statementSchemaOfQuery(query string) (string, bool) {
-	stmt, err := parseOneUnpooled(query)
+	stmt, release, err := parseOneUnpooled(query)
+	defer release()
 	if err != nil {
 		return "", false
 	}
@@ -349,7 +358,8 @@ func (d *DB) execAttachStatement(ctx context.Context, query string, args ...any)
 		!strings.EqualFold(first, "attach") && !strings.EqualFold(first, "detach") {
 		return Result{}, false, nil
 	}
-	stmt, err := parseOneUnpooled(query)
+	stmt, release, err := parseOneUnpooled(query)
+	defer release()
 	if err != nil {
 		return Result{}, false, nil
 	}

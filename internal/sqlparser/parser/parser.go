@@ -30,10 +30,11 @@ func (e *ParseError) Error() string {
 // Parser converts a stream of tokens into an AST.
 // It maintains a 2-token lookahead for decisions that require peeking ahead.
 type Parser struct {
-	lex     lexer.Lexer // embedded, not pointer – avoids one heap alloc
-	tok     lexer.Token // current (already consumed from lexer)
-	peek    lexer.Token // one ahead
-	hasPeek bool
+	funcNames []string    // lower-case names of every function call parsed so far
+	lex       lexer.Lexer // embedded, not pointer – avoids one heap alloc
+	tok       lexer.Token // current (already consumed from lexer)
+	peek      lexer.Token // one ahead
+	hasPeek   bool
 
 	// arena is a monotonic allocator that owns all AST node memory.
 	// Reusing the arena across parse calls (after Reset) avoids GC spikes.
@@ -110,6 +111,7 @@ func (p *Parser) Reset(src []byte) {
 	p.tok = p.nextToken()
 	p.hasPeek = false
 	p.arena.reset()
+	p.funcNames = p.funcNames[:0]
 }
 
 // ResetString resets the parser using a string-backed lexer input. It avoids
@@ -121,6 +123,7 @@ func (p *Parser) ResetString(src string) {
 	p.tok = p.nextToken()
 	p.hasPeek = false
 	p.arena.reset()
+	p.funcNames = p.funcNames[:0]
 }
 
 // ResetWithOptions reuses the parser with guarded parse options.
@@ -135,14 +138,37 @@ func (p *Parser) ResetWithOptions(src []byte, opts ParseOptions) error {
 	p.tok = p.nextToken()
 	p.hasPeek = false
 	p.arena.reset()
+	p.funcNames = p.funcNames[:0]
 	return nil
 }
 
 // ParseExpression parses a standalone expression, used for fragments such as a
 // trigger's WHEN clause.
+// ParseExpression parses a standalone expression.
+//
+// The returned AST lives in an arena whose memory the garbage collector does
+// not scan, and the Parser that owns the arena is dropped on return. The AST is
+// only safe to use if the whole tree sits in one slab: a pointer into that slab
+// keeps it alive, whereas nodes in later slabs would be reachable only through
+// pointers the collector cannot see and could be freed while in use. So the
+// parse is retried with a larger first slab until it fits in one.
 func ParseExpression(src string) (ast.Expr, error) {
-	p := NewString(src)
-	return p.parseExpr(0)
+	size := 4<<10 + 32*len(src) // grown below if the tree does not fit in one slab
+	for {
+		p := &Parser{}
+		p.opts = defaultParseOptions()
+		p.arena.initSlab(size)
+		p.lex.InitString(src)
+		p.tok = p.nextToken()
+		expr, err := p.parseExpr(0)
+		if err != nil {
+			return nil, err
+		}
+		if len(p.arena.slabs) <= 1 {
+			return expr, nil
+		}
+		size *= 4
+	}
 }
 
 // ParseOne parses a single SQL statement.
@@ -210,6 +236,7 @@ func ParseStatement(src string) (ast.Statement, error) {
 	p.tok = p.nextToken()
 	p.hasPeek = false
 	p.arena.reset()
+	p.funcNames = p.funcNames[:0]
 	stmt, err := p.ParseSingle()
 	parserPool.Put(p)
 	return stmt, err
@@ -254,6 +281,7 @@ func ParseStatements(src string) ([]ast.Statement, error) {
 	p.tok = p.nextToken()
 	p.hasPeek = false
 	p.arena.reset()
+	p.funcNames = p.funcNames[:0]
 	stmts, err := p.ParseAll()
 	parserPool.Put(p)
 	return stmts, err
@@ -272,6 +300,7 @@ func ParseStatementsWithOptions(src string, opts ParseOptions) ([]ast.Statement,
 	p.tok = p.nextToken()
 	p.hasPeek = false
 	p.arena.reset()
+	p.funcNames = p.funcNames[:0]
 	stmts, err := p.ParseAll()
 	parserPool.Put(p)
 	return stmts, err
@@ -1558,13 +1587,13 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 			return nil, err
 		}
 		if p.is(lexer.COMMA) { // a row value: (a, b, ...)
-			items := []ast.Expr{expr}
+			items := arenaAppend(&p.arena, []ast.Expr(nil), expr)
 			for p.tryEat(lexer.COMMA) {
 				next, err := p.parseExpr(0)
 				if err != nil {
 					return nil, err
 				}
-				items = append(items, next)
+				items = arenaAppend(&p.arena, items, next)
 			}
 			if _, err := p.eat(lexer.RPAREN); err != nil {
 				return nil, err
@@ -1659,11 +1688,12 @@ func (p *Parser) parseRaiseCall(name *ast.QualifiedIdent) (*ast.FuncCall, error)
 	pos := p.tok.Pos
 	p.advance() // (
 	fc := arenaNode(&p.arena, ast.FuncCall{Name: name, TokPos: pos})
+	p.noteFunc(name)
 	if p.tok.Type == lexer.EOF {
 		return nil, p.errorf("expected RAISE action")
 	}
 	actionLit := arenaNode(&p.arena, ast.Literal{
-		Raw:    quoteBytes(lowerASCIIBytes(p.tok.Raw)),
+		Raw:    arenaCopy(&p.arena, quoteBytes(lowerASCIIBytes(p.tok.Raw))),
 		Kind:   lexer.STRING,
 		TokPos: p.tok.Pos,
 	})
@@ -1779,6 +1809,7 @@ func (p *Parser) parseFuncCall(name *ast.QualifiedIdent) (*ast.FuncCall, error) 
 	pos := p.tok.Pos
 	p.advance() // (
 	fc := arenaNode(&p.arena, ast.FuncCall{Name: name, TokPos: pos})
+	p.noteFunc(name)
 	if p.is(lexer.RPAREN) {
 		p.advance()
 		return fc, nil
@@ -2819,7 +2850,9 @@ func (p *Parser) parseDataType() (*ast.DataType, error) {
 		p.advance()
 	}
 done:
-	dt := arenaNode(&p.arena, ast.DataType{Name: name, TokPos: pos})
+	// name may have been assembled on the heap (multi-word and array types);
+	// copy it into the arena so the tree owns it.
+	dt := arenaNode(&p.arena, ast.DataType{Name: arenaCopy(&p.arena, name), TokPos: pos})
 
 	if p.is(lexer.LPAREN) {
 		p.advance()
@@ -3804,21 +3837,53 @@ func unquoteIdentArena(a *arena, raw []byte) string {
 	return lowerASCIIStringArena(a, raw)
 }
 
+// Lowercased identifiers are interned. A parsed tree lives in arena memory the
+// garbage collector does not scan, so a string the parser allocates on the heap
+// and points to only from the arena would be freed while the tree still uses it
+// (a trigger's OLD and NEW turning into garbage, so that OLD.id read as NULL),
+// and a string placed inside the arena would be overwritten when the arena is
+// reused. An interned string is neither: it is immutable, always reachable from
+// this table, and shared by every tree that spells the identifier the same way.
+// The table is bounded; past the bound the string is copied into the arena, which
+// is fine for the life of the tree.
+var (
+	internMu  sync.RWMutex
+	internTab = map[string]string{}
+)
+
+const internMax = 1 << 15
+
 func lowerASCIIStringArena(a *arena, raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	if !hasUpperASCII(raw) {
-		return bytesToString(raw)
+		return bytesToString(raw) // aliases the source, which outlives the tree
 	}
-	dst := a.alloc(len(raw))[:len(raw)]
+	internMu.RLock()
+	str, ok := internTab[string(raw)]
+	internMu.RUnlock()
+	if ok {
+		return str
+	}
+	lower := make([]byte, len(raw))
 	for i, c := range raw {
 		if c >= 'A' && c <= 'Z' {
-			dst[i] = c + 32
+			lower[i] = c + 32
 		} else {
-			dst[i] = c
+			lower[i] = c
 		}
 	}
+	internMu.Lock()
+	if len(internTab) < internMax {
+		str = string(lower)
+		internTab[string(raw)] = str
+		internMu.Unlock()
+		return str
+	}
+	internMu.Unlock()
+	dst := a.alloc(len(raw))[:len(raw)]
+	copy(dst, lower)
 	return bytesToString(dst)
 }
 
@@ -3880,3 +3945,16 @@ func isReservedWord(t lexer.TokenType) bool {
 	}
 	return false
 }
+
+// noteFunc records a function call's name so callers can validate names
+// before running a statement (see FuncNames).
+func (p *Parser) noteFunc(name *ast.QualifiedIdent) {
+	if name == nil || len(name.Parts) == 0 {
+		return
+	}
+	p.funcNames = append(p.funcNames, strings.ToLower(name.Parts[len(name.Parts)-1].Unquoted))
+}
+
+// FuncNames returns the lower-case names of the function calls in the
+// statements parsed since the last Reset. The slice is reused: copy it to keep it.
+func (p *Parser) FuncNames() []string { return p.funcNames }
