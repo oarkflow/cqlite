@@ -1,6 +1,10 @@
 package lexer
 
-import "unsafe"
+import (
+	"unsafe"
+
+	"github.com/oarkflow/cqlite/internal/geo"
+)
 
 // Token represents a single SQL token. It holds a slice into the original
 // input to avoid copying bytes. All string data is borrowed from the source.
@@ -81,19 +85,20 @@ func ComputeLineCol(src []byte, pos int) (line, col uint32) {
 // Byte dispatch categories for the lexer's hot loop.
 // Using a table avoids branch-heavy switch and improves branch prediction.
 const (
-	cOther byte = iota // default: punctuation, ILLEGAL
-	cSpace             // ' ', '\t', '\v', '\f'
-	cNewL              // '\n'
-	cCR                // '\r'
-	cAlpha             // a-z, A-Z, _
-	cDigit             // 0-9
-	cDot               // '.'
-	cSQ                // '\''
-	cDQ                // '"'
-	cBT                // '`'
-	cDash              // '-'
-	cSlash             // '/'
-	cHash              // '#'
+	cOther    byte = iota // default: punctuation, ILLEGAL
+	cSpace                // ' ', '\t', '\v', '\f'
+	cNewL                 // '\n'
+	cCR                   // '\r'
+	cAlpha                // a-z, A-Z, _
+	cDigit                // 0-9
+	cDot                  // '.'
+	cSQ                   // '\''
+	cDQ                   // '"'
+	cBT                   // '`'
+	cDash                 // '-'
+	cSlash                // '/'
+	cHash                 // '#'
+	cLBracket             // '[' quoted identifier
 )
 
 var charClass [256]byte
@@ -122,6 +127,7 @@ func init() {
 	charClass['-'] = cDash
 	charClass['/'] = cSlash
 	charClass['#'] = cHash
+	charClass['['] = cLBracket
 }
 
 // Next returns the next token from the input. Returns EOF when exhausted.
@@ -224,6 +230,18 @@ func (l *Lexer) Next() Token {
 		case cBT:
 			l.pos = pos
 			return l.lexQuoted(start, '`', BACKTICK)
+
+		case cLBracket:
+			// [quoted identifier] (SQLite/MS-SQL style)
+			end := pos + 1
+			for end < n && src[end] != ']' {
+				end++
+			}
+			if end < n {
+				end++
+			}
+			l.pos = end
+			return Token{Type: BACKTICK, Raw: src[start:end], Pos: int32(start)}
 
 		case cAlpha:
 			// Check for hex/bit string literals: x'...' X'...' b'...' B'...'
@@ -375,6 +393,18 @@ func (l *Lexer) lexNumber(start int) Token {
 			pos++
 		}
 	}
+	// Distance literal: a number directly followed by a length unit, e.g.
+	// 1km, 2.5mi, 100yd. The unit must not run into more identifier text.
+	if us := pos; us < n && (src[us]|0x20 >= 'a' && src[us]|0x20 <= 'z') {
+		ue := us
+		for ue < n && (src[ue]|0x20 >= 'a' && src[ue]|0x20 <= 'z' || src[ue] == '_') {
+			ue++
+		}
+		if (ue == n || !identContTable[src[ue]]) && geo.IsLiteralUnit(string(src[us:ue])) {
+			l.pos = ue
+			return Token{Type: DISTANCE, Raw: src[start:ue], Pos: int32(start)}
+		}
+	}
 	l.pos = pos
 	return Token{Type: TokenType(typ), Raw: src[start:pos], Pos: int32(start)}
 }
@@ -394,13 +424,6 @@ func (l *Lexer) lexQuoted(start int, delim byte, typ TokenType) Token {
 				continue
 			}
 			break
-		}
-		if c == '\\' && delim != '`' {
-			pos++
-			if pos < n {
-				pos++
-			}
-			continue
 		}
 		pos++
 	}
@@ -479,7 +502,12 @@ func (l *Lexer) lexPunct(start int) Token {
 	case '^':
 		typ = CARET
 	case '~':
-		typ = TILDE
+		if peek() == '*' {
+			advance()
+			typ = TILDESTAR
+		} else {
+			typ = TILDE
+		}
 	case '?':
 		switch peek() {
 		case '|':
@@ -504,6 +532,14 @@ func (l *Lexer) lexPunct(start int) Token {
 		if peek() == '=' {
 			advance()
 			typ = NEQ
+		} else if peek() == '~' {
+			advance()
+			if peek() == '*' {
+				advance()
+				typ = NOTTILDESTAR
+			} else {
+				typ = NOTTILDE
+			}
 		} else {
 			typ = BANG
 		}

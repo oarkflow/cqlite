@@ -11,6 +11,14 @@ VS Code extension for `github.com/oarkflow/cqlite` databases.
 - Run one or more SQL statements in the workbench’s syntax-highlighted inline editor with **Run** or `Ctrl/Cmd+Enter`; Tab indents by two spaces. Result tabs and CSV, JSON, and SQL exports appear above the editable table grid. Native SQL documents also have a Run action in the editor title bar; running them opens the `.cq` workbench if needed, then shows results there instead of opening a separate results tab.
 - Export query results and table data as CSV, JSON, or SQL. Review, search, rerun, and export query history.
 - Add, rename, and drop columns; create tables and views; and create or drop multi-column and unique indexes from Manage. Review generated SQL before applying it, or enter schema SQL directly.
+- **Database Tools** panel (toolbar gear in the workbench, the Explorer toolbar, or `cQlite: Database Tools`):
+  - **Overview** — version, size, WAL, transactions, encryption status, and per-table row-count bars.
+  - **Health & maintenance** — integrity check with a health badge, `ANALYZE`, `VACUUM`, and WAL checkpoint.
+  - **Backup & restore** — SHA-256-verified backups; restore always goes to a new location and offers to open it.
+  - **Import & export** — SQL dumps, SQL file import, and migration of a real SQLite 3 file.
+  - **Vector search** and **Geo search** — nearest-neighbour queries (HNSW / R-tree) with a results grid; selectors are filled from the schema. Geo search handles places that are single lat/lon points *or* any GeoJSON shape (polygon districts, parks, routes): nearest places, places within a radius, or places containing a point, with the distance 0 when the point is inside a shape.
+  - The same actions are available from the Command Palette: `Back Up Database`, `Restore Backup`, `Check Integrity`, `Export SQL Dump`, `Import SQL File`, `Import SQLite File`.
+- **Encrypted databases** — opening one prompts for its passphrase. It is passed to the bridge through the environment (never the command line) and remembered in VS Code's secret storage; a rejected passphrase prompts again.
 - Open the bundled example database from the Command Palette or the cQlite Explorer toolbar.
 
 ## Included Example Database

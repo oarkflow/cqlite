@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	catalog "github.com/oarkflow/cqlite/internal/catalog"
 	isql "github.com/oarkflow/cqlite/internal/sql"
@@ -23,7 +24,23 @@ type cteMaterial struct {
 // recursiveCTELimit bounds WITH RECURSIVE iteration so a non-terminating
 // definition cannot wedge the process. SQLite itself has no hard limit, but a
 // runaway recursion here would never return control to the caller.
-const recursiveCTELimit = 1_000_000
+const defaultRecursiveCTELimit = 1_000_000
+
+var recursiveCTELimit atomic.Int64
+
+func init() { recursiveCTELimit.Store(defaultRecursiveCTELimit) }
+
+// SetMaxRecursiveCTERows sets the process-wide cap on rows a single WITH
+// RECURSIVE may produce before the statement fails (default 1,000,000). A
+// recursive CTE is materialised eagerly, so a definition that only stops
+// because an outer LIMIT is reached needs either a termination condition in the
+// CTE or a cap that fits the intended output. n <= 0 restores the default.
+func SetMaxRecursiveCTERows(n int) {
+	if n <= 0 {
+		n = defaultRecursiveCTELimit
+	}
+	recursiveCTELimit.Store(int64(n))
+}
 
 // execSelectExt handles WITH clauses and compound (set-operation) selects.
 // It returns ok=false when the statement is a plain SELECT the caller should
@@ -476,12 +493,9 @@ func sortOutputRows(rows [][]any, cols []string, order []ast.OrderByItem, args [
 		for _, item := range order {
 			lv := evalTerm(item, rows[i])
 			rv := evalTerm(item, rows[j])
-			c, _ := compareValues(lv, rv, "BINARY")
+			c := orderCompare(lv, rv, item, "BINARY")
 			if c == 0 {
 				continue
-			}
-			if item.Desc {
-				return c > 0
 			}
 			return c < 0
 		}
@@ -544,6 +558,9 @@ func materializeCTE(s *persistedState, scope map[string]*cteMaterial, recursive 
 		if err != nil {
 			return nil, err
 		}
+		if len(cte.Columns) > 0 && len(cte.Columns) != len(rows.Columns) {
+			return nil, fmt.Errorf("table %s has %d values for %d columns", name, len(rows.Columns), len(cte.Columns))
+		}
 		return &cteMaterial{cols: rows.Columns, rows: expandRows(rows)}, nil
 	}
 	return materializeRecursiveCTE(s, scope, name, cte, args)
@@ -571,6 +588,37 @@ func materializeRecursiveCTE(s *persistedState, scope map[string]*cteMaterial, n
 	if recursive == nil {
 		return nil, errors.New("recursive CTE is missing its recursive part")
 	}
+	// LIMIT written after the recursive select bounds the whole CTE (SQLite
+	// stops generating rows once it is reached) rather than one step.
+	rowCap, rowSkip := -1, 0
+	if recursive.Limit != nil && recursive.Limit.Count != nil {
+		v, err := evalExpr(recursive.Limit.Count, nil, &binder{args: args, state: s})
+		if err != nil {
+			return nil, err
+		}
+		n, ok := asInt(v)
+		if !ok {
+			return nil, errors.New("recursive CTE LIMIT must be an integer")
+		}
+		if n >= 0 { // a negative LIMIT means no limit
+			rowCap = int(n)
+		}
+		if recursive.Limit.Offset != nil {
+			ov, err := evalExpr(recursive.Limit.Offset, nil, &binder{args: args, state: s})
+			if err != nil {
+				return nil, err
+			}
+			if off, ok := asInt(ov); ok && off > 0 {
+				rowSkip = int(off)
+				if rowCap >= 0 {
+					rowCap += rowSkip
+				}
+			}
+		}
+		stepStmt := shallowSelect(recursive)
+		stepStmt.Limit = nil
+		recursive = stepStmt
+	}
 
 	saved := s.ctes
 	s.ctes = scope
@@ -581,6 +629,9 @@ func materializeRecursiveCTE(s *persistedState, scope map[string]*cteMaterial, n
 		return nil, fmt.Errorf("recursive CTE anchor: %w", err)
 	}
 	cols := anchorRows.Columns
+	if len(cte.Columns) > 0 && len(cte.Columns) != len(cols) {
+		return nil, fmt.Errorf("table %s has %d values for %d columns", name, len(cols), len(cte.Columns))
+	}
 	if len(cte.Columns) > 0 {
 		cols = make([]string, len(cte.Columns))
 		for i, c := range cte.Columns {
@@ -591,6 +642,18 @@ func materializeRecursiveCTE(s *persistedState, scope map[string]*cteMaterial, n
 	if len(result.rows) == 0 {
 		return result, nil
 	}
+	capped := func() bool { return rowCap >= 0 && len(result.rows) >= rowCap }
+	defer func() {
+		if rowCap >= 0 && len(result.rows) > rowCap {
+			result.rows = result.rows[:rowCap]
+		}
+		if rowSkip > 0 {
+			if rowSkip > len(result.rows) {
+				rowSkip = len(result.rows)
+			}
+			result.rows = result.rows[rowSkip:]
+		}
+	}()
 
 	seen := make(map[string]struct{}, len(result.rows))
 	if !all {
@@ -603,8 +666,11 @@ func materializeRecursiveCTE(s *persistedState, scope map[string]*cteMaterial, n
 	frontier := &cteMaterial{cols: cols, rows: result.rows}
 	scope[name] = frontier
 	for {
-		if len(result.rows) > recursiveCTELimit {
-			return nil, fmt.Errorf("recursive CTE %q exceeded %d rows", name, recursiveCTELimit)
+		if capped() {
+			break
+		}
+		if limit := recursiveCTELimit.Load(); int64(len(result.rows)) > limit {
+			return nil, fmt.Errorf("recursive CTE %q exceeded %d rows (add a termination condition or a LIMIT inside the CTE, or raise SetMaxRecursiveCTERows)", name, limit)
 		}
 		step, err := execSelectArm(s, recursive, args)
 		if err != nil {
@@ -707,7 +773,8 @@ func buildCTERows(r *ast.SimpleTable, mat *cteMaterial) ([]*catalog.Table, []row
 				v = row[i]
 			}
 			vals[col.Name] = v
-			vals[tableName+"."+col.Name] = v
+			// Once aliased, the CTE's own name is no longer visible; emitting
+			// it would let a second reference (t JOIN t u) overwrite the first.
 			vals[alias+"."+col.Name] = v
 		}
 		contexts = append(contexts, rowContext{Values: vals})

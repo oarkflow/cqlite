@@ -1,11 +1,12 @@
 package cqlite
 
 import (
+	crand "crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
-	"math/rand"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -72,12 +73,16 @@ func callExtendedFunc(name string, args []any) (any, error) {
 			n = 0
 		}
 		b := make([]byte, n)
-		for i := range b {
-			b[i] = byte(rand.Intn(256))
+		if _, err := crand.Read(b); err != nil {
+			return nil, err
 		}
 		return b, nil
 	case "random":
-		return rand.Int63(), nil
+		var b [8]byte
+		if _, err := crand.Read(b[:]); err != nil {
+			return nil, err
+		}
+		return int64(binary.LittleEndian.Uint64(b[:])), nil
 	case "iif":
 		if len(args) != 3 {
 			return nil, errors.New("iif expects 3 arguments")
@@ -234,6 +239,10 @@ func callExtendedFunc(name string, args []any) (any, error) {
 		return fnLike(args)
 	case "glob":
 		return fnGlob(args)
+	case "regexp":
+		return fnRegexp(args)
+	case "ilike":
+		return fnILike(args)
 	case "raise":
 		return fnRaise(args)
 	}
@@ -243,6 +252,9 @@ func callExtendedFunc(name string, args []any) (any, error) {
 		return v, err
 	}
 	if v, ok, err := callJSONFunc(name, args); ok {
+		return v, err
+	}
+	if v, ok, err := callUserOrModernFunc(name, args); ok {
 		return v, err
 	}
 	return nil, fmt.Errorf("unsupported function: %s", name)
@@ -841,60 +853,4 @@ func matchGlob(pat, s string) bool {
 	p := []rune(pat)
 	t := []rune(s)
 	return globMatch(p, t)
-}
-
-func globMatch(p, t []rune) bool {
-	for len(p) > 0 {
-		switch p[0] {
-		case '*':
-			for i := 0; i <= len(t); i++ {
-				if globMatch(p[1:], t[i:]) {
-					return true
-				}
-			}
-			return false
-		case '?':
-			if len(t) == 0 {
-				return false
-			}
-			p, t = p[1:], t[1:]
-		case '[':
-			if len(t) == 0 {
-				return false
-			}
-			p = p[1:]
-			neg := false
-			if len(p) > 0 && (p[0] == '^' || p[0] == '!') {
-				neg = true
-				p = p[1:]
-			}
-			matched := false
-			for len(p) > 0 && p[0] != ']' {
-				if len(p) >= 2 && p[1] == '-' && p[0] != ']' {
-					if t[0] >= p[0] && t[0] <= p[2] {
-						matched = true
-					}
-					p = p[3:]
-					continue
-				}
-				if p[0] == t[0] {
-					matched = true
-				}
-				p = p[1:]
-			}
-			if len(p) > 0 {
-				p = p[1:] // consume ']'
-			}
-			if matched == neg {
-				return false
-			}
-			t = t[1:]
-		default:
-			if len(t) == 0 || p[0] != t[0] {
-				return false
-			}
-			p, t = p[1:], t[1:]
-		}
-	}
-	return len(t) == 0
 }

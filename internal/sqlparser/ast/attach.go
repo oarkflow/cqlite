@@ -3,8 +3,8 @@ package ast
 // AttachStmt is ATTACH [DATABASE] expr AS schema-name.
 type AttachStmt struct {
 	// File is the expression naming the database file to open.
-	File Expr
-	Name *Ident
+	File   Expr
+	Name   *Ident
 	TokPos int32
 }
 

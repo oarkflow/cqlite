@@ -13,12 +13,11 @@ import (
 
 func main() {
 	ctx := context.Background()
-	dir := "./data/"
-	err := os.MkdirAll(dir, 0755)
+	dir, err := os.MkdirTemp("", "cqlite-quickstart")
 	if err != nil {
 		log.Fatal(err)
 	}
-	// defer os.RemoveAll(dir)
+	defer os.RemoveAll(dir)
 
 	db, err := cqlite.Open(filepath.Join(dir, "app.cq"), cqlite.Options{})
 	if err != nil {

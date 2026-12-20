@@ -85,7 +85,7 @@ func runSQLiteMixedErr(t *testing.T, setup, statements []string) [][][]string {
 		text := strings.TrimSuffix(raw, "\n")
 		var result [][]string
 		for _, line := range strings.Split(text, "\n") {
-			result = append(result, strings.Split(line, "\t"))
+			result = append(result, canonSQLiteCells(strings.Split(line, "\t")))
 		}
 		out = append(out, result)
 	}
@@ -109,6 +109,18 @@ func normalizeSQLiteError(msg string) string {
 	msg = strings.TrimSpace(msg)
 	msg = strings.TrimPrefix(msg, "Error: stepping, ")
 	msg = strings.TrimPrefix(msg, "Error: ")
+	// Newer CLIs (3.5x) name the argument: "Error in 8th command line argument: ..."
+	// or "Parse error in 8th command line argument: ...".
+	if strings.HasPrefix(msg, "Parse error in ") || strings.HasPrefix(msg, "Runtime error in ") {
+		if i := strings.Index(msg, " argument: "); i >= 0 {
+			msg = msg[i+len(" argument: "):]
+		}
+	}
+	if strings.HasPrefix(msg, "Error in ") {
+		if i := strings.Index(msg, " argument: "); i >= 0 {
+			msg = msg[i+len(" argument: "):]
+		}
+	}
 	// The CLI prefixes errors with their kind and source location.
 	for _, prefix := range []string{"Parse error near line ", "Runtime error near line ", "Error near line "} {
 		if strings.HasPrefix(msg, prefix) {

@@ -43,10 +43,10 @@ type CreateTriggerStmt struct {
 	TokPos     int32
 }
 
-func (n *CreateTriggerStmt) node()         {}
-func (n *CreateTriggerStmt) stmtNode()     {}
-func (n *CreateTriggerStmt) Pos() int32    { return n.TokPos }
-func (n *CreateTriggerStmt) stmt()         {}
+func (n *CreateTriggerStmt) node()      {}
+func (n *CreateTriggerStmt) stmtNode()  {}
+func (n *CreateTriggerStmt) Pos() int32 { return n.TokPos }
+func (n *CreateTriggerStmt) stmt()      {}
 
 // DropTriggerStmt is DROP TRIGGER [IF EXISTS] name.
 type DropTriggerStmt struct {

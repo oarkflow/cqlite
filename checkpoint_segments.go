@@ -1,0 +1,162 @@
+package cqlite
+
+import (
+	"fmt"
+	"sort"
+
+	"github.com/oarkflow/cqlite/internal/catalog"
+	"github.com/oarkflow/cqlite/internal/pager"
+)
+
+// Segment checkpointing: instead of rewriting a whole dirty table at
+// every checkpoint, a checkpoint writes only the rows changed since the
+// previous checkpoint as a new segment file. On load, segments merge in
+// order (last wins per rowid); a tombstone record deletes the row. When
+// segments accumulate (or most of the table changed) the checkpoint
+// compacts: one full rewrite becomes the single base segment.
+//
+// This makes checkpoint cost O(changed rows) instead of O(table), which
+// was the dominant cost for batch inserts and large-payload writes.
+
+const segmentTombstone = "\xffcq-tombstone"
+
+// maxTableSegments bounds segment files per table before compaction.
+const maxTableSegments = 8
+
+func cloneSegs(in map[string][]uint64) map[string][]uint64 {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string][]uint64, len(in))
+	for name, segs := range in {
+		out[name] = append([]uint64(nil), segs...)
+	}
+	return out
+}
+
+// loadTableSegments loads a table from its checkpoint segments. A single
+// segment keeps the lazy page path; multiple segments merge eagerly into
+// lazy records (values still decode on demand).
+func (d *DB) loadTableSegments(name string, schema *catalog.Table, segs []uint64) (*tableData, error) {
+	if len(segs) == 0 {
+		return &tableData{}, nil
+	}
+	if len(segs) == 1 {
+		return d.loadTablePagesLazy(name, schema, segs[0])
+	}
+	merged := make(map[int64]pager.Record)
+	order := make([]int64, 0)
+	for _, gen := range segs {
+		pg, err := d.tablePagerFor(name, gen)
+		if err != nil {
+			return nil, err
+		}
+		records, readErr := pg.ReadRecords()
+		closeErr := pg.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("missing/corrupt checkpoint segment for %s generation %d: %w", name, gen, readErr)
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		for _, rec := range records {
+			if string(rec.Values) == segmentTombstone {
+				if _, ok := merged[rec.Key]; ok {
+					delete(merged, rec.Key)
+				}
+				continue
+			}
+			if _, ok := merged[rec.Key]; !ok {
+				order = append(order, rec.Key)
+			}
+			merged[rec.Key] = rec
+		}
+	}
+	records := make([]pager.Record, 0, len(merged))
+	for _, id := range order {
+		if rec, ok := merged[id]; ok {
+			records = append(records, rec)
+		}
+	}
+	return &tableData{lazyRecords: records, deferRuntime: true, baseRows: len(records)}, nil
+}
+
+// writeTableSegment writes only the changed rows (ids) as a new segment
+// file. Rows that are deleted or gone become tombstones.
+func (d *DB) writeTableSegment(name string, schema *catalog.Table, table *tableData, ids map[int64]bool, gen uint64) error {
+	pg, err := d.tablePagerFor(name, gen)
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+	byID := make(map[int64]rowVersion, len(ids))
+	if table != nil {
+		for _, row := range table.Rows {
+			if ids[row.RowID] {
+				byID[row.RowID] = row
+			}
+		}
+		for _, row := range table.Pending {
+			if ids[row.RowID] {
+				byID[row.RowID] = row
+			}
+		}
+	}
+	sorted := make([]int64, 0, len(ids))
+	for id := range ids {
+		sorted = append(sorted, id)
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	w, err := pg.NewRecordWriter()
+	if err != nil {
+		return err
+	}
+	for _, id := range sorted {
+		row, ok := byID[id]
+		if !ok || row.Deleted != 0 {
+			if err := w.Write(pager.Record{Key: id, Values: []byte(segmentTombstone)}); err != nil {
+				_ = w.Close()
+				return err
+			}
+			continue
+		}
+		data, err := encodeRowVersion(schema, row)
+		if err != nil {
+			_ = w.Close()
+			return err
+		}
+		if err := w.Write(pager.Record{Key: id, Values: data}); err != nil {
+			_ = w.Close()
+			return err
+		}
+	}
+	return w.Close()
+}
+
+// segmentCheckpointOK reports whether a dirty table can checkpoint as a
+// delta segment rather than a full rewrite/compaction.
+func (d *DB) segmentCheckpointOK(name string, table *tableData) bool {
+	if d.dirtyTables == nil || d.dirtyFull[catalog.Normalize(name)] {
+		return false
+	}
+	segs := d.tableSegs[name]
+	if len(segs) == 0 || len(segs) >= maxTableSegments {
+		return false
+	}
+	ids := d.dirtyRows[catalog.Normalize(name)]
+	if len(ids) == 0 {
+		return false
+	}
+	live := 0
+	if table != nil {
+		live = len(table.Rows) + len(table.Pending)
+		if live == 0 {
+			live = table.baseRows
+		}
+	}
+	// Compaction wins when most of the table changed anyway.
+	if live > 0 && len(ids) > 1024 && len(ids)*2 > live {
+		return false
+	}
+	return true
+}

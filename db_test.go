@@ -1424,6 +1424,9 @@ func TestTransactionCommitUsesBatchWALNotStateSnapshot(t *testing.T) {
 		} else if ok {
 			stateBatches++
 		}
+		if isDeltaWAL(rec.Data) {
+			stateBatches++
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -1573,7 +1576,7 @@ func TestParameterizedTransactionUsesSimpleMutationWAL(t *testing.T) {
 	}
 }
 
-func TestNonSimpleDMLUsesBinaryStateWAL(t *testing.T) {
+func TestNonSimpleDMLUsesBinaryDeltaWAL(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	d, err := Open(dir, Options{SyncPolicy: SyncOff, DisableFileLock: true})
@@ -1601,6 +1604,10 @@ func TestNonSimpleDMLUsesBinaryStateWAL(t *testing.T) {
 		if rec.Type != wal.RecordCommit {
 			return nil
 		}
+		if isDeltaWAL(rec.Data) {
+			stateRecords++
+			return nil
+		}
 		if _, ok, err := decodeStateWAL(rec.Data); err != nil {
 			return err
 		} else if ok {
@@ -1616,7 +1623,7 @@ func TestNonSimpleDMLUsesBinaryStateWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	if stateRecords == 0 {
-		t.Fatal("expected non-simple DML to write binary state WAL")
+		t.Fatal("expected non-simple DML to write binary delta WAL")
 	}
 	if logicalRecords != 0 {
 		t.Fatalf("non-simple DML wrote %d logical SQL WAL records", logicalRecords)
@@ -1816,10 +1823,10 @@ func TestPagerBackedTableCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) < page.DefaultSize*3 {
-		t.Fatalf("expected header plus two row pages, got %d bytes", len(raw))
+	if len(raw) != page.DefaultSize*2 {
+		t.Fatalf("expected header plus one packed row page, got %d bytes", len(raw))
 	}
-	if string(raw[page.HeaderSize:page.HeaderSize+8]) != "SQLTREC1" {
+	if string(raw[page.HeaderSize:page.HeaderSize+8]) != "SQLTREC2" {
 		t.Fatalf("table file does not start with record header")
 	}
 	if got := binary.LittleEndian.Uint64(raw[page.HeaderSize+8 : page.HeaderSize+16]); got != 2 {
@@ -1874,10 +1881,10 @@ func TestPagerBackedIndexCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) < page.DefaultSize*3 {
-		t.Fatalf("expected header plus two index pages, got %d bytes", len(raw))
+	if len(raw) != page.DefaultSize*2 {
+		t.Fatalf("expected header plus one packed index page, got %d bytes", len(raw))
 	}
-	if string(raw[page.HeaderSize:page.HeaderSize+8]) != "SQLTREC1" {
+	if string(raw[page.HeaderSize:page.HeaderSize+8]) != "SQLTREC2" {
 		t.Fatalf("index file does not start with record header")
 	}
 	if got := binary.LittleEndian.Uint64(raw[page.HeaderSize+8 : page.HeaderSize+16]); got != 2 {
@@ -1928,6 +1935,7 @@ func TestIndexPageCorruptionIsRejectedOnReopen(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "db.wal")); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(filepath.Join(dir, "db.wal.prev"))
 	path := singleGlob(t, filepath.Join(dir, "index_corrupt_idx_corrupt_idx_name_idx_*.pages"))
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -1962,6 +1970,7 @@ func TestTablePageCorruptionIsRejectedOnReopen(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "db.wal")); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(filepath.Join(dir, "db.wal.prev"))
 	path := singleGlob(t, filepath.Join(dir, "table_corrupt_table_*.pages"))
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -1996,6 +2005,7 @@ func TestMissingCheckpointTableGenerationIsRejected(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "db.wal")); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(filepath.Join(dir, "db.wal.prev"))
 	path := singleGlob(t, filepath.Join(dir, "table_missing_gen_*.pages"))
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -2025,6 +2035,7 @@ func TestCorruptCheckpointMetadataIsRejected(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "db.wal")); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(filepath.Join(dir, "db.wal.prev"))
 	raw, err := os.ReadFile(filepath.Join(dir, "db.pages"))
 	if err != nil {
 		t.Fatal(err)
@@ -2164,10 +2175,18 @@ func TestCheckpointGenerationCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(matches) != 1 {
-		t.Fatalf("checkpoint generations = %#v, want one current generation", matches)
+	// Cleanup keeps the current generation plus one previous generation
+	// (concurrent handles may still be loading it), never more.
+	if len(matches) < 1 || len(matches) > 2 {
+		t.Fatalf("checkpoint generations = %#v, want current plus at most one previous", matches)
 	}
-	if matches[0] == first {
+	foundCurrent := false
+	for _, m := range matches {
+		if m != first {
+			foundCurrent = true
+		}
+	}
+	if !foundCurrent {
 		t.Fatalf("old checkpoint generation was not replaced: %s", first)
 	}
 }

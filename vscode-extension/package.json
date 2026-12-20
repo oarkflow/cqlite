@@ -1,8 +1,8 @@
 {
 	"name": "cqlite-tools",
 	"displayName": "cQlite Tools",
-	"description": "Viewer, schema explorer, and query runner for github.com/oarkflow/cqlite databases.",
-  "version": "0.1.37",
+	"description": "Viewer, schema explorer, query runner, and database tools (backup, health, import/export, vector and geo search) for github.com/oarkflow/cqlite databases.",
+	"version": "0.2.0",
 	"publisher": "sujit",
 	"repository": {
 		"type": "git",
@@ -23,7 +23,14 @@
 		"onCommand:cQlite.refresh",
 		"onCommand:cQlite.newQuery",
 		"onCommand:cQlite.runQuery",
-		"onCommand:cQlite.showTable"
+		"onCommand:cQlite.showTable",
+		"onCommand:cQlite.openTools",
+		"onCommand:cQlite.backupDatabase",
+		"onCommand:cQlite.restoreBackup",
+		"onCommand:cQlite.checkIntegrity",
+		"onCommand:cQlite.exportSqlDump",
+		"onCommand:cQlite.importSqlDump",
+		"onCommand:cQlite.importSqliteFile"
 	],
 	"main": "./src/extension.js",
 	"contributes": {
@@ -114,6 +121,11 @@
 					"command": "cQlite.openExampleDatabase",
 					"when": "view == cQliteExplorer",
 					"group": "navigation"
+				},
+				{
+					"command": "cQlite.openTools",
+					"when": "view == cQliteExplorer",
+					"group": "navigation"
 				}
 			],
 			"view/item/context": [
@@ -173,6 +185,35 @@
 				"command": "cQlite.showTable",
 				"title": "Show Table Data",
 				"icon": "$(table)"
+			},
+			{
+				"command": "cQlite.openTools",
+				"title": "cQlite: Database Tools",
+				"icon": "$(tools)"
+			},
+			{
+				"command": "cQlite.backupDatabase",
+				"title": "cQlite: Back Up Database"
+			},
+			{
+				"command": "cQlite.restoreBackup",
+				"title": "cQlite: Restore Backup"
+			},
+			{
+				"command": "cQlite.checkIntegrity",
+				"title": "cQlite: Check Integrity"
+			},
+			{
+				"command": "cQlite.exportSqlDump",
+				"title": "cQlite: Export SQL Dump"
+			},
+			{
+				"command": "cQlite.importSqlDump",
+				"title": "cQlite: Import SQL File"
+			},
+			{
+				"command": "cQlite.importSqliteFile",
+				"title": "cQlite: Import SQLite File"
 			}
 		],
 		"languages": [

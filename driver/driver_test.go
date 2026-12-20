@@ -412,8 +412,16 @@ func TestDatabaseSQLBeginTxOptions(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.BeginTx(ctx, &sql.TxOptions{ReadOnly: true}); !errors.Is(err, db.ErrReadOnlyUnsupported) {
-		t.Fatalf("read-only err = %v, want ErrReadOnlyUnsupported", err)
+	// Read-only transactions are supported in v2 and reject writes.
+	roTx, err := database.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("read-only BeginTx: %v", err)
+	}
+	if _, err := roTx.ExecContext(ctx, `CREATE TABLE ro_nope (id INTEGER)`); !errors.Is(err, db.ErrReadOnly) {
+		t.Fatalf("read-only write err = %v, want ErrReadOnly", err)
+	}
+	if err := roTx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 }
 

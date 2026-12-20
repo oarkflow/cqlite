@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	sqlparser "github.com/oarkflow/sqlparser"
+	sqlparser "github.com/oarkflow/cqlite/internal/sqlparser"
 )
 
 type sample struct {

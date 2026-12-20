@@ -1,5 +1,5 @@
 {
-	"cQlite.database": "/Users/sujit/Sites/sqlite/examples/complex_queries/data/complex_driver.cq",
+	"cQlite.database": "/Users/sujit/Sites/sqlite/data/app.cq",
 	"workbench.editorAssociations": {
 		"*.cq": "cQlite.databaseViewer"
 	}

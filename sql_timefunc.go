@@ -22,7 +22,7 @@ func callTimeFunc(name string, args []any) (any, bool, error) {
 		if err != nil {
 			return nil, true, err
 		}
-		if jd == 0 {
+		if math.IsNaN(jd) {
 			return nil, true, nil
 		}
 		if len(args) > 1 {
@@ -52,7 +52,7 @@ func callTimeFunc(name string, args []any) (any, bool, error) {
 		if err != nil {
 			return nil, true, err
 		}
-		if jd == 0 {
+		if math.IsNaN(jd) {
 			return nil, true, nil
 		}
 		if len(args) > 2 {
@@ -74,7 +74,7 @@ func callTimeFunc(name string, args []any) (any, bool, error) {
 		if err != nil {
 			return nil, true, err
 		}
-		if a == 0 || b == 0 {
+		if math.IsNaN(a) || math.IsNaN(b) {
 			return nil, true, nil
 		}
 		return formatTimeInterval(a - b), true, nil
@@ -87,7 +87,7 @@ func callTimeFunc(name string, args []any) (any, bool, error) {
 // NULL just like SQLite does.
 func resolveTimeValue(v any) (float64, bool, error) {
 	if v == nil {
-		return 0, false, nil
+		return math.NaN(), false, nil
 	}
 	if isIntegerValue(v) {
 		// A bare integer is a Julian day number.
@@ -99,7 +99,7 @@ func resolveTimeValue(v any) (float64, bool, error) {
 	}
 	s := strings.TrimSpace(stringifySQL(v))
 	if s == "" {
-		return 0, false, nil
+		return math.NaN(), false, nil
 	}
 	if strings.EqualFold(s, "now") {
 		return timeToJD(time.Now().UTC()), true, nil
@@ -113,7 +113,7 @@ func resolveTimeValue(v any) (float64, bool, error) {
 		if len(s) >= 10 {
 			secs, err := strconv.ParseInt(s, 10, 64)
 			if err != nil {
-				return 0, false, nil
+				return math.NaN(), false, nil
 			}
 			return unixToJD(float64(secs)), true, nil
 		}
@@ -155,24 +155,24 @@ func parseTimeText(s string) (float64, bool, error) {
 	if datePart != "" {
 		parts := strings.Split(datePart, "-")
 		if len(parts) > 3 {
-			return 0, false, nil
+			return math.NaN(), false, nil
 		}
 		var err error
 		if y, err = strconv.Atoi(parts[0]); err != nil {
-			return 0, false, nil
+			return math.NaN(), false, nil
 		}
 		if len(parts) >= 2 {
 			if mo, err = strconv.Atoi(parts[1]); err != nil {
-				return 0, false, nil
+				return math.NaN(), false, nil
 			}
 		}
 		if len(parts) == 3 {
 			if d, err = strconv.Atoi(parts[2]); err != nil {
-				return 0, false, nil
+				return math.NaN(), false, nil
 			}
 		}
 		if mo < 1 || mo > 12 || d < 1 || d > 31 {
-			return 0, false, nil
+			return math.NaN(), false, nil
 		}
 	}
 
@@ -184,31 +184,31 @@ func parseTimeText(s string) (float64, bool, error) {
 		if i := strings.IndexByte(timePart, '.'); i >= 0 {
 			f, err := strconv.ParseFloat("0"+timePart[i:], 64)
 			if err != nil {
-				return 0, false, nil
+				return math.NaN(), false, nil
 			}
 			frac = f
 			timePart = timePart[:i]
 		}
 		parts := strings.Split(timePart, ":")
 		if len(parts) > 3 {
-			return 0, false, nil
+			return math.NaN(), false, nil
 		}
 		var err error
 		if h, err = strconv.Atoi(parts[0]); err != nil {
-			return 0, false, nil
+			return math.NaN(), false, nil
 		}
 		if len(parts) >= 2 {
 			if mi, err = strconv.Atoi(parts[1]); err != nil {
-				return 0, false, nil
+				return math.NaN(), false, nil
 			}
 		}
 		if len(parts) == 3 {
 			if sec, err = strconv.Atoi(parts[2]); err != nil {
-				return 0, false, nil
+				return math.NaN(), false, nil
 			}
 		}
 		if h > 23 || mi > 59 || sec > 60 {
-			return 0, false, nil
+			return math.NaN(), false, nil
 		}
 	}
 	jd := gregorianToJD(y, mo, d) + (float64(h)-12)/24 + float64(mi)/1440 + (float64(sec)+frac)/86400
@@ -373,7 +373,8 @@ func applyPhraseModifier(jd float64, lower string) (float64, error) {
 		// SQLite weeks start on Sunday.
 		return math.Floor(jd+0.5) - float64(w) - 0.5, nil
 	case "unixepoch":
-		return unixToJD(jdUnix(jd)), nil
+		// The preceding value is seconds since 1970-01-01, held in jd.
+		return unixToJD(jd), nil
 	case "localtime":
 		return timeToJD(jdToTime(jd).Local()), nil
 	case "utc":
@@ -423,17 +424,25 @@ func formatDate(jd float64) string {
 	return fmt.Sprintf("%04d-%02d-%02d", y, m, d)
 }
 
+// roundedTimeOfDay returns h/mi/sec/ms with the day fraction rounded to
+// whole milliseconds first, so 10:20:29.9999999 displays as 10:20:30.
+func roundedTimeOfDay(jd float64) (int, int, int, int) {
+	frac := jd - math.Floor(jd) // JD day starts at noon; handled below
+	_ = frac
+	h, mi, secF := jdTimeOfDay(jd)
+	totalMs := int64(math.Round((float64(h*3600+mi*60) + secF) * 1000))
+	if totalMs >= 86400000 {
+		totalMs -= 86400000
+	}
+	h = int(totalMs / 3600000)
+	mi = int(totalMs % 3600000 / 60000)
+	sec := int(totalMs % 60000 / 1000)
+	ms := int(totalMs % 1000)
+	return h, mi, sec, ms
+}
+
 func formatTime(jd float64) string {
-	h, mi, s := jdTimeOfDay(jd)
-	sec := int(math.Floor(s))
-	frac := s - float64(sec)
-	if frac >= 0.5 {
-		// SQLite rounds to millisecond precision for display.
-	}
-	ms := int(math.Round(frac * 1000))
-	if ms >= 1000 {
-		ms = 999
-	}
+	h, mi, sec, ms := roundedTimeOfDay(jd)
 	if ms == 0 {
 		return fmt.Sprintf("%02d:%02d:%02d", h, mi, sec)
 	}
@@ -442,13 +451,7 @@ func formatTime(jd float64) string {
 
 func formatDateTime(jd float64) string {
 	y, m, d := jdToGregorian(jd)
-	h, mi, s := jdTimeOfDay(jd)
-	sec := int(math.Floor(s))
-	frac := s - float64(sec)
-	ms := int(math.Round(frac * 1000))
-	if ms >= 1000 {
-		ms = 999
-	}
+	h, mi, sec, ms := roundedTimeOfDay(jd)
 	if ms == 0 {
 		return fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d", y, m, d, h, mi, sec)
 	}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/oarkflow/cqlite/internal/page"
 )
@@ -20,11 +21,56 @@ type Pager struct {
 	pageSize  int
 	free      []page.ID
 	freeDirty bool
+	opts      Options
+	cache     *pageCache
+	// Cache coherence stamp: another handle/process may rewrite the file
+	// (db.pages metadata). If size/mtime changed since the cache was
+	// filled, the cache is invalidated before serving reads.
+	cacheFileSize int64
+	cacheModTime  time.Time
+}
+
+func (p *Pager) validateCacheLocked() {
+	if p.cache == nil {
+		return
+	}
+	info, err := p.file.Stat()
+	if err != nil {
+		p.cache.invalidate()
+		return
+	}
+	if info.Size() != p.cacheFileSize || !info.ModTime().Equal(p.cacheModTime) {
+		p.cache.invalidate()
+		p.cacheFileSize = info.Size()
+		p.cacheModTime = info.ModTime()
+	}
+}
+
+func (p *Pager) refreshCacheStampLocked() {
+	if info, err := p.file.Stat(); err == nil {
+		p.cacheFileSize = info.Size()
+		p.cacheModTime = info.ModTime()
+	}
+}
+
+// CacheStats returns page-cache hit/miss counters.
+func (p *Pager) CacheStats() (hits, misses uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cache == nil {
+		return 0, 0
+	}
+	return p.cache.hits, p.cache.misses
 }
 
 const blobMagic = "SQLTBLB1"
 
 func Open(path string, pageSize int) (*Pager, error) {
+	return OpenWithOptions(path, pageSize, Options{})
+}
+
+// OpenWithOptions opens a pager with payload transforms and a page cache.
+func OpenWithOptions(path string, pageSize int, opts Options) (*Pager, error) {
 	if pageSize == 0 {
 		pageSize = page.DefaultSize
 	}
@@ -32,7 +78,7 @@ func Open(path string, pageSize int) (*Pager, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Pager{path: path, file: f, pageSize: pageSize}
+	p := &Pager{path: path, file: f, pageSize: pageSize, opts: opts, cache: newPageCache(opts.CachePages)}
 	if err := p.loadFreeList(); err != nil {
 		_ = f.Close()
 		return nil, err
@@ -45,6 +91,10 @@ func (p *Pager) Read(id page.ID) (page.Page, error) {
 	defer p.mu.Unlock()
 	if id == 0 {
 		return page.Page{}, errors.New("page id 0 is reserved")
+	}
+	p.validateCacheLocked()
+	if pg, ok := p.cache.get(id); ok {
+		return pg, nil
 	}
 	buf := make([]byte, p.pageSize)
 	_, err := p.file.ReadAt(buf, int64(id-1)*int64(p.pageSize))
@@ -61,6 +111,8 @@ func (p *Pager) Read(id page.ID) (page.Page, error) {
 	if pg.ID != id {
 		return page.Page{}, errors.New("page id mismatch")
 	}
+	p.cache.put(pg)
+	p.refreshCacheStampLocked()
 	return pg, nil
 }
 
@@ -74,8 +126,12 @@ func (p *Pager) Write(pg page.Page) error {
 	if err != nil {
 		return err
 	}
-	_, err = p.file.WriteAt(buf, int64(pg.ID-1)*int64(p.pageSize))
-	return err
+	if _, err = p.file.WriteAt(buf, int64(pg.ID-1)*int64(p.pageSize)); err != nil {
+		return err
+	}
+	p.cache.put(pg)
+	p.refreshCacheStampLocked()
+	return nil
 }
 
 func (p *Pager) Allocate() (page.ID, error) {
@@ -116,6 +172,9 @@ func (p *Pager) Free(id page.ID) error {
 func (p *Pager) Sync() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.opts.NoSync {
+		return nil
+	}
 	return p.file.Sync()
 }
 
@@ -175,6 +234,11 @@ func (p *Pager) persistFreeListLocked() error {
 }
 
 func (p *Pager) WriteBlob(data []byte) error {
+	sealed, err := p.opts.seal(data)
+	if err != nil {
+		return err
+	}
+	data = sealed
 	chunkSize := p.pageSize - page.HeaderSize - 16
 	if chunkSize <= 0 {
 		return errors.New("page size too small for blob")
@@ -238,7 +302,7 @@ func (p *Pager) ReadBlob() ([]byte, error) {
 		}
 		out = append(out, pg.Data[16:16+n]...)
 	}
-	return out, nil
+	return p.opts.open(out)
 }
 
 func writeFileSynced(path string, data []byte, perm os.FileMode) error {

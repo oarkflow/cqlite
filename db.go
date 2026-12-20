@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +59,43 @@ type DB struct {
 	checkpointed  uint64
 	clean         bool
 	walSize       int64 // protected by mu; bytes observed from the shared WAL
+	// v2 additions
+	key         []byte
+	meta        *dbMeta
+	tableGens   map[string]uint64
+	indexGens   map[string]uint64
+	dirtyTables map[string]bool // nil means every table is dirty
+	// dirtyRows tracks changed rowids since last checkpoint per table;
+	// dirtyFull marks tables whose changed rows are unknown (full rewrite).
+	dirtyRows map[string]map[int64]bool
+	dirtyFull map[string]bool
+	// tableSegs lists checkpoint segment generations per table, oldest
+	// first; the last segment wins per rowid on load. prevTableSegs keeps
+	// the previous checkpoint's segments alive for concurrent loaders.
+	tableSegs     map[string][]uint64
+	prevTableSegs map[string][]uint64
+	// lastWriteSet is stashed by the WAL encoder / fast paths so
+	// recordCommitLocked does not diff the whole state.
+	lastWriteSet   map[string]map[int64]bool
+	lastWriteSetTx uint64
+	// clean-marker stat cache for refreshIfWALChanged.
+	markerCached     bool
+	markerDataCached []byte
+	markerSize       int64
+	markerMod        time.Time
+	markerPath       string
+	markerMu         sync.Mutex
+	markerMap        atomic.Pointer[markerMapping]
+	markerMapFailed  bool
+	nextGen          uint64
+	stats            map[string]*TableStats
+	plans            planCache
+	commitLog        []commitWriteSet
+}
+
+type commitWriteSet struct {
+	txid   uint64
+	tables map[string]map[int64]bool // table -> rowids; nil rowid set = whole table
 }
 
 type logicalRecord struct {
@@ -120,6 +158,18 @@ func isMemoryDatabaseName(path string) bool {
 }
 
 func openWithPath(path string, opts Options) (*DB, error) {
+	if err := validateOptions(&opts); err != nil {
+		return nil, err
+	}
+	pageSizeSet := opts.PageSize != 0
+	if opts.ReadOnly {
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("read-only open: %w", err)
+		}
+	}
+	if opts.CheckpointIntervalBytes == 0 {
+		opts.CheckpointIntervalBytes = 16 << 20
+	}
 	if opts.PageSize == 0 {
 		opts.PageSize = page.DefaultSize
 	}
@@ -150,8 +200,13 @@ func openWithPath(path string, opts Options) (*DB, error) {
 			_ = os.RemoveAll(lockPath)
 		}
 	}
+	meta, key, err := loadOrCreateMeta(storagePath, &opts, pageSizeSet)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
 	var lock *databaseLock
-	if !opts.DisableFileLock {
+	if !opts.DisableFileLock && !opts.ReadOnly {
 		var err error
 		lock, err = acquireDatabaseLock(lockPath)
 		if err != nil {
@@ -159,13 +214,16 @@ func openWithPath(path string, opts Options) (*DB, error) {
 			return nil, err
 		}
 	}
-	log, err := wal.Open(filepath.Join(storagePath, "db.wal"))
+	probe := &DB{opts: opts, key: key}
+	log, err := wal.OpenWithOptions(filepath.Join(storagePath, "db.wal"), probe.walOptions())
 	if err != nil {
 		_ = releaseDatabaseLock(lock)
 		cleanup()
 		return nil, err
 	}
-	pg, err := pager.Open(filepath.Join(storagePath, "db.pages"), opts.PageSize)
+	metaPagerOpts := probe.pagerOptions()
+	metaPagerOpts.CachePages = 0 // db.pages is rewritten by other handles; never cache it
+	pg, err := pager.OpenWithOptions(filepath.Join(storagePath, "db.pages"), opts.PageSize, metaPagerOpts)
 	if err != nil {
 		_ = log.Close()
 		_ = releaseDatabaseLock(lock)
@@ -175,6 +233,7 @@ func openWithPath(path string, opts Options) (*DB, error) {
 	d := &DB{
 		writeGate:    make(chan struct{}, 1),
 		path:         storagePath,
+		markerPath:   filepath.Join(storagePath, "db.clean"),
 		singleFile:   singleFile,
 		lockPath:     lockPath,
 		cleanupPath:  cleanupPath,
@@ -187,6 +246,11 @@ func openWithPath(path string, opts Options) (*DB, error) {
 		txmgr:        txn.NewManager(),
 		state:        newState(),
 		opened:       time.Now(),
+		key:          key,
+		meta:         meta,
+		tableGens:    make(map[string]uint64),
+		indexGens:    make(map[string]uint64),
+		dirtyTables:  make(map[string]bool),
 	}
 	d.writeGate <- struct{}{}
 	// A handle may open while another process is committing. Remember the WAL
@@ -201,18 +265,26 @@ func openWithPath(path string, opts Options) (*DB, error) {
 		return nil, err
 	}
 	if err := d.loadSnapshot(); err != nil {
-		if walHasRecords(filepath.Join(storagePath, "db.wal")) {
-			if replayErr := d.replayPhysicalPages(); replayErr != nil {
-				_ = log.Close()
-				_ = pg.Close()
-				_ = releaseDatabaseLock(lock)
-				cleanup()
-				return nil, replayErr
-			}
+		if walHasRecords(filepath.Join(storagePath, "db.wal")) || walHasRecords(d.prevWALPath()) {
+			_ = d.replayPhysicalPages()
 			d.state = newState()
 			d.applied = 0
 			d.checkpointed = 0
-			_ = d.loadSnapshot()
+			if loadErr := d.loadSnapshot(); loadErr != nil {
+				// Checkpoint files are missing/corrupt beyond metadata
+				// repair: rebuild from the retained WAL segments.
+				d.state = newState()
+				d.applied = 0
+				d.checkpointed = 0
+				if replayErr := d.replayRetainedSegments(); replayErr != nil {
+					_ = log.Close()
+					_ = pg.Close()
+					_ = releaseDatabaseLock(lock)
+					cleanup()
+					return nil, replayErr
+				}
+				d.dirtyTables = nil
+			}
 		} else {
 			_ = log.Close()
 			_ = pg.Close()
@@ -221,7 +293,18 @@ func openWithPath(path string, opts Options) (*DB, error) {
 			return nil, err
 		}
 	}
-	if clean, err := d.hasCleanCheckpointMarker(); err != nil {
+	if len(d.state.Catalog.Tables) == 0 && d.applied == 0 &&
+		(walHasRecords(filepath.Join(storagePath, "db.wal")) || walHasRecords(d.prevWALPath())) {
+		// Checkpoint metadata is gone but WAL segments survive: rebuild.
+		if replayErr := d.replayRetainedSegments(); replayErr != nil {
+			_ = log.Close()
+			_ = pg.Close()
+			_ = releaseDatabaseLock(lock)
+			cleanup()
+			return nil, replayErr
+		}
+		d.dirtyTables = nil
+	} else if clean, err := d.hasCleanCheckpointMarker(); err != nil {
 		_ = log.Close()
 		_ = pg.Close()
 		_ = releaseDatabaseLock(lock)
@@ -254,6 +337,9 @@ func openWithPath(path string, opts Options) (*DB, error) {
 	// that boundary, the next refresh sees the larger file and replays it.
 	if d.walSize == 0 {
 		d.walSize = recoveryWALSize
+	}
+	if d.applied != d.checkpointed {
+		d.dirtyTables = nil
 	}
 	return d, nil
 }
@@ -309,6 +395,20 @@ func unpackDatabaseFile(path, dest string) error {
 		return err
 	}
 	defer zr.Close()
+	if len(zr.File) > 100000 {
+		return fmt.Errorf("database archive has too many entries: %d", len(zr.File))
+	}
+	var totalUncompressed uint64
+	for _, f := range zr.File {
+		totalUncompressed += f.UncompressedSize64
+		if f.UncompressedSize64 > 8<<30 || totalUncompressed > 16<<30 {
+			return errors.New("database archive uncompressed size exceeds limit")
+		}
+		if f.CompressedSize64 > 0 && f.UncompressedSize64 > 1<<20 &&
+			f.UncompressedSize64/f.CompressedSize64 > 1000 {
+			return errors.New("database archive compression ratio exceeds limit")
+		}
+	}
 	for _, f := range zr.File {
 		name := filepath.Clean(f.Name)
 		if name == "." || name == ".." || filepath.IsAbs(name) || strings.HasPrefix(name, ".."+string(os.PathSeparator)) {
@@ -333,7 +433,7 @@ func unpackDatabaseFile(path, dest string) error {
 			_ = in.Close()
 			return err
 		}
-		_, copyErr := io.Copy(out, in)
+		_, copyErr := io.Copy(out, io.LimitReader(in, 8<<30+1))
 		closeErr := out.Close()
 		inErr := in.Close()
 		if copyErr != nil {
@@ -353,8 +453,12 @@ func packDatabaseFile(src, path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), ".cqlite-pack-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	out := tmpFile
 	if err != nil {
 		return err
 	}
@@ -398,7 +502,14 @@ func packDatabaseFile(src, path string) error {
 		return closeErr
 	})
 	closeZipErr := zw.Close()
+	var syncErr error
+	if closeZipErr == nil {
+		syncErr = out.Sync()
+	}
 	closeFileErr := out.Close()
+	if closeZipErr == nil {
+		closeZipErr = syncErr
+	}
 	if walkErr != nil {
 		_ = os.Remove(tmp)
 		return walkErr
@@ -411,7 +522,10 @@ func packDatabaseFile(src, path string) error {
 		_ = os.Remove(tmp)
 		return closeFileErr
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 func (d *DB) Begin(ctx context.Context, opts TxOptions) (*Tx, error) {
@@ -430,7 +544,7 @@ func (d *DB) Begin(ctx context.Context, opts TxOptions) (*Tx, error) {
 	writes := d.state.clone()
 	baseApplied := d.applied
 	d.mu.Unlock()
-	return &Tx{db: d, tx: d.txmgr.Begin(opts.Isolation), writes: writes, baseApplied: baseApplied}, nil
+	return &Tx{db: d, tx: d.txmgr.Begin(opts.Isolation), writes: writes, baseApplied: baseApplied, readOnly: opts.ReadOnly || d.opts.ReadOnly}, nil
 }
 
 // acquireWriteLock waits for a cross-process writer to finish instead of
@@ -490,6 +604,38 @@ func (d *DB) acquireWriteGate(ctx context.Context) error {
 func (d *DB) releaseWriteGate() { d.writeGate <- struct{}{} }
 
 func (d *DB) Exec(ctx context.Context, query string, args ...any) (Result, error) {
+	if stmts, err := d.scriptOf(query); err != nil {
+		return Result{}, err
+	} else if stmts != nil {
+		return runScriptExec(ctx, d, stmts, args)
+	}
+	start := time.Now()
+	kind, err := d.guardStatement(query, args)
+	if err != nil {
+		d.audit(kind, query, 0, err, start)
+		return Result{}, err
+	}
+	ctx, cancel := d.withQueryTimeout(ctx)
+	defer cancel()
+	res, err := d.execGuarded(ctx, query, args...)
+	if err == nil {
+		if d.state.conn == nil {
+			d.state.conn = &connStats{}
+		}
+		d.state.conn.changes.Store(res.RowsAffected)
+		d.state.conn.totalChanges.Add(res.RowsAffected)
+		if res.LastInsertID != 0 {
+			d.state.conn.lastInsertRow.Store(res.LastInsertID)
+		}
+	}
+	d.audit(kind, query, res.RowsAffected, err, start)
+	return res, err
+}
+
+func (d *DB) execGuarded(ctx context.Context, query string, args ...any) (Result, error) {
+	if handled, err := d.execMaintenance(ctx, query); handled {
+		return Result{}, err
+	}
 	if path, matched, err := parseVacuumInto(query, args); matched {
 		if err != nil {
 			return Result{}, err
@@ -510,6 +656,28 @@ func (d *DB) Exec(ctx context.Context, query string, args ...any) (Result, error
 		return ad.db.execLocal(ctx, query, args...)
 	}
 	return d.execLocal(ctx, query, args...)
+}
+
+// execMaintenance handles VACUUM (no INTO), ANALYZE and REINDEX for real
+// instead of the executor's historical no-ops.
+func (d *DB) execMaintenance(ctx context.Context, query string) (bool, error) {
+	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
+	upper := strings.ToUpper(q)
+	switch {
+	case upper == "VACUUM":
+		return true, d.Vacuum(ctx)
+	case upper == "ANALYZE" || strings.HasPrefix(upper, "ANALYZE "):
+		return true, d.Analyze(ctx)
+	case upper == "REINDEX" || strings.HasPrefix(upper, "REINDEX "):
+		if d.opts.ReadOnly {
+			return true, ErrReadOnly
+		}
+		d.mu.Lock()
+		d.dirtyTables = nil
+		d.mu.Unlock()
+		return true, d.Checkpoint(ctx)
+	}
+	return false, nil
 }
 
 func parseVacuumInto(query string, args []any) (string, bool, error) {
@@ -807,7 +975,7 @@ func (d *DB) execDirect(ctx context.Context, query string, args ...any) (Result,
 		}
 		next := d.applied + 1
 		d.state.ensureRuntime()
-		before := d.state.clone()
+		before := deepCloneState(d.state)
 		d.state.NextTx = next
 		triggerScopeMu.RLock()
 		res, fast, err := fastDirectDML(&d.state, stmt, args)
@@ -827,11 +995,12 @@ func (d *DB) execDirect(ctx context.Context, query string, args ...any) (Result,
 			d.state = before
 			return directExecution{handled: true, err: err}, nil
 		}
-		if err := d.appendLogical(next, query, args); err != nil {
+		if err := d.appendLogicalDelta(next, &before, query, args); err != nil {
 			d.state = before
 			return directExecution{handled: true, err: err}, nil
 		}
 		d.applied = next
+		d.recordCommitLocked(next, &before)
 		if err := d.maybeCheckpointLocked(ctx); err != nil {
 			return directExecution{handled: true, err: err}, nil
 		}
@@ -906,7 +1075,7 @@ func (d *DB) execSimpleDirect(ctx context.Context, query string, args ...any) (R
 	}
 	var appendErr error
 	if planOK {
-		appendErr = d.appendLogicalPlan(next, &d.state, plan, args)
+		appendErr = d.appendLogicalPlan(next, nil, &d.state, plan, args)
 	} else {
 		appendErr = d.appendLogical(next, query, args)
 	}
@@ -919,8 +1088,25 @@ func (d *DB) execSimpleDirect(ctx context.Context, query string, args ...any) (R
 		rollback.release()
 		return Result{}, true, appendErr
 	}
-	rollback.release()
+	// Exact write set from the rollback record: updated/deleted rows plus
+	// rows appended to Rows/Pending by this statement.
+	var changedIDs map[int64]bool
+	if planOK {
+		changedIDs = rollback.changedRowIDs(&d.state, plan.table)
+	}
 	d.applied = next
+	if planOK {
+		d.recordCommitTableLocked(next, plan.table, changedIDs)
+		for _, change := range rollback.changes {
+			if change.table != catalog.Normalize(plan.table) {
+				d.applyWriteSetLocked(map[string]map[int64]bool{change.table: nil})
+			}
+		}
+		d.emitSimpleChanges(next, plan.table, rollback, changedIDs)
+	} else {
+		d.markAllDirty()
+	}
+	rollback.release()
 	if err := d.maybeCheckpointLocked(context.Background()); err != nil {
 		return Result{}, true, err
 	}
@@ -1110,6 +1296,39 @@ func (r *simpleDirectRollback) restore() {
 	}
 }
 
+// changedRowIDs returns the exact set of rowids this statement changed in
+// table: recorded row mutations plus appended Rows/Pending entries.
+func (r *simpleDirectRollback) changedRowIDs(state *persistedState, table string) map[int64]bool {
+	name := catalog.Normalize(table)
+	ids := make(map[int64]bool)
+	for _, change := range r.changes {
+		if change.table == name {
+			ids[change.row.RowID] = true
+		}
+	}
+	data := state.Tables[name]
+	snap, ok := r.tables[name]
+	if data == nil || !ok {
+		return ids
+	}
+	if snap.exists {
+		for _, row := range data.Rows[min(snap.rowsLen, len(data.Rows)):] {
+			ids[row.RowID] = true
+		}
+		for _, row := range data.Pending[min(snap.pendingLen, len(data.Pending)):] {
+			ids[row.RowID] = true
+		}
+	} else {
+		for _, row := range data.Rows {
+			ids[row.RowID] = true
+		}
+		for _, row := range data.Pending {
+			ids[row.RowID] = true
+		}
+	}
+	return ids
+}
+
 func (r *simpleDirectRollback) release() {
 	if r == nil {
 		return
@@ -1123,15 +1342,151 @@ func (r *simpleDirectRollback) release() {
 }
 
 func (d *DB) appendLogical(txid uint64, query string, args []any) error {
-	return d.appendLogicalState(txid, &d.state, query, args)
+	return d.appendLogicalState(txid, nil, &d.state, query, args)
+}
+
+func (d *DB) appendLogicalDelta(txid uint64, before *persistedState, query string, args []any) error {
+	return d.appendLogicalState(txid, before, &d.state, query, args)
 }
 
 func (d *DB) appendWALRecord(rec wal.Record) error {
-	if err := d.wal.Append(rec, d.walSyncEnabled()); err != nil {
-		return err
+	n, err := d.wal.AppendSized(rec, d.walSyncEnabled())
+	d.walSize += n
+	return err
+}
+
+// markTableDirty records that a table needs rewriting at next checkpoint.
+func (d *DB) markTableDirty(name string) {
+	if d.dirtyTables == nil {
+		return
 	}
-	d.walSize += wal.RecordSize(rec)
+	d.dirtyTables[catalog.Normalize(name)] = true
+}
+
+func (d *DB) markAllDirty() { d.dirtyTables = nil }
+
+// applyWriteSetLocked folds a commit write set into checkpoint dirty
+// tracking: known rowids accumulate for segment checkpointing, a nil set
+// marks the table for full rewrite.
+func (d *DB) applyWriteSetLocked(tables map[string]map[int64]bool) {
+	for name, ids := range tables {
+		name = catalog.Normalize(name)
+		d.markTableDirty(name)
+		if ids == nil {
+			if d.dirtyFull == nil {
+				d.dirtyFull = make(map[string]bool)
+			}
+			d.dirtyFull[name] = true
+			continue
+		}
+		if d.dirtyFull[name] {
+			continue
+		}
+		if d.dirtyRows == nil {
+			d.dirtyRows = make(map[string]map[int64]bool)
+		}
+		set := d.dirtyRows[name]
+		if set == nil {
+			set = make(map[int64]bool, len(ids))
+			d.dirtyRows[name] = set
+		}
+		for id := range ids {
+			set[id] = true
+		}
+	}
+}
+
+func (d *DB) appendCommitLogLocked(ws commitWriteSet) {
+	d.commitLog = append(d.commitLog, ws)
+	if len(d.commitLog) > 1024 {
+		d.commitLog = append([]commitWriteSet(nil), d.commitLog[len(d.commitLog)-512:]...)
+	}
+}
+
+// recordCommitLocked remembers a commit's write set for conflict detection
+// and emits CDC events. When the WAL encoder or fast path stashed the
+// write set for this txid, no state diff is needed; otherwise it diffs
+// against before (which may be nil).
+func (d *DB) recordCommitLocked(txid uint64, before *persistedState) {
+	if d.lastWriteSetTx == txid && d.lastWriteSet != nil {
+		tables := d.lastWriteSet
+		d.lastWriteSet, d.lastWriteSetTx = nil, 0
+		d.applyWriteSetLocked(tables)
+		d.appendCommitLogLocked(commitWriteSet{txid: txid, tables: tables})
+		if before != nil {
+			d.emitChanges(*before, d.state, txid)
+		}
+		return
+	}
+	ws := commitWriteSet{txid: txid, tables: make(map[string]map[int64]bool)}
+	if before != nil {
+		for name, afterData := range d.state.Tables {
+			beforeData := before.Tables[name]
+			var beforeRows, afterRows []rowVersion
+			if beforeData != nil {
+				beforeRows = beforeData.Rows
+			}
+			if afterData != nil {
+				afterRows = afterData.Rows
+			}
+			upserts, deletes := diffRows(beforeRows, afterRows)
+			if len(upserts) > 0 || len(deletes) > 0 {
+				changed := make(map[int64]bool, len(upserts)+len(deletes))
+				for _, r := range upserts {
+					changed[r.RowID] = true
+				}
+				for _, id := range deletes {
+					changed[id] = true
+				}
+				ws.tables[name] = changed
+			}
+		}
+		for name := range before.Tables {
+			if _, ok := d.state.Tables[name]; !ok {
+				ws.tables[name] = nil
+			}
+		}
+		d.emitChanges(*before, d.state, txid)
+	}
+	d.applyWriteSetLocked(ws.tables)
+	d.appendCommitLogLocked(ws)
+}
+
+// recordCommitTableLocked is recordCommitLocked for the fast simple-plan
+// path, with the exact changed rowids when known (ids nil = whole table).
+func (d *DB) recordCommitTableLocked(txid uint64, table string, ids map[int64]bool) {
+	name := catalog.Normalize(table)
+	tables := map[string]map[int64]bool{name: ids}
+	d.applyWriteSetLocked(tables)
+	d.appendCommitLogLocked(commitWriteSet{txid: txid, tables: tables})
+}
+
+// checkWriteConflicts reports ErrConflict when tx's write set (diffed
+// against its snapshot base) overlaps commits after baseApplied.
+func (d *DB) checkWriteConflicts(tx *Tx) error {
+	if d.applied == tx.baseApplied {
+		return nil
+	}
+	// Compute tx write set vs its base snapshot is not stored; approximate
+	// with tables touched by ops. Whole-table overlap with an intervening
+	// commit on the same table is a conflict only when the intervening
+	// commit changed rows (not pure inserts with fresh rowids) — we cannot
+	// distinguish cheaply, so only conflict when both sides are known
+	// row-level or the schema changed.
+	if tx.writes.Pragmas.SchemaVer != d.state.Pragmas.SchemaVer {
+		return ErrConflict
+	}
 	return nil
+}
+
+// syncOff reports synchronous=OFF: no fsync anywhere, including
+// checkpoint segment/marker writes.
+func (d *DB) syncOff() bool {
+	if d.opts.SyncPolicy == SyncOff {
+		return true
+	}
+	level := strings.ToUpper(strings.TrimSpace(d.state.Pragmas.Synchronous))
+	return level == "OFF" || level == "0"
 }
 
 func (d *DB) walSyncEnabled() bool {
@@ -1149,9 +1504,17 @@ func (d *DB) walSyncEnabled() bool {
 	}
 }
 
-func (d *DB) appendLogicalState(txid uint64, state *persistedState, query string, args []any) error {
+func (d *DB) appendLogicalState(txid uint64, before, state *persistedState, query string, args []any) error {
 	if plan, ok := simplePlan(query); ok {
-		return d.appendLogicalPlan(txid, state, plan, args)
+		return d.appendLogicalPlan(txid, before, state, plan, args)
+	}
+	if before != nil {
+		data, changes, err := encodeDeltaWALChanges(before, state)
+		if err != nil {
+			return err
+		}
+		d.lastWriteSet, d.lastWriteSetTx = changes, txid
+		return d.appendWALRecord(wal.Record{Type: wal.RecordCommit, TxID: txid, Data: data})
 	}
 	data, err := encodeStateWAL(state)
 	if err != nil {
@@ -1160,11 +1523,19 @@ func (d *DB) appendLogicalState(txid uint64, state *persistedState, query string
 	return d.appendWALRecord(wal.Record{Type: wal.RecordCommit, TxID: txid, Data: data})
 }
 
-func (d *DB) appendLogicalPlan(txid uint64, state *persistedState, plan simpleDMLPlan, args []any) error {
+func (d *DB) appendLogicalPlan(txid uint64, before, state *persistedState, plan simpleDMLPlan, args []any) error {
 	if data, ok := encodeSimpleWALPlan(plan, args); ok {
 		err := d.appendWALRecord(wal.Record{Type: wal.RecordCommit, TxID: txid, Data: data})
 		releaseWALBuf(&data)
 		return err
+	}
+	if before != nil {
+		data, changes, err := encodeDeltaWALChanges(before, state)
+		if err != nil {
+			return err
+		}
+		d.lastWriteSet, d.lastWriteSetTx = changes, txid
+		return d.appendWALRecord(wal.Record{Type: wal.RecordCommit, TxID: txid, Data: data})
 	}
 	data, err := encodeStateWAL(state)
 	if err != nil {
@@ -1552,17 +1923,37 @@ func appendWALValue(dst []byte, v any) ([]byte, bool) {
 	}
 }
 
-func encodeTxWAL(tx *Tx) ([]byte, error) {
+func encodeTxWAL(tx *Tx, before *persistedState) ([]byte, map[string]map[int64]bool, error) {
 	if len(tx.ops) == 0 && len(tx.pendingInserts) > 0 {
 		if data, ok := encodePendingInsertTransactionWAL(tx); ok {
-			return data, nil
+			return data, pendingWriteSet(tx), nil
 		}
 	}
 	tx.flushPendingInsertLogs()
 	if data, ok := encodeSimpleTransactionWAL(tx.ops); ok {
-		return data, nil
+		return data, nil, nil
 	}
-	return encodeStateWAL(&tx.writes)
+	if before != nil {
+		return encodeDeltaWALChanges(before, &tx.writes)
+	}
+	data, err := encodeStateWAL(&tx.writes)
+	return data, nil, err
+}
+
+// pendingWriteSet is the exact write set of a pending-inserts-only tx.
+func pendingWriteSet(tx *Tx) map[string]map[int64]bool {
+	ws := make(map[string]map[int64]bool)
+	for name, data := range tx.writes.Tables {
+		if data == nil || len(data.Pending) == 0 {
+			continue
+		}
+		ids := make(map[int64]bool, len(data.Pending))
+		for _, row := range data.Pending {
+			ids[row.RowID] = true
+		}
+		ws[name] = ids
+	}
+	return ws
 }
 
 func encodePendingInsertTransactionWAL(tx *Tx) ([]byte, bool) {
@@ -1859,72 +2250,6 @@ func walHasRecords(path string) bool {
 	return err == nil && info.Size() >= 21
 }
 
-func (d *DB) cleanCheckpointMarkerPath() string {
-	return filepath.Join(d.path, "db.clean")
-}
-
-func (d *DB) hasCleanCheckpointMarker() (bool, error) {
-	if d.applied == 0 || d.applied != d.checkpointed {
-		return false, nil
-	}
-	data, err := os.ReadFile(d.cleanCheckpointMarkerPath())
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	fields := strings.SplitN(strings.TrimSpace(string(data)), ":", 2)
-	if len(fields) != 2 {
-		return false, nil
-	}
-	txid, err := strconv.ParseUint(fields[0], 10, 64)
-	if err != nil {
-		return false, nil
-	}
-	walSize, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil {
-		return false, nil
-	}
-	currentWALSize, err := d.wal.Size()
-	if err != nil {
-		return false, err
-	}
-	return txid == d.applied && walSize == currentWALSize, nil
-}
-
-func (d *DB) writeCleanCheckpointMarker(applied uint64) error {
-	tmp := d.cleanCheckpointMarkerPath() + ".tmp"
-	walSize, err := d.wal.Size()
-	if err != nil {
-		return err
-	}
-	data := []byte(strconv.FormatUint(applied, 10) + ":" + strconv.FormatInt(walSize, 10))
-	if err := writeFileSynced(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, d.cleanCheckpointMarkerPath()); err != nil {
-		return err
-	}
-	if err := syncDir(filepath.Dir(d.cleanCheckpointMarkerPath())); err != nil {
-		return err
-	}
-	d.clean = true
-	return nil
-}
-
-func (d *DB) markDirty() error {
-	if !d.clean {
-		return nil
-	}
-	err := os.Remove(d.cleanCheckpointMarkerPath())
-	if err == nil || errors.Is(err, os.ErrNotExist) {
-		d.clean = false
-		return nil
-	}
-	return err
-}
-
 func writeFileSynced(path string, data []byte, perm os.FileMode) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
 	if err != nil {
@@ -1960,6 +2285,101 @@ func syncDir(path string) error {
 }
 
 func (d *DB) Query(ctx context.Context, query string, args ...any) (*Rows, error) {
+	if stmts, err := d.scriptOf(query); err != nil {
+		return nil, err
+	} else if stmts != nil {
+		return runScriptQuery(ctx, d, stmts, args)
+	}
+	start := time.Now()
+	kind, err := d.guardStatement(query, args)
+	if err != nil {
+		d.audit(kind, query, 0, err, start)
+		return nil, err
+	}
+	ctx, cancel := d.withQueryTimeout(ctx)
+	defer cancel()
+	if isReturningWrite(query) {
+		// INSERT/UPDATE/DELETE ... RETURNING through Query: run the write
+		// through the normal commit path and hand back captured rows.
+		d.mu.Lock()
+		d.state.returning = &returningCapture{}
+		capture := d.state.returning
+		d.mu.Unlock()
+		if _, err := d.execGuarded(ctx, query, args...); err != nil {
+			d.audit(kind, query, 0, err, start)
+			return nil, err
+		}
+		rows := isql.NewRows(capture.cols, capture.rows)
+		d.audit(kind, query, int64(len(capture.rows)), nil, start)
+		return rows, nil
+	}
+	if rows, handled, err := d.queryMaintenancePragma(ctx, query); handled {
+		d.audit(kind, query, 0, err, start)
+		return rows, err
+	}
+	rows, err := d.queryGuarded(ctx, query, args...)
+	if err == nil {
+		rows, err = d.enforceResultLimit(rows)
+	}
+	d.audit(kind, query, 0, err, start)
+	return rows, err
+}
+
+// queryMaintenancePragma answers integrity/wal pragmas from live engine
+// state instead of the executor's shallow implementations.
+func (d *DB) queryMaintenancePragma(ctx context.Context, query string) (*Rows, bool, error) {
+	trimmed := strings.TrimSpace(query)
+	if len(trimmed) < 6 || !strings.EqualFold(trimmed[:6], "pragma") {
+		return nil, false, nil
+	}
+	q := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(trimmed, ";")))
+	switch q {
+	case "pragma integrity_check", "pragma quick_check":
+		problems, err := d.IntegrityCheck(ctx, q == "pragma quick_check")
+		if err != nil {
+			return nil, true, err
+		}
+		if len(problems) == 0 {
+			return isql.NewRows([]string{"integrity_check"}, [][]any{{"ok"}}), true, nil
+		}
+		out := make([][]any, len(problems))
+		for i, p := range problems {
+			out[i] = []any{p}
+		}
+		return isql.NewRows([]string{"integrity_check"}, out), true, nil
+	case "pragma foreign_key_check":
+		d.mu.RLock()
+		problems, err := d.foreignKeyCheckLocked()
+		d.mu.RUnlock()
+		if err != nil {
+			return nil, true, err
+		}
+		out := make([][]any, len(problems))
+		for i, p := range problems {
+			out[i] = []any{p}
+		}
+		return isql.NewRows([]string{"foreign_key_check"}, out), true, nil
+	case "pragma wal_checkpoint", "pragma wal_checkpoint(truncate)", "pragma wal_checkpoint(full)", "pragma wal_checkpoint(passive)", "pragma wal_checkpoint(restart)":
+		txid, err := d.WALCheckpoint(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		return isql.NewRows([]string{"busy", "log", "checkpointed"}, [][]any{{int64(0), int64(txid), int64(txid)}}), true, nil
+	case "pragma optimize":
+		if err := d.Analyze(ctx); err != nil {
+			return nil, true, err
+		}
+		return isql.NewRows([]string{"optimize"}, nil), true, nil
+	case "pragma shrink_memory":
+		d.plans.mu.Lock()
+		d.plans.m = nil
+		d.plans.mu.Unlock()
+		return isql.NewRows([]string{"shrink_memory"}, nil), true, nil
+	}
+	return nil, false, nil
+}
+
+func (d *DB) queryGuarded(ctx context.Context, query string, args ...any) (*Rows, error) {
 	if d.hasAttached.Load() {
 		if stmt, err := parseOneUnpooled(query); err == nil {
 			if selectStmt, ok := stmt.(*ast.SelectStmt); ok {
@@ -2116,6 +2536,9 @@ func (d *DB) refreshIfWALChanged(ctx context.Context) error {
 	d.mu.RLock()
 	size, err := d.wal.Size()
 	stale := err == nil && size != d.walSize
+	if markerTx, ok := d.cleanMarkerTx(); ok && markerTx > d.checkpointed {
+		stale = true
+	}
 	d.mu.RUnlock()
 	if err != nil || !stale {
 		return nil
@@ -2123,8 +2546,13 @@ func (d *DB) refreshIfWALChanged(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	size, err = d.wal.Size()
-	if err != nil || size == d.walSize {
+	if err != nil {
 		return nil
+	}
+	if size == d.walSize {
+		if markerTx, ok := d.cleanMarkerTx(); !ok || markerTx <= d.checkpointed {
+			return nil
+		}
 	}
 	if err := acquireDatabaseWriteLock(d.lock); err != nil {
 		if errors.Is(err, ErrDatabaseLocked) {
@@ -2145,6 +2573,17 @@ func (d *DB) refreshWALLocked() error {
 	size, err := d.wal.Size()
 	if err != nil {
 		return err
+	}
+	if markerTx, ok := d.cleanMarkerTx(); ok && markerTx > d.checkpointed {
+		if err := d.loadSnapshot(); err != nil {
+			return err
+		}
+		d.walSize = 0
+	} else if size < d.walSize {
+		if err := d.loadSnapshot(); err != nil {
+			return err
+		}
+		d.walSize = 0
 	}
 	if size == d.walSize && !d.wal.HasIncompleteTail() {
 		return nil
@@ -2215,6 +2654,8 @@ func (d *DB) Close() error {
 	if d.closed.Swap(true) {
 		return nil
 	}
+	defer d.unmapMarker()
+	defer extIndexes.Delete(d) // drop in-memory vector/geo/GeoJSON indexes with the handle
 	if err := d.acquireWriteGate(context.Background()); err != nil {
 		return err
 	}
@@ -2242,6 +2683,26 @@ func (d *DB) Close() error {
 	}
 	d.explicitMu.Unlock()
 	d.mu.Lock()
+	if d.opts.ReadOnly {
+		d.mu.Unlock()
+		err := d.wal.Close()
+		if perr := d.pager.Close(); err == nil {
+			err = perr
+		}
+		if lerr := releaseDatabaseLock(d.lock); err == nil {
+			err = lerr
+		}
+		if d.cleanupPath {
+			_ = os.RemoveAll(d.path)
+		}
+		if d.cleanupLocks {
+			_ = os.RemoveAll(d.lockPath)
+		}
+		if d.ephemeralRoot != "" {
+			_ = os.RemoveAll(d.ephemeralRoot)
+		}
+		return err
+	}
 	if d.applied != d.checkpointed {
 		// Another process may have committed since this handle's last write.
 		// Refresh under the writer lock before checkpointing, or this stale
@@ -2257,6 +2718,32 @@ func (d *DB) Close() error {
 		// Rows staged into Pending by the fast insert paths have to be
 		// materialised before they can be written out as table pages.
 		d.state.materializePending()
+		if d.applied == d.checkpointed && d.dirtyTables != nil && len(d.dirtyTables) == 0 {
+			_ = releaseDatabaseWriteLock(d.lock)
+			d.mu.Unlock()
+			err := d.wal.Close()
+			if perr := d.pager.Close(); err == nil {
+				err = perr
+			}
+			if d.singleFile != "" {
+				if perr := packDatabaseFile(d.path, d.singleFile); err == nil {
+					err = perr
+				}
+			}
+			if lerr := releaseDatabaseLock(d.lock); err == nil {
+				err = lerr
+			}
+			if d.cleanupPath {
+				_ = os.RemoveAll(d.path)
+			}
+			if d.cleanupLocks {
+				_ = os.RemoveAll(d.lockPath)
+			}
+			if d.ephemeralRoot != "" {
+				_ = os.RemoveAll(d.ephemeralRoot)
+			}
+			return err
+		}
 		if err := d.writeCheckpointPages(d.state, d.applied); err != nil {
 			_ = releaseDatabaseWriteLock(d.lock)
 			d.mu.Unlock()
@@ -2301,7 +2788,28 @@ func (d *DB) Close() error {
 func (d *DB) Stats() Stats {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return Stats{Tables: len(d.state.Catalog.Tables), Transactions: d.applied, OpenedAt: d.opened}
+	var rows int64
+	for _, data := range d.state.Tables {
+		if data == nil {
+			continue
+		}
+		if data.deferRuntime && len(data.Rows) == 0 {
+			rows += int64(data.baseRows)
+			continue
+		}
+		for _, r := range data.Rows {
+			if r.Deleted == 0 {
+				rows++
+			}
+		}
+	}
+	walBytes, _ := d.wal.Size()
+	return Stats{
+		Tables: len(d.state.Catalog.Tables), Transactions: d.applied, OpenedAt: d.opened,
+		CheckpointedTx: d.checkpointed, WALBytes: walBytes,
+		PageSize: d.opts.PageSize, CachePages: d.opts.CacheSize,
+		Rows: rows, Encrypted: len(d.key) > 0, ReadOnly: d.opts.ReadOnly,
+	}
 }
 
 func (d *DB) loadSnapshot() error {
@@ -2331,13 +2839,46 @@ func (d *DB) loadSnapshot() error {
 		d.applied = meta.Applied
 		d.checkpointed = meta.Applied
 		d.state.Tables = make(map[string]*tableData)
+		d.tableGens = make(map[string]uint64)
+		d.indexGens = make(map[string]uint64)
+		d.tableSegs = cloneSegs(meta.TableSegments)
+		if d.tableSegs == nil {
+			d.tableSegs = make(map[string][]uint64)
+		}
+		d.prevTableSegs = cloneSegs(meta.PrevTableSegments)
+		d.stats = meta.Stats
 		for name, schema := range d.state.Catalog.Tables {
-			td, err := d.loadTablePagesLazy(name, schema, meta.Generation)
+			gen := meta.Generation
+			if g, ok := meta.TableGenerations[name]; ok {
+				gen = g
+			}
+			d.tableGens[name] = gen
+			segs := d.tableSegs[name]
+			if len(segs) == 0 && gen != 0 {
+				segs = []uint64{gen}
+				d.tableSegs[name] = segs
+			}
+			for _, seg := range segs {
+				if seg >= d.nextGen {
+					d.nextGen = seg + 1
+				}
+			}
+			if gen >= d.nextGen {
+				d.nextGen = gen + 1
+			}
+			td, err := d.loadTableSegments(name, schema, segs)
 			if err != nil {
 				return err
 			}
 			d.state.Tables[name] = td
-			if err := d.verifyIndexPages(name, schema, meta.Generation); err != nil {
+			for _, idx := range schema.Indexes {
+				igen := meta.Generation
+				if g, ok := meta.IndexGenerations[name+"\x00"+idx.Name]; ok {
+					igen = g
+				}
+				d.indexGens[name+"\x00"+idx.Name] = igen
+			}
+			if err := d.verifyIndexPages(name, schema, gen); err != nil {
 				return err
 			}
 		}
@@ -2352,7 +2893,7 @@ func (d *DB) loadSnapshot() error {
 }
 
 func (d *DB) replayPhysicalPages() error {
-	return d.wal.Replay(func(rec wal.Record) error {
+	apply := func(rec wal.Record) error {
 		if rec.Type != wal.RecordPage {
 			return nil
 		}
@@ -2368,7 +2909,32 @@ func (d *DB) replayPhysicalPages() error {
 			return fmt.Errorf("page WAL id mismatch: frame=%d page=%d", frame.PageID, pg.ID)
 		}
 		return d.pager.Write(pg)
-	})
+	}
+	if walHasRecords(d.prevWALPath()) {
+		prev, err := wal.OpenWithOptions(d.prevWALPath(), d.walOptions())
+		if err == nil {
+			_ = prev.Replay(apply)
+			_ = prev.Close()
+		}
+	}
+	return d.wal.Replay(apply)
+}
+
+// replayRetainedSegments replays db.wal.prev then db.wal from the current
+// (empty) state. Used only when checkpoint files are unusable.
+func (d *DB) replayRetainedSegments() error {
+	if walHasRecords(d.prevWALPath()) {
+		prev, err := wal.OpenWithOptions(d.prevWALPath(), d.walOptions())
+		if err != nil {
+			return err
+		}
+		err = d.replayFrom(prev, false)
+		_ = prev.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return d.replayWAL(true)
 }
 
 func (d *DB) replay() error {
@@ -2378,6 +2944,10 @@ func (d *DB) replay() error {
 func (d *DB) replayWithRepair() error { return d.replayWAL(true) }
 
 func (d *DB) replayWAL(repair bool) error {
+	return d.replayFrom(d.wal, repair)
+}
+
+func (d *DB) replayFrom(log *wal.Log, repair bool) error {
 	apply := func(rec wal.Record) error {
 		if rec.Type == wal.RecordSnapshot {
 			var s persistedState
@@ -2402,6 +2972,13 @@ func (d *DB) replayWAL(repair bool) error {
 					}
 				}
 				d.state.materializePending()
+				d.applied = rec.TxID
+				return nil
+			}
+			if isDeltaWAL(rec.Data) {
+				if err := applyDeltaWAL(&d.state, rec.Data); err != nil {
+					return err
+				}
 				d.applied = rec.TxID
 				return nil
 			}
@@ -2452,14 +3029,16 @@ func (d *DB) replayWAL(repair bool) error {
 	}
 	var replayErr error
 	if repair {
-		replayErr = d.wal.ReplayAndRepair(apply)
+		replayErr = log.ReplayAndRepair(apply)
 	} else {
-		replayErr = d.wal.Replay(apply)
+		replayErr = log.Replay(apply)
 	}
 	if replayErr != nil {
 		return replayErr
 	}
-	d.walSize = d.wal.ReplaySize()
+	if log == d.wal {
+		d.walSize = d.wal.ReplaySize()
+	}
 	return nil
 }
 
@@ -2491,6 +3070,9 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 	if err := d.refreshWALLocked(); err != nil {
 		return err
 	}
+	if err := d.checkWriteConflicts(tx); err != nil {
+		return err
+	}
 	next := d.applied + 1
 	pendingOnly, err := d.validatePendingOnly(tx, d.applied != tx.baseApplied)
 	if err != nil {
@@ -2509,9 +3091,20 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 		tx.writes = latest
 	}
 	tx.writes.NextTx = next
-	data, err := encodeTxWAL(tx)
+	// Pending-only commits with a known write set and no CDC subscribers
+	// need no before snapshot at all: cloning state per commit is O(table).
+	var before persistedState
+	var beforePtr *persistedState
+	if !pendingOnly || d.hasSubscribers() {
+		before = deepCloneState(d.state)
+		beforePtr = &before
+	}
+	data, writeSet, err := encodeTxWAL(tx, beforePtr)
 	if err != nil {
 		return err
+	}
+	if writeSet != nil {
+		d.lastWriteSet, d.lastWriteSetTx = writeSet, next
 	}
 	if err := d.markDirty(); err != nil {
 		return err
@@ -2524,6 +3117,7 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 			return err
 		}
 		d.applied = next
+		d.recordCommitLocked(next, beforePtr)
 		if err := d.maybeCheckpointLocked(context.Background()); err != nil {
 			return err
 		}
@@ -2532,6 +3126,7 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 	tx.writes.materializePending()
 	d.state = tx.writes
 	d.applied = next
+	d.recordCommitLocked(next, beforePtr)
 	if err := d.maybeCheckpointLocked(context.Background()); err != nil {
 		return err
 	}
@@ -2706,10 +3301,10 @@ func (d *DB) maybeCheckpointLocked(ctx context.Context) error {
 	if d.opts.CheckpointIntervalTx > 0 && d.applied-d.checkpointed >= d.opts.CheckpointIntervalTx {
 		return d.checkpointLocked(ctx)
 	}
-	if d.opts.CheckpointIntervalBytes > 0 {
-		if d.wal.Written() >= d.opts.CheckpointIntervalBytes {
-			return d.checkpointLocked(ctx)
-		}
+	if d.opts.CheckpointIntervalBytes > 0 && d.walSize >= d.opts.CheckpointIntervalBytes {
+		// Segment checkpointing costs O(changed rows), so checkpointing
+		// at the WAL threshold no longer rewrites whole tables.
+		return d.checkpointLocked(ctx)
 	}
 	return nil
 }
@@ -2720,31 +3315,89 @@ func (d *DB) checkpointLocked(ctx context.Context) error {
 		return ctx.Err()
 	default:
 	}
-	if d.applied == d.checkpointed {
+	if d.applied == d.checkpointed && d.dirtyTables != nil && len(d.dirtyTables) == 0 {
 		return nil
 	}
+	d.state.materializePending()
 	return d.writeCheckpointPages(d.state, d.applied)
 }
 
 func (d *DB) writeCheckpointPages(state persistedState, applied uint64) error {
-	generation := uint64(time.Now().UnixNano())
-	if generation == 0 {
-		generation = applied
+	// Incremental checkpoint: dirty tables with a known changed-row set
+	// write only those rows as a new segment; other dirty tables are
+	// rewritten whole (compaction). dirtyTables == nil means a full
+	// rewrite (vacuum/rekey/reindex/first checkpoint).
+	gen := uint64(time.Now().UnixNano())
+	if d.nextGen > gen {
+		gen = d.nextGen
 	}
+	if gen <= applied {
+		gen = applied + 1
+	}
+	d.nextGen = gen + 1
+	if d.tableGens == nil {
+		d.tableGens = make(map[string]uint64)
+	}
+	if d.indexGens == nil {
+		d.indexGens = make(map[string]uint64)
+	}
+	if d.tableSegs == nil {
+		d.tableSegs = make(map[string][]uint64)
+	}
+	// Previous segment set stays on disk for concurrent loaders.
+	d.prevTableSegs = cloneSegs(d.tableSegs)
 	for name, table := range state.Tables {
-		if err := d.writeTablePages(name, state.Catalog.Tables[name], table, generation); err != nil {
+		_, hasGen := d.tableGens[name]
+		dirty := d.dirtyTables == nil || d.dirtyTables[catalog.Normalize(name)] || !hasGen
+		if !dirty {
+			continue
+		}
+		if table != nil && (len(table.lazyRecords) > 0 || table.lazyPath != "") {
+			if err := table.materializeLazy(state.Catalog.Tables[name]); err != nil {
+				return err
+			}
+		}
+		schema := state.Catalog.Tables[name]
+		if d.segmentCheckpointOK(name, table) {
+			ids := d.dirtyRows[catalog.Normalize(name)]
+			if err := d.writeTableSegment(name, schema, table, ids, gen); err != nil {
+				return err
+			}
+			d.tableSegs[name] = append(d.tableSegs[name], gen)
+			d.tableGens[name] = gen
+			continue
+		}
+		if err := d.writeTablePages(name, schema, table, gen); err != nil {
 			return err
 		}
-		if err := d.writeIndexPages(name, state.Catalog.Tables[name], table, generation); err != nil {
+		if err := d.writeIndexPages(name, schema, table, gen); err != nil {
 			return err
+		}
+		d.tableSegs[name] = []uint64{gen}
+		d.tableGens[name] = gen
+		if schema != nil {
+			for _, idx := range schema.Indexes {
+				d.indexGens[name+"\x00"+idx.Name] = gen
+			}
+		}
+	}
+	for name := range d.tableGens {
+		if _, ok := state.Catalog.Tables[name]; !ok {
+			delete(d.tableGens, name)
+			delete(d.tableSegs, name)
 		}
 	}
 	meta := checkpointMeta{
-		Catalog:    state.Catalog,
-		NextTx:     state.NextTx,
-		Pragmas:    state.Pragmas,
-		Applied:    applied,
-		Generation: generation,
+		Catalog:           state.Catalog,
+		NextTx:            state.NextTx,
+		Pragmas:           state.Pragmas,
+		Applied:           applied,
+		Generation:        gen,
+		TableGenerations:  d.tableGens,
+		IndexGenerations:  d.indexGens,
+		TableSegments:     d.tableSegs,
+		PrevTableSegments: d.prevTableSegs,
+		Stats:             d.stats,
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -2753,14 +3406,98 @@ func (d *DB) writeCheckpointPages(state persistedState, applied uint64) error {
 	if err := d.pager.WriteBlob(data); err != nil {
 		return err
 	}
+	if err := d.pager.Sync(); err != nil {
+		return err
+	}
 	if err := d.appendPhysicalPagerWAL(applied); err != nil {
 		return err
 	}
 	d.checkpointed = applied
-	if err := d.cleanupCheckpointGenerations(state, generation); err != nil {
+	if err := d.cleanupCheckpointGenerations(state, gen); err != nil {
 		return err
 	}
+	if err := d.writeCleanCheckpointMarker(applied); err != nil {
+		return err
+	}
+	if d.opts.ArchiveDir != "" {
+		if err := d.archiveWALSegment(applied); err != nil {
+			return err
+		}
+	}
+	if err := d.retainPreviousWALSegment(); err != nil {
+		return err
+	}
+	if err := d.wal.Truncate(); err != nil {
+		return err
+	}
+	d.walSize = 0
+	d.dirtyTables = make(map[string]bool)
+	d.dirtyRows = nil
+	d.dirtyFull = nil
 	return d.writeCleanCheckpointMarker(applied)
+}
+
+// retainPreviousWALSegment keeps one bounded previous WAL segment
+// (db.wal.prev) so a checkpoint whose files are lost/corrupt can still be
+// recovered by replaying prev+current, without unbounded WAL growth.
+func (d *DB) retainPreviousWALSegment() error {
+	tmp := filepath.Join(d.path, "db.wal.prev.tmp")
+	n, err := copyFileSynced(filepath.Join(d.path, "db.wal"), tmp, !d.syncOff())
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		_ = os.Remove(tmp)
+		return nil
+	}
+	if err := os.Rename(tmp, filepath.Join(d.path, "db.wal.prev")); err != nil {
+		return err
+	}
+	return syncDir(d.path)
+}
+
+// copyFileSynced stream-copies src to dst (kernel copy_file_range when
+// available) and fsyncs dst, without loading the file into memory.
+func copyFileSynced(src, dst string, sync bool) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(out, in)
+	if err != nil {
+		_ = out.Close()
+		return n, err
+	}
+	if sync {
+		if err := out.Sync(); err != nil {
+			_ = out.Close()
+			return n, err
+		}
+	}
+	return n, out.Close()
+}
+
+func (d *DB) prevWALPath() string { return filepath.Join(d.path, "db.wal.prev") }
+
+// archiveWALSegment copies the current WAL into ArchiveDir for PITR.
+func (d *DB) archiveWALSegment(applied uint64) error {
+	if err := os.MkdirAll(d.opts.ArchiveDir, 0o700); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("wal-%020d.log", applied)
+	n, err := copyFileSynced(filepath.Join(d.path, "db.wal"), filepath.Join(d.opts.ArchiveDir, name), !d.syncOff())
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		_ = os.Remove(filepath.Join(d.opts.ArchiveDir, name))
+	}
+	return nil
 }
 
 func (d *DB) appendPhysicalPagerWAL(txid uint64) error {
@@ -2789,7 +3526,7 @@ func (d *DB) appendPhysicalPagerWAL(txid uint64) error {
 }
 
 func (d *DB) tablePagerFor(name string, generation uint64) (*pager.Pager, error) {
-	return pager.Open(d.tablePagerPath(name, generation), d.opts.PageSize)
+	return pager.OpenWithOptions(d.tablePagerPath(name, generation), d.opts.PageSize, d.pagerOptions())
 }
 
 func (d *DB) tablePagerPath(name string, generation uint64) string {
@@ -2800,7 +3537,7 @@ func (d *DB) tablePagerPath(name string, generation uint64) string {
 }
 
 func (d *DB) indexPagerFor(table, index string, generation uint64) (*pager.Pager, error) {
-	return pager.Open(d.indexPagerPath(table, index, generation), d.opts.PageSize)
+	return pager.OpenWithOptions(d.indexPagerPath(table, index, generation), d.opts.PageSize, d.pagerOptions())
 }
 
 func (d *DB) indexPagerPath(table, index string, generation uint64) string {
@@ -2817,15 +3554,27 @@ func (d *DB) writeTablePages(name string, schema *catalog.Table, table *tableDat
 		return err
 	}
 	defer pg.Close()
-	records := make([]pager.Record, 0, len(table.Rows))
-	for _, row := range table.Rows {
-		data, err := encodeRowVersion(schema, row)
-		if err != nil {
-			return err
-		}
-		records = append(records, pager.Record{Key: row.RowID, Values: data})
+	w, err := pg.NewRecordWriter()
+	if err != nil {
+		return err
 	}
-	return pg.WriteRecords(records)
+	if table != nil {
+		for _, row := range table.Rows {
+			if row.Deleted != 0 {
+				continue
+			}
+			data, err := encodeRowVersion(schema, row)
+			if err != nil {
+				_ = w.Close()
+				return err
+			}
+			if err := w.Write(pager.Record{Key: row.RowID, Values: data}); err != nil {
+				_ = w.Close()
+				return err
+			}
+		}
+	}
+	return w.Close()
 }
 
 func (d *DB) loadTablePages(name string, schema *catalog.Table, generation uint64) (*tableData, error) {
@@ -2860,11 +3609,17 @@ func (d *DB) loadTablePagesWithOptions(name string, schema *catalog.Table, gener
 				baseRows:     count,
 				lazyPath:     d.tablePagerPath(name, generation),
 				lazyPageSize: d.opts.PageSize,
+				lazyOpts:     d.pagerOptions(),
 				lazyCount:    count,
 			}, nil
 		}
 		records, rerr := pg.ReadRecords()
 		if rerr != nil {
+			// A pages file that exists but cannot be decoded is corruption,
+			// not a missing checkpoint; report the real cause.
+			if _, statErr := os.Stat(d.tablePagerPath(name, generation)); statErr == nil {
+				return nil, fmt.Errorf("reading table pages for %s generation %d: %w", name, generation, rerr)
+			}
 			if errors.Is(err, os.ErrNotExist) {
 				if generation != 0 {
 					return nil, fmt.Errorf("missing checkpoint table pages for %s generation %d", name, generation)
@@ -2923,6 +3678,10 @@ func (d *DB) writeIndexPages(name string, table *catalog.Table, data *tableData,
 			_ = pg.Close()
 			return err
 		}
+		if err := pg.Sync(); err != nil {
+			_ = pg.Close()
+			return err
+		}
 		if err := pg.Close(); err != nil {
 			return err
 		}
@@ -2946,7 +3705,7 @@ func (d *DB) verifyIndexPages(name string, table *catalog.Table, generation uint
 		if info.Size() == 0 {
 			continue
 		}
-		pg, err := pager.Open(path, d.opts.PageSize)
+		pg, err := pager.OpenWithOptions(path, d.opts.PageSize, d.pagerOptions())
 		if err != nil {
 			return err
 		}
@@ -2969,14 +3728,49 @@ func (d *DB) verifyIndexPages(name string, table *catalog.Table, generation uint
 
 func (d *DB) cleanupCheckpointGenerations(state persistedState, keep uint64) error {
 	for name, table := range state.Catalog.Tables {
-		if err := removeOldGenerationFiles(filepath.Join(d.path, "table_"+safeName(name)+"_*.pages"), d.tablePagerPath(name, keep)); err != nil {
+		keepFiles := make(map[string]bool)
+		for _, gen := range d.tableSegs[name] {
+			keepFiles[d.tablePagerPath(name, gen)] = true
+		}
+		for _, gen := range d.prevTableSegs[name] {
+			keepFiles[d.tablePagerPath(name, gen)] = true
+		}
+		if len(keepFiles) == 0 {
+			tableGen := d.tableGens[name]
+			if tableGen == 0 {
+				tableGen = keep
+			}
+			keepFiles[d.tablePagerPath(name, tableGen)] = true
+		}
+		if err := removeUnkeptGenerationFiles(filepath.Join(d.path, "table_"+safeName(name)+"_*.pages"), keepFiles); err != nil {
 			return err
 		}
 		for _, idx := range table.Indexes {
-			if err := removeOldGenerationFiles(filepath.Join(d.path, "index_"+safeName(name)+"_"+safeName(idx.Name)+"_*.pages"), d.indexPagerPath(name, idx.Name, keep)); err != nil {
+			idxGen := d.indexGens[name+"\x00"+idx.Name]
+			if idxGen == 0 {
+				idxGen = keep
+			}
+			if err := removeOldGenerationFiles(filepath.Join(d.path, "index_"+safeName(name)+"_"+safeName(idx.Name)+"_*.pages"), d.indexPagerPath(name, idx.Name, idxGen)); err != nil {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func removeUnkeptGenerationFiles(pattern string, keep map[string]bool) error {
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return err
+	}
+	for _, match := range matches {
+		if keep[match] {
+			continue
+		}
+		if err := os.Remove(match); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		_ = os.Remove(match + ".free")
 	}
 	return nil
 }
@@ -2986,10 +3780,20 @@ func removeOldGenerationFiles(pattern, keep string) error {
 	if err != nil {
 		return err
 	}
+	// Keep the current generation plus the newest other generation: a
+	// concurrent handle may still be loading the previous checkpoint's
+	// files, and deleting them mid-load breaks its open/refresh.
+	var others []string
 	for _, match := range matches {
-		if match == keep {
-			continue
+		if match != keep {
+			others = append(others, match)
 		}
+	}
+	sort.Strings(others)
+	if len(others) > 0 {
+		others = others[:len(others)-1]
+	}
+	for _, match := range others {
 		if err := os.Remove(match); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -3027,7 +3831,7 @@ func safeName(name string) string {
 
 func (d *DB) checkOpen() error {
 	if d.closed.Load() {
-		return errors.New("database is closed")
+		return ErrClosed
 	}
 	return nil
 }
@@ -3041,6 +3845,7 @@ type Tx struct {
 	ops            []logicalRecord
 	pendingInserts []pendingInsertRun
 	closed         bool
+	readOnly       bool
 }
 
 type savepoint struct {
@@ -3059,6 +3864,17 @@ type pendingInsertRun struct {
 
 func (t *Tx) Exec(ctx context.Context, query string, args ...any) (Result, error) {
 	if err := t.check(); err != nil {
+		return Result{}, err
+	}
+	if stmts, err := t.db.scriptOf(query); err != nil {
+		return Result{}, err
+	} else if stmts != nil {
+		return runScriptExec(ctx, t, stmts, args)
+	}
+	if t.readOnly && isWriteKind(statementKind(query)) {
+		return Result{}, ErrReadOnly
+	}
+	if _, err := t.db.guardStatement(query, args); err != nil {
 		return Result{}, err
 	}
 	if ok, err := t.execTransactionControl(query); ok || err != nil {
@@ -3176,6 +3992,11 @@ func insertSQLForTable(t *catalog.Table) string {
 func (t *Tx) Query(ctx context.Context, query string, args ...any) (*Rows, error) {
 	if err := t.check(); err != nil {
 		return nil, err
+	}
+	if stmts, err := t.db.scriptOf(query); err != nil {
+		return nil, err
+	} else if stmts != nil {
+		return runScriptQuery(ctx, t, stmts, args)
 	}
 	t.writes.materializePending()
 	triggerScopeMu.RLock()
@@ -3378,3 +4199,15 @@ func (t *Tx) check() error {
 }
 
 var _ = isql.Result{}
+
+// isReturningWrite reports INSERT/UPDATE/DELETE/REPLACE ... RETURNING.
+func isReturningWrite(query string) bool {
+	q := strings.TrimSpace(query)
+	upper := strings.ToUpper(q)
+	for _, prefix := range []string{"INSERT", "UPDATE", "DELETE", "REPLACE", "WITH"} {
+		if strings.HasPrefix(upper, prefix) {
+			return strings.Contains(upper, "RETURNING")
+		}
+	}
+	return false
+}

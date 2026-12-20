@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -933,11 +934,36 @@ func runSQLite(t *testing.T, setup, queries []string) [][][]string {
 		text := strings.TrimSuffix(raw, "\n")
 		var result [][]string
 		for _, line := range strings.Split(text, "\n") {
-			result = append(result, strings.Split(line, "\t"))
+			result = append(result, canonSQLiteCells(strings.Split(line, "\t")))
 		}
 		out = append(out, result)
 	}
 	return out
+}
+
+// canonSQLiteCells rewrites long floating-point renderings to the 15
+// significant digits the comparison side uses. sqlite3 3.45 printed %.15g;
+// newer CLIs print 17 significant digits (sometimes differing in the last
+// digit from the shortest form), which would otherwise make every inexact
+// float differ textually even though both engines hold the same double.
+func canonSQLiteCells(cells []string) []string {
+	for i, c := range cells {
+		if len(c) < 17 || !strings.ContainsAny(c, ".eE") {
+			continue
+		}
+		if f, err := strconv.ParseFloat(c, 64); err == nil {
+			digits := 0
+			for _, r := range c {
+				if r >= '0' && r <= '9' {
+					digits++
+				}
+			}
+			if digits >= 16 {
+				cells[i] = fmt.Sprintf("%.15g", f)
+			}
+		}
+	}
+	return cells
 }
 
 func runSQLiteScript(t *testing.T, dbPath string, statements []string) {

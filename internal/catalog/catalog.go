@@ -27,6 +27,9 @@ const (
 )
 
 type Column struct {
+	// ID is a stable column identifier that survives rename/drop/add, used
+	// by the row codec for schema evolution. Zero means unassigned (legacy).
+	ID         uint32      `json:"id,omitempty"`
 	Name       string      `json:"name"`
 	Type       Type        `json:"type"`
 	DeclType   string      `json:"decl_type"`
@@ -38,6 +41,11 @@ type Column struct {
 	Check      string      `json:"check,omitempty"`
 	Collation  string      `json:"collation,omitempty"`
 	References *ForeignKey `json:"references,omitempty"`
+	// Generated holds the generation expression SQL for GENERATED ALWAYS
+	// AS (...) columns; Stored distinguishes STORED from VIRTUAL.
+	Generated     string `json:"generated,omitempty"`
+	Stored        bool   `json:"stored,omitempty"`
+	AutoIncrement bool   `json:"auto_increment,omitempty"`
 }
 
 type Index struct {
@@ -68,7 +76,14 @@ type Table struct {
 	Strict            bool         `json:"strict"`
 	SQL               string       `json:"sql,omitempty"`
 	ForeignKeys       []ForeignKey `json:"foreign_keys,omitempty"`
+	WithoutRowID      bool         `json:"without_rowid,omitempty"`
 	Checks            []string     `json:"checks,omitempty"`
+
+	// Integer-PK lookup cache, keyed by SchemaVers+column count.
+	PKCacheName  string `json:"-"`
+	PKCacheVers  uint64 `json:"-"`
+	PKCacheCols  int    `json:"-"`
+	PKCacheValid bool   `json:"-"`
 }
 
 type View struct {
@@ -176,15 +191,28 @@ func ParseType(s string) (Type, error) {
 		return Any, nil
 	case strings.Contains(decl, "INT"):
 		return Integer, nil
-	case decl == "JSON" || strings.HasPrefix(decl, "JSON("):
+	case decl == "JSON" || decl == "JSONB" || strings.HasPrefix(decl, "JSON(") || strings.HasPrefix(decl, "JSONB("):
 		return JSON, nil
+	case strings.HasPrefix(decl, "UUID"), strings.HasPrefix(decl, "VECTOR"),
+		strings.HasPrefix(decl, "ARRAY"), strings.HasSuffix(decl, "[]"),
+		strings.HasPrefix(decl, "ENUM"), strings.HasPrefix(decl, "SET("),
+		strings.HasPrefix(decl, "POINT"), strings.HasPrefix(decl, "GEOMETRY"),
+		strings.HasPrefix(decl, "GEOGRAPHY"), strings.HasPrefix(decl, "INET"),
+		strings.HasPrefix(decl, "CIDR"), decl == "XML",
+		strings.HasPrefix(decl, "DATE"), strings.HasPrefix(decl, "TIME"),
+		strings.HasPrefix(decl, "DATETIME"), strings.HasPrefix(decl, "TIMESTAMP"):
+		return Text, nil
+	case strings.Contains(decl, "BINARY"), strings.HasPrefix(decl, "BYTEA"):
+		return Blob, nil
+	case decl == "SERIAL" || decl == "BIGSERIAL" || decl == "SMALLSERIAL" || decl == "BIT":
+		return Integer, nil
 	case strings.Contains(decl, "CHAR"), strings.Contains(decl, "CLOB"), strings.Contains(decl, "TEXT"):
 		return Text, nil
 	case strings.Contains(decl, "BLOB"):
 		return Blob, nil
 	case strings.Contains(decl, "REAL"), strings.Contains(decl, "FLOA"), strings.Contains(decl, "DOUB"):
 		return Real, nil
-	case decl == "BOOLEAN", decl == "DATE", decl == "DATETIME", decl == "TIMESTAMP", strings.Contains(decl, "NUMERIC"), strings.Contains(decl, "DECIMAL"):
+	case decl == "BOOLEAN", decl == "BOOL", strings.Contains(decl, "NUMERIC"), strings.Contains(decl, "DECIMAL"), strings.Contains(decl, "MONEY"), strings.Contains(decl, "INTERVAL"):
 		return Numeric, nil
 	default:
 		return Numeric, nil
@@ -281,10 +309,43 @@ func (c Catalog) DropView(name string, ifExists bool) error {
 	return nil
 }
 
+// EnsureColumnIDs assigns stable IDs to columns that lack one, preserving
+// existing IDs (and therefore gaps left by dropped columns).
+func (t *Table) EnsureColumnIDs() {
+	if t == nil {
+		return
+	}
+	var max uint32
+	for _, c := range t.Columns {
+		if c.ID > max {
+			max = c.ID
+		}
+	}
+	for i := range t.Columns {
+		if t.Columns[i].ID == 0 {
+			max++
+			t.Columns[i].ID = max
+		}
+	}
+}
+
+// ColumnByID returns the column index for a stable column ID.
+func (t *Table) ColumnByID(id uint32) (int, bool) {
+	if t == nil {
+		return -1, false
+	}
+	for i, c := range t.Columns {
+		if c.ID == id && id != 0 {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
 func (t *Table) Column(name string) (Column, int, bool) {
-	key := Normalize(name)
+	key := strings.TrimSpace(name)
 	for i, col := range t.Columns {
-		if Normalize(col.Name) == key {
+		if strings.EqualFold(strings.TrimSpace(col.Name), key) {
 			return col, i, true
 		}
 	}

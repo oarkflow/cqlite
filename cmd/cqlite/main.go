@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -20,16 +21,33 @@ type cliState struct {
 }
 
 func main() {
-	path := flag.String("data", "./data", "database directory")
+	path := flag.String("data", "./data", "database directory or .cq file")
+	readOnly := flag.Bool("readonly", false, "open read-only")
+	version := flag.Bool("version", false, "print version and exit")
+	command := flag.String("cmd", "", "run one SQL statement or dot-command and exit")
 	flag.Parse()
-
-	database, err := db.Open(*path, db.Options{})
+	if *version {
+		fmt.Println("cqlite", db.Version)
+		return
+	}
+	opts := db.Options{ReadOnly: *readOnly}
+	if passphrase := os.Getenv("CQLITE_PASSPHRASE"); passphrase != "" {
+		opts.Passphrase = passphrase
+	}
+	database, err := db.Open(*path, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	defer database.Close()
 
+	if *command != "" {
+		if err := runCLI(context.Background(), database, strings.NewReader(*command+"\n"), os.Stdout, os.Stderr, false); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := runCLI(context.Background(), database, os.Stdin, os.Stdout, os.Stderr, true); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -106,6 +124,57 @@ func runDotCommand(ctx context.Context, database *db.DB, state *cliState, line s
 	switch strings.ToLower(fields[0]) {
 	case ".quit", ".exit":
 		return true, nil
+	case ".help":
+		fmt.Fprintln(out, ".tables .schema [table] .mode tabs|list|csv|column|json .headers on|off")
+		fmt.Fprintln(out, ".dump [file] .backup <file> .import-sqlite <file> .stats .integrity .version .quit")
+	case ".version":
+		fmt.Fprintln(out, "cqlite", db.Version)
+	case ".stats":
+		st := database.Stats()
+		fmt.Fprintf(out, "tables=%d applied_tx=%d checkpointed_tx=%d wal_bytes=%d page_size=%d cache_pages=%d live_rows=%d encrypted=%v read_only=%v\n",
+			st.Tables, st.Transactions, st.CheckpointedTx, st.WALBytes, st.PageSize, st.CachePages, st.Rows, st.Encrypted, st.ReadOnly)
+	case ".integrity":
+		problems, err := database.IntegrityCheck(ctx, false)
+		if err != nil {
+			return false, err
+		}
+		if len(problems) == 0 {
+			fmt.Fprintln(out, "ok")
+		} else {
+			for _, p := range problems {
+				fmt.Fprintln(out, p)
+			}
+		}
+	case ".dump":
+		if len(fields) > 1 {
+			f, err := os.Create(fields[1])
+			if err != nil {
+				return false, err
+			}
+			err = database.ExportSQL(ctx, f)
+			closeErr := f.Close()
+			if err != nil {
+				return false, err
+			}
+			return false, closeErr
+		}
+		return false, database.ExportSQL(ctx, out)
+	case ".backup":
+		if len(fields) != 2 {
+			return false, fmt.Errorf("usage: .backup <file>")
+		}
+		if err := database.Backup(ctx, fields[1]); err != nil {
+			return false, err
+		}
+		fmt.Fprintln(out, "backup written to", fields[1])
+	case ".import-sqlite":
+		if len(fields) != 2 {
+			return false, fmt.Errorf("usage: .import-sqlite <sqlite-file>")
+		}
+		if err := database.ImportSQLiteFile(ctx, fields[1]); err != nil {
+			return false, err
+		}
+		fmt.Fprintln(out, "imported", fields[1])
 	case ".headers":
 		if len(fields) != 2 {
 			return false, fmt.Errorf("usage: .headers on|off")
@@ -120,14 +189,14 @@ func runDotCommand(ctx context.Context, database *db.DB, state *cliState, line s
 		}
 	case ".mode":
 		if len(fields) != 2 {
-			return false, fmt.Errorf("usage: .mode tabs|list|csv|column")
+			return false, fmt.Errorf("usage: .mode tabs|list|csv|column|json")
 		}
 		mode := strings.ToLower(fields[1])
 		switch mode {
-		case "tabs", "list", "csv", "column":
+		case "tabs", "list", "csv", "column", "json":
 			state.mode = mode
 		default:
-			return false, fmt.Errorf("usage: .mode tabs|list|csv|column")
+			return false, fmt.Errorf("usage: .mode tabs|list|csv|column|json")
 		}
 	case ".tables":
 		return false, printTables(ctx, database, out)
@@ -177,6 +246,28 @@ func firstWord(sql string) string {
 }
 
 func printRows(rows *db.Rows, state cliState, out io.Writer) error {
+	if state.mode == "json" {
+		var records []map[string]any
+		for {
+			row, ok := rows.Next()
+			if !ok {
+				break
+			}
+			record := make(map[string]any, len(rows.Columns))
+			for i, col := range rows.Columns {
+				if i < len(row) {
+					record[col] = row[i]
+				}
+			}
+			records = append(records, record)
+		}
+		if records == nil {
+			records = []map[string]any{}
+		}
+		enc := json.NewEncoder(out)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(records)
+	}
 	if state.headers {
 		if err := printValues(rows.Columns, state, out); err != nil {
 			return err

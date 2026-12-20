@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/oarkflow/cqlite/internal/btree"
 	"github.com/oarkflow/cqlite/internal/catalog"
@@ -55,6 +56,7 @@ type tableData struct {
 	lazyRecords    []pager.Record         `json:"-"`
 	lazyPath       string                 `json:"-"`
 	lazyPageSize   int                    `json:"-"`
+	lazyOpts       pager.Options          `json:"-"`
 	lazyCount      int                    `json:"-"`
 }
 
@@ -73,6 +75,41 @@ type persistedState struct {
 	// spanning multiple attached databases. It disables single-database fast
 	// plans and makes table lookup honor schema-qualified names.
 	compositeRead bool
+
+	// outerRows is the correlated-subquery scope stack: each entry is the
+	// outer query row visible inside a subquery. Never serialized.
+	outerRows []map[string]any
+
+	// stmtArgs holds the bind arguments of the statement being executed so
+	// nested SELECTs (derived tables, IN/EXISTS subqueries) can resolve their
+	// placeholders. Never serialized.
+	stmtArgs []any
+
+	// currentTables carries the FROM tables of the SELECT being evaluated
+	// so comparisons can apply column collation and affinity.
+	currentTables []*catalog.Table
+
+	// conn holds per-connection counters for changes()/total_changes()/
+	// last_insert_rowid(). Shared by pointer across state views.
+	conn *connStats
+
+	// returning captures RETURNING rows for the statement being executed,
+	// shared by pointer across state clones so DB.Query can read them
+	// after the write commits.
+	returning *returningCapture
+}
+
+// returningCapture collects RETURNING output rows.
+type returningCapture struct {
+	cols []string
+	rows [][]any
+}
+
+// connStats tracks SQLite connection counters.
+type connStats struct {
+	changes       atomic.Int64
+	totalChanges  atomic.Int64
+	lastInsertRow atomic.Int64
 }
 
 type checkpointMeta struct {
@@ -81,6 +118,18 @@ type checkpointMeta struct {
 	Pragmas    pragmaState     `json:"pragmas"`
 	Applied    uint64          `json:"applied"`
 	Generation uint64          `json:"generation,omitempty"`
+	// Per-table/index checkpoint generations for incremental checkpointing.
+	// Missing entries fall back to Generation (legacy checkpoints).
+	TableGenerations map[string]uint64 `json:"table_generations,omitempty"`
+	IndexGenerations map[string]uint64 `json:"index_generations,omitempty"`
+	// TableSegments lists checkpoint segment generations per table,
+	// oldest first; on load the last segment wins per rowid and a
+	// tombstone record deletes the row. PrevTableSegments is the
+	// previous checkpoint's segment set, kept on disk so a concurrent
+	// loader holding the old meta still finds its files.
+	TableSegments     map[string][]uint64    `json:"table_segments,omitempty"`
+	PrevTableSegments map[string][]uint64    `json:"prev_table_segments,omitempty"`
+	Stats             map[string]*TableStats `json:"stats,omitempty"`
 }
 
 type pragmaState struct {
@@ -91,6 +140,13 @@ type pragmaState struct {
 	SchemaVer   int64  `json:"schema_version"`
 	PageSize    int    `json:"page_size"`
 	CacheSize   int    `json:"cache_size"`
+	// Extended pragmas (v2).
+	ApplicationID     int64 `json:"application_id,omitempty"`
+	AutoVacuum        int64 `json:"auto_vacuum,omitempty"`
+	WalAutocheckpoint int64 `json:"wal_autocheckpoint,omitempty"`
+	BusyTimeoutMs     int64 `json:"busy_timeout_ms,omitempty"`
+	SecureDelete      bool  `json:"secure_delete,omitempty"`
+	RecursiveTriggers bool  `json:"recursive_triggers,omitempty"`
 }
 
 func newState() persistedState {
@@ -160,6 +216,7 @@ func (s persistedState) clone() persistedState {
 		td.lazyPath = data.lazyPath
 		td.lazyPageSize = data.lazyPageSize
 		td.lazyCount = data.lazyCount
+		td.lazyOpts = data.lazyOpts
 		if len(data.pendingRowID) > 0 {
 			td.pendingRowID = make(map[int64]struct{}, len(data.pendingRowID))
 			for rowid := range data.pendingRowID {
@@ -479,7 +536,10 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 	t.indexes = make(map[string]*btree.Tree, len(schema.Indexes))
 	t.baseRows = len(t.Rows)
 	t.deferRuntime = false
-	t.rowsShared = false
+	// rowsShared is intentionally preserved: Rows may still alias another
+	// state's slice (transaction snapshot), and copyRow relies on the flag
+	// to copy-on-write. Clearing it here leaked uncommitted updates into
+	// the source state and made delta-WAL diffs miss changes.
 	for _, idx := range schema.Indexes {
 		if len(idx.Columns) > 0 {
 			t.indexes[idx.Name] = btree.New()
@@ -508,7 +568,7 @@ func (t *tableData) materializeLazy(schema *catalog.Table) error {
 	}
 	records := t.lazyRecords
 	if len(records) == 0 {
-		pg, err := pager.Open(t.lazyPath, t.lazyPageSize)
+		pg, err := pager.OpenWithOptions(t.lazyPath, t.lazyPageSize, t.lazyOpts)
 		if err != nil {
 			return err
 		}
@@ -552,7 +612,7 @@ func (t *tableData) lazyRowByID(schema *catalog.Table, rowid int64) (rowVersion,
 		return row, true, nil
 	}
 	if t.lazyPath != "" && rowid > 0 && rowid <= int64(t.lazyCount) {
-		pg, err := pager.Open(t.lazyPath, t.lazyPageSize)
+		pg, err := pager.OpenWithOptions(t.lazyPath, t.lazyPageSize, t.lazyOpts)
 		if err != nil {
 			return rowVersion{}, false, err
 		}

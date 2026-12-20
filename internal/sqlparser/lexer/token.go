@@ -23,34 +23,38 @@ const (
 	HEXLIT     // 0x...
 	BITLIT     // b'...' or B'...'
 	NAMEDPARAM // :name or @name or $N
+	DISTANCE   // number with a length unit: 1km, 2.5mi (value in Raw)
 
 	// Operators & punctuation
-	LPAREN    // (
-	RPAREN    // )
-	LBRACE    // {
-	RBRACE    // }
-	LBRACKET  // [
-	RBRACKET  // ]
-	COMMA     // ,
-	SEMICOLON // ;
-	COLON     // :
-	ASSIGN    // :=
-	DOT       // .
-	DOTDOT    // ..
-	STAR      // *
-	PLUS      // +
-	MINUS     // -
-	SLASH     // /
-	PERCENT   // %
-	AMPERSAND // &
-	PIPE      // |
-	CARET     // ^
-	TILDE     // ~
-	BANG      // !
-	QUESTION  // ?
-	AT        // @
-	HASH      // #
-	DOLLAR    // $
+	LPAREN       // (
+	RPAREN       // )
+	LBRACE       // {
+	RBRACE       // }
+	LBRACKET     // [
+	RBRACKET     // ]
+	COMMA        // ,
+	SEMICOLON    // ;
+	COLON        // :
+	ASSIGN       // :=
+	DOT          // .
+	DOTDOT       // ..
+	STAR         // *
+	PLUS         // +
+	MINUS        // -
+	SLASH        // /
+	PERCENT      // %
+	AMPERSAND    // &
+	PIPE         // |
+	CARET        // ^
+	TILDE        // ~
+	TILDESTAR    // ~*   (case-insensitive regex match)
+	NOTTILDE     // !~   (regex does not match)
+	NOTTILDESTAR // !~*  (case-insensitive regex does not match)
+	BANG         // !
+	QUESTION     // ?
+	AT           // @
+	HASH         // #
+	DOLLAR       // $
 
 	// Comparison operators
 	EQ         // =
@@ -121,6 +125,7 @@ const (
 	FROM
 	FULL
 	FUNCTION
+	GLOB
 	GROUP
 	HAVING
 	IF
@@ -234,62 +239,66 @@ func (t TokenType) String() string {
 }
 
 var tokenNames = [...]string{
-	ILLEGAL:    "ILLEGAL",
-	EOF:        "EOF",
-	COMMENT:    "COMMENT",
-	WHITESPACE: "WHITESPACE",
-	IDENT:      "IDENT",
-	INT:        "INT",
-	FLOAT:      "FLOAT",
-	STRING:     "STRING",
-	BACKTICK:   "BACKTICK",
-	DQUOTE:     "DQUOTE",
-	HEXLIT:     "HEXLIT",
-	BITLIT:     "BITLIT",
-	NAMEDPARAM: "NAMEDPARAM",
-	LPAREN:     "(",
-	RPAREN:     ")",
-	LBRACE:     "{",
-	RBRACE:     "}",
-	LBRACKET:   "[",
-	RBRACKET:   "]",
-	COMMA:      ",",
-	SEMICOLON:  ";",
-	COLON:      ":",
-	ASSIGN:     ":=",
-	DOT:        ".",
-	DOTDOT:     "..",
-	STAR:       "*",
-	PLUS:       "+",
-	MINUS:      "-",
-	SLASH:      "/",
-	PERCENT:    "%",
-	AMPERSAND:  "&",
-	PIPE:       "|",
-	CARET:      "^",
-	TILDE:      "~",
-	BANG:       "!",
-	QUESTION:   "?",
-	AT:         "@",
-	HASH:       "#",
-	DOLLAR:     "$",
-	EQ:         "=",
-	NEQ:        "!=",
-	LT:         "<",
-	GT:         ">",
-	LTE:        "<=",
-	GTE:        ">=",
-	LSHIFT:     "<<",
-	RSHIFT:     ">>",
-	DBAR:       "||",
-	DAMP:       "&&",
-	DARROW:     "=>",
-	ARROW:      "->",
-	DARROW2:    "->>",
-	HASHARROW:  "#>",
-	HASHDARROW: "#>>",
-	ATGT:       "@>",
-	LTAT:       "<@",
-	QMARKPIPE:  "?|",
-	QMARKAMP:   "?&",
+	ILLEGAL:      "ILLEGAL",
+	EOF:          "EOF",
+	COMMENT:      "COMMENT",
+	WHITESPACE:   "WHITESPACE",
+	IDENT:        "IDENT",
+	INT:          "INT",
+	FLOAT:        "FLOAT",
+	DISTANCE:     "DISTANCE",
+	STRING:       "STRING",
+	BACKTICK:     "BACKTICK",
+	DQUOTE:       "DQUOTE",
+	HEXLIT:       "HEXLIT",
+	BITLIT:       "BITLIT",
+	NAMEDPARAM:   "NAMEDPARAM",
+	LPAREN:       "(",
+	RPAREN:       ")",
+	LBRACE:       "{",
+	RBRACE:       "}",
+	LBRACKET:     "[",
+	RBRACKET:     "]",
+	COMMA:        ",",
+	SEMICOLON:    ";",
+	COLON:        ":",
+	ASSIGN:       ":=",
+	DOT:          ".",
+	DOTDOT:       "..",
+	STAR:         "*",
+	PLUS:         "+",
+	MINUS:        "-",
+	SLASH:        "/",
+	PERCENT:      "%",
+	AMPERSAND:    "&",
+	PIPE:         "|",
+	CARET:        "^",
+	TILDE:        "~",
+	TILDESTAR:    "~*",
+	NOTTILDE:     "!~",
+	NOTTILDESTAR: "!~*",
+	BANG:         "!",
+	QUESTION:     "?",
+	AT:           "@",
+	HASH:         "#",
+	DOLLAR:       "$",
+	EQ:           "=",
+	NEQ:          "!=",
+	LT:           "<",
+	GT:           ">",
+	LTE:          "<=",
+	GTE:          ">=",
+	LSHIFT:       "<<",
+	RSHIFT:       ">>",
+	DBAR:         "||",
+	DAMP:         "&&",
+	DARROW:       "=>",
+	ARROW:        "->",
+	DARROW2:      "->>",
+	HASHARROW:    "#>",
+	HASHDARROW:   "#>>",
+	ATGT:         "@>",
+	LTAT:         "<@",
+	QMARKPIPE:    "?|",
+	QMARKAMP:     "?&",
 }

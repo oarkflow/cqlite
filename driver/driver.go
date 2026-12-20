@@ -5,11 +5,15 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
+	"net/url"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	db "github.com/oarkflow/cqlite"
 )
@@ -23,18 +27,123 @@ func init() {
 type Driver struct{}
 
 func (d *Driver) Open(name string) (driver.Conn, error) {
-	if isPrivateMemoryName(name) {
-		inner, err := db.Open(name, db.Options{})
-		if err != nil {
-			return nil, err
-		}
-		return &Conn{db: inner, release: inner.Close}, nil
-	}
-	inner, release, err := acquireSharedDatabase(name)
+	path, opts, pragmas, err := ParseDSN(name)
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{db: inner, release: release}, nil
+	if isPrivateMemoryName(name) {
+		inner, err := db.Open(path, opts)
+		if err != nil {
+			return nil, err
+		}
+		conn := &Conn{db: inner, release: inner.Close}
+		if err := conn.applyPragmas(pragmas); err != nil {
+			_ = inner.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	inner, release, err := acquireSharedDatabase(path, opts)
+	if err != nil {
+		return nil, err
+	}
+	conn := &Conn{db: inner, release: release}
+	if err := conn.applyPragmas(pragmas); err != nil {
+		_ = release()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (c *Conn) applyPragmas(pragmas []string) error {
+	for _, p := range pragmas {
+		if _, err := c.db.Exec(context.Background(), "PRAGMA "+p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ParseDSN parses a cqlite DSN: a plain path, or
+// file:path?mode=ro|rw|rwc&cache=shared|private&_pragma=name(value)
+// &busy_timeout=ms&synchronous=FULL|NORMAL|OFF&page_size=N
+// &journal_mode=wal&compression=flate&passphrase=secret.
+// It returns the filesystem path, engine options and pragmas to apply.
+func ParseDSN(name string) (string, db.Options, []string, error) {
+	var opts db.Options
+	path := name
+	var query url.Values
+	if strings.HasPrefix(name, "file:") {
+		rest := strings.TrimPrefix(name, "file:")
+		if i := strings.Index(rest, "?"); i >= 0 {
+			path = rest[:i]
+			q, err := url.ParseQuery(rest[i+1:])
+			if err != nil {
+				return "", opts, nil, fmt.Errorf("invalid DSN query: %w", err)
+			}
+			query = q
+		} else {
+			path = rest
+		}
+		if unescaped, err := url.PathUnescape(path); err == nil {
+			path = unescaped
+		}
+	}
+	var pragmas []string
+	for key, vals := range query {
+		for _, v := range vals {
+			switch strings.ToLower(key) {
+			case "mode":
+				switch strings.ToLower(v) {
+				case "ro":
+					opts.ReadOnly = true
+				case "rw", "rwc", "memory":
+				default:
+					return "", opts, nil, fmt.Errorf("unsupported DSN mode %q", v)
+				}
+			case "cache":
+				// shared/private both map to the shared-engine registry
+				// for file databases; accepted for SQLite DSN parity.
+			case "_pragma", "pragma":
+				pragmas = append(pragmas, v)
+			case "busy_timeout", "_busy_timeout":
+				ms, err := strconv.Atoi(v)
+				if err != nil {
+					return "", opts, nil, fmt.Errorf("invalid busy_timeout %q", v)
+				}
+				opts.BusyTimeout = time.Duration(ms) * time.Millisecond
+			case "synchronous", "_synchronous":
+				opts.Synchronous = v
+			case "journal_mode", "_journal_mode":
+				opts.JournalMode = v
+			case "page_size", "_page_size":
+				n, err := strconv.Atoi(v)
+				if err != nil {
+					return "", opts, nil, fmt.Errorf("invalid page_size %q", v)
+				}
+				opts.PageSize = n
+			case "cache_size", "_cache_size":
+				n, err := strconv.Atoi(v)
+				if err != nil {
+					return "", opts, nil, fmt.Errorf("invalid cache_size %q", v)
+				}
+				opts.CacheSize = n
+			case "compression":
+				opts.Compression = db.Compression(v)
+			case "passphrase":
+				opts.Passphrase = v
+			case "query_timeout_ms":
+				ms, err := strconv.Atoi(v)
+				if err != nil {
+					return "", opts, nil, fmt.Errorf("invalid query_timeout_ms %q", v)
+				}
+				opts.QueryTimeout = time.Duration(ms) * time.Millisecond
+			default:
+				return "", opts, nil, fmt.Errorf("unsupported DSN parameter %q", key)
+			}
+		}
+	}
+	return path, opts, pragmas, nil
 }
 
 func isPrivateMemoryName(name string) bool {
@@ -65,12 +174,12 @@ var sharedEngines = struct {
 	byPath map[string]*sharedEngine
 }{byPath: make(map[string]*sharedEngine)}
 
-func acquireSharedDatabase(name string) (*db.DB, func() error, error) {
+func acquireSharedDatabase(name string, opts db.Options) (*db.DB, func() error, error) {
 	key, err := filepath.Abs(name)
 	if err != nil {
 		return nil, nil, err
 	}
-	key = filepath.Clean(key)
+	key = filepath.Clean(key) + "|" + fmt.Sprintf("%+v", opts)
 	for {
 		sharedEngines.Lock()
 		entry := sharedEngines.byPath[key]
@@ -90,7 +199,7 @@ func acquireSharedDatabase(name string) (*db.DB, func() error, error) {
 		sharedEngines.byPath[key] = entry
 		sharedEngines.Unlock()
 
-		inner, openErr := db.Open(name, db.Options{})
+		inner, openErr := db.Open(name, opts)
 		sharedEngines.Lock()
 		if openErr != nil {
 			delete(sharedEngines.byPath, key)
@@ -141,7 +250,34 @@ type Conn struct {
 }
 
 func (c *Conn) Prepare(query string) (driver.Stmt, error) {
-	return &Stmt{conn: c, query: query}, nil
+	prepared, err := c.db.Prepare(context.Background(), query)
+	if err != nil {
+		return nil, err
+	}
+	return &Stmt{conn: c, query: query, prepared: prepared}, nil
+}
+
+// Ping implements driver.Pinger.
+func (c *Conn) Ping(ctx context.Context) error {
+	rows, err := c.db.Query(ctx, "SELECT 1")
+	if err != nil {
+		return err
+	}
+	_, ok := rows.Next()
+	if !ok {
+		return errors.New("ping failed")
+	}
+	return nil
+}
+
+// ResetSession implements driver.SessionResetter: an open transaction is
+// rolled back when the connection returns to the pool.
+func (c *Conn) ResetSession(ctx context.Context) error {
+	if c.tx != nil {
+		_ = c.tx.Rollback()
+		c.tx = nil
+	}
+	return nil
 }
 
 func (c *Conn) Close() error {
@@ -170,9 +306,6 @@ func (c *Conn) Begin() (driver.Tx, error) {
 func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	if c.tx != nil {
 		return nil, db.ErrTransactionActive
-	}
-	if opts.ReadOnly {
-		return nil, db.ErrReadOnlyUnsupported
 	}
 	txOpts, err := txOptions(opts)
 	if err != nil {
@@ -221,12 +354,23 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 func (c *Conn) CheckNamedValue(v *driver.NamedValue) error { return nil }
 
 type Stmt struct {
-	conn  *Conn
-	query string
+	conn     *Conn
+	query    string
+	prepared *db.Prepared
 }
 
-func (s *Stmt) Close() error  { return nil }
-func (s *Stmt) NumInput() int { return -1 }
+func (s *Stmt) Close() error { return nil }
+func (s *Stmt) NumInput() int {
+	// Only positional ? placeholders are counted. A statement with none may
+	// still use :name/@name/$name parameters, so let the engine validate
+	// those instead of having database/sql reject them up front.
+	if s.prepared != nil {
+		if n := s.prepared.NumInput(); n > 0 {
+			return n
+		}
+	}
+	return -1
+}
 
 func (s *Stmt) Exec(args []driver.Value) (driver.Result, error) {
 	vals := make([]driver.NamedValue, len(args))
@@ -341,9 +485,9 @@ func namedValues(args []driver.NamedValue, storage []any) []any {
 func txOptions(opts driver.TxOptions) (db.TxOptions, error) {
 	switch sql.IsolationLevel(opts.Isolation) {
 	case sql.LevelDefault, sql.LevelReadCommitted, sql.LevelRepeatableRead, sql.LevelSnapshot:
-		return db.TxOptions{}, nil
+		return db.TxOptions{ReadOnly: opts.ReadOnly}, nil
 	case sql.LevelSerializable:
-		return db.TxOptions{Isolation: "SERIALIZABLE"}, nil
+		return db.TxOptions{Isolation: "SERIALIZABLE", ReadOnly: opts.ReadOnly}, nil
 	default:
 		return db.TxOptions{}, db.ErrIsolationUnsupported
 	}
@@ -359,3 +503,6 @@ var _ driver.StmtQueryContext = (*Stmt)(nil)
 var _ driver.RowsColumnTypeDatabaseTypeName = (*rowsAdapter)(nil)
 var _ driver.RowsColumnTypeNullable = (*rowsAdapter)(nil)
 var _ driver.RowsColumnTypeScanType = (*rowsAdapter)(nil)
+var _ driver.Pinger = (*Conn)(nil)
+var _ driver.SessionResetter = (*Conn)(nil)
+var _ driver.NamedValueChecker = (*Conn)(nil)

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -28,6 +29,9 @@ type response struct {
 	SQL          string      `json:"sql,omitempty"`
 	DurationMS   int64       `json:"durationMs,omitempty"`
 	PreviewSQL   []string    `json:"previewSql,omitempty"`
+	Message      string      `json:"message,omitempty"`
+	Code         string      `json:"code,omitempty"` // machine-readable error kind, e.g. "wrong_key"
+	Data         any         `json:"data,omitempty"`
 }
 
 type tableInfo struct {
@@ -109,9 +113,22 @@ func main() {
 		write(response{OK: false, Database: dbPath, Error: "not a cQlite database: this is an ordinary SQLite file. cQlite opens only its own packed .cq format"})
 		os.Exit(1)
 	}
-	database, err := cqlite.Open(dbPath, cqlite.Options{})
+	if needsNoOpen(cmd) {
+		res, err := runPreOpenTool(ctx, cmd, dbPath, payload)
+		if err != nil {
+			write(response{OK: false, Error: err.Error(), Database: dbPath})
+			os.Exit(1)
+		}
+		write(res)
+		return
+	}
+	database, err := cqlite.Open(dbPath, cqlite.Options{Passphrase: os.Getenv(passphraseEnv)})
 	if err != nil {
-		write(response{OK: false, Error: err.Error(), Database: dbPath})
+		out := response{OK: false, Error: err.Error(), Database: dbPath}
+		if errors.Is(err, cqlite.ErrWrongKey) {
+			out.Code = "wrong_key"
+		}
+		write(out)
 		os.Exit(1)
 	}
 	defer database.Close()
@@ -158,6 +175,10 @@ func main() {
 		}
 		res, err = runSQL(ctx, database, dbPath, "EXPLAIN QUERY PLAN "+strings.TrimSpace(strings.TrimSuffix(sql, ";")), limit)
 	default:
+		if isToolCommand(cmd) {
+			res, err = runTool(ctx, database, cmd, dbPath, payload, limit)
+			break
+		}
 		err = fmt.Errorf("unknown command: %s", cmd)
 	}
 	if err != nil {

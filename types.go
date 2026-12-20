@@ -7,6 +7,10 @@ import (
 	"github.com/oarkflow/cqlite/internal/txn"
 )
 
+// Version is the cQlite release version. It is the single source of truth;
+// the CLI, server and backup manifest all report it.
+const Version = "2.2.0"
+
 type SyncPolicy string
 
 const (
@@ -15,25 +19,72 @@ const (
 	SyncOff    SyncPolicy = "OFF"
 )
 
+// Compression selects the codec applied to large WAL records and pager
+// record payloads. CompressionNone stores bytes verbatim; CompressionFlate
+// uses the standard library DEFLATE codec and is applied only when it
+// actually shrinks the payload.
+type Compression string
+
+const (
+	CompressionNone  Compression = "none"
+	CompressionFlate Compression = "flate"
+)
+
+// Authorizer is consulted before a statement executes. action is one of
+// "read", "write", "ddl", "pragma", "attach", "vacuum"; table is the
+// best-effort target table name ("" when unknown). Returning an error
+// rejects the statement with that error wrapped in ErrUnauthorized.
+type Authorizer func(action, table, sql string) error
+
 type Options struct {
-	CompatibilityMode       string
-	PageSize                int
-	CacheSize               int
-	JournalMode             string
-	Synchronous             string
-	BufferPoolSize          int
-	SyncPolicy              SyncPolicy
-	DisableFileLock         bool
+	// CompatibilityMode is retained for source compatibility. The only
+	// supported value is "" or "sqlite"; anything else is an error at Open.
+	CompatibilityMode string
+	PageSize          int
+	CacheSize         int
+	JournalMode       string
+	Synchronous       string
+	BufferPoolSize    int
+	SyncPolicy        SyncPolicy
+	DisableFileLock   bool
+	// CheckpointIntervalBytes / Tx trigger an automatic checkpoint (which
+	// also truncates the WAL) once the WAL grows past the threshold.
+	// Zero disables that trigger; the default byte threshold is 4 MiB.
 	CheckpointIntervalBytes int64
 	CheckpointIntervalTx    uint64
 	// BusyTimeout bounds how long a writer waits for another process to release
 	// the database writer lock. Zero waits until the lock is released; the
 	// operation context can still cancel the wait.
 	BusyTimeout time.Duration
+
+	// ReadOnly opens an existing database without taking the writer lock,
+	// without checkpointing on Close, and rejects write statements.
+	ReadOnly bool
+	// EncryptionKey is a raw 32-byte AES-256 key. When set (or Passphrase),
+	// WAL records and pager pages are encrypted with AES-256-GCM.
+	EncryptionKey []byte
+	// Passphrase derives the encryption key with PBKDF2-HMAC-SHA256
+	// (600k iterations, per-database random salt stored in db.meta.json).
+	Passphrase string
+	// Compression selects payload compression for WAL/pager records.
+	Compression Compression
+	// Resource limits. Zero means the documented default.
+	MaxSQLBytes   int           // default 1 MiB
+	MaxParams     int           // default 32766
+	MaxResultRows int           // default 0 = unlimited
+	QueryTimeout  time.Duration // default 0 = no timeout
+	// Authorizer, when set, gates every statement.
+	Authorizer Authorizer
+	// ArchiveDir, when set, receives a copy of each WAL segment before it
+	// is truncated at checkpoint, enabling point-in-time recovery.
+	ArchiveDir string
 }
 
 type TxOptions struct {
 	Isolation txn.Isolation
+	// ReadOnly makes the transaction reject writes. It reads a stable
+	// snapshot taken at Begin.
+	ReadOnly bool
 }
 
 type Result = isql.Result
@@ -50,8 +101,22 @@ func Named(name string, value any) NamedArg {
 	return NamedArg{Name: name, Value: value}
 }
 
+// Stats is a point-in-time snapshot of engine counters.
 type Stats struct {
 	Tables       int
 	Transactions uint64
 	OpenedAt     time.Time
+	// CheckpointedTx is the newest transaction included in the checkpoint.
+	CheckpointedTx uint64
+	// WALBytes is the current write-ahead log size.
+	WALBytes int64
+	// PageSize and CachePages describe the pager configuration in effect.
+	PageSize   int
+	CachePages int
+	// Rows is the total live row count across tables (materialized tables).
+	Rows int64
+	// Encrypted reports whether encryption at rest is active.
+	Encrypted bool
+	// ReadOnly reports whether the handle rejects writes.
+	ReadOnly bool
 }

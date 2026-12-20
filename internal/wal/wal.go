@@ -47,9 +47,13 @@ type Log struct {
 	written        int64
 	incompleteTail bool
 	replayedSize   int64
+	opts           Options
 }
 
-func Open(path string) (*Log, error) {
+func Open(path string) (*Log, error) { return OpenWithOptions(path, Options{}) }
+
+// OpenWithOptions opens a WAL with payload transforms (encryption/compression).
+func OpenWithOptions(path string, opts Options) (*Log, error) {
 	_, statErr := os.Stat(path)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
@@ -61,7 +65,7 @@ func Open(path string) (*Log, error) {
 			return nil, err
 		}
 	}
-	return &Log{path: path, file: f}, nil
+	return &Log{path: path, file: f, opts: opts}, nil
 }
 
 func (l *Log) Written() int64 {
@@ -89,24 +93,61 @@ func crc32IEEE(data []byte) uint32 {
 }
 
 func (l *Log) Append(rec Record, sync bool) error {
+	_, err := l.AppendSized(rec, sync)
+	return err
+}
+
+// AppendSized appends a record and returns its encoded on-disk size, which
+// differs from len(rec.Data) when compression/encryption transforms apply.
+func (l *Log) AppendSized(rec Record, sync bool) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	payload, flags, err := l.opts.seal(rec.Data)
+	if err != nil {
+		return 0, err
+	}
 	header := l.appendHeader[:]
-	header[0] = byte(rec.Type)
+	header[0] = byte(rec.Type)&typeMask | flags
 	binary.LittleEndian.PutUint64(header[1:9], rec.TxID)
-	binary.LittleEndian.PutUint64(header[9:17], uint64(len(rec.Data)))
+	binary.LittleEndian.PutUint64(header[9:17], uint64(len(payload)))
 	sum := crc32.Update(0, ieeeTable, header[:17])
-	sum = crc32.Update(sum, ieeeTable, rec.Data)
+	sum = crc32.Update(sum, ieeeTable, payload)
 	binary.LittleEndian.PutUint32(header[17:21], sum)
-	total := 21 + len(rec.Data)
-	if err := l.writeRecord(header[:], rec.Data); err != nil {
-		return err
+	total := 21 + len(payload)
+	if err := l.writeRecord(header[:], payload); err != nil {
+		return 0, err
 	}
 	atomic.AddInt64(&l.written, int64(total))
 	if sync {
-		return syncFile(l.file)
+		if err := syncFile(l.file); err != nil {
+			return int64(total), err
+		}
 	}
-	return nil
+	return int64(total), nil
+}
+
+// Truncate resets the WAL to empty. Callers must hold the database writer
+// lock and have checkpointed every record first.
+func (l *Log) Truncate() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.file.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := l.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	atomic.StoreInt64(&l.written, 0)
+	l.replayedSize = 0
+	l.incompleteTail = false
+	return syncFile(l.file)
+}
+
+// Sync fsyncs the WAL file.
+func (l *Log) Sync() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return syncFile(l.file)
 }
 
 func syncFile(f *os.File) error {
@@ -220,7 +261,11 @@ func (l *Log) replay(fn func(Record) error, repair bool) error {
 		if got != want {
 			return errors.New("wal checksum mismatch")
 		}
-		if err := fn(Record{Type: RecordType(header[0]), TxID: binary.LittleEndian.Uint64(header[1:9]), Data: data}); err != nil {
+		plain, err := l.opts.open(data, header[0]&^typeMask)
+		if err != nil {
+			return err
+		}
+		if err := fn(Record{Type: RecordType(header[0] & typeMask), TxID: binary.LittleEndian.Uint64(header[1:9]), Data: plain}); err != nil {
 			return err
 		}
 		validOffset += int64(len(header) + len(data))

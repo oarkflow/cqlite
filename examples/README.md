@@ -11,6 +11,15 @@ go run ./examples/database_sql
 go run ./examples/concurrency
 go run ./examples/sql_features
 go run ./examples/complex_queries
+go run ./examples/modern
+go run ./examples/security
+go run ./examples/durability
+go run ./examples/cdc
+go run ./examples/vector_geo
+go run ./examples/extensibility
+go run ./examples/servers
+go run ./examples/migration
+go run ./examples/geojson_nepal   # needs network the first time
 ```
 
 All examples except `complex_queries` use private temporary databases, so they
@@ -34,6 +43,38 @@ persistent application schema and stores its demo files in
   and FTS5 full-text search.
 - **complex_queries** — see joins, aggregates, subqueries, views, indexes,
   `EXPLAIN QUERY PLAN`, struct/map row binding, and the driver in one application.
+- **modern** — a quick tour: encryption, compression, audit log, CDC, HNSW and
+  R-tree search, backup, and integrity check in one program.
+- **security** — AES-256-GCM encryption at rest with `ErrWrongKey` and
+  `Rekey`, read-only handles, `RBACAuthorizer` grants, resource limits
+  (`MaxResultRows`, `MaxSQLBytes`), and a hash-chained audit log whose
+  tampering `VerifyAuditLog` detects.
+- **durability** — checkpoints and WAL truncation, verified `Backup` /
+  `RestoreBackup`, point-in-time recovery after an accidental `DELETE`,
+  SQL dump/load, `Analyze`, `Vacuum`, and `IntegrityCheck`.
+- **cdc** — row-level insert/update/delete events with before/after images,
+  transactional delivery (rollbacks emit nothing), and drop accounting.
+- **vector_geo** — `vector_distance_*` SQL functions, the HNSW index
+  (`BuildVectorIndex`/`SearchVector`), `geo_distance_km`/`haversine_m`, the
+  R-tree (`BuildGeoIndex`/`SearchGeoNearest`), and a hybrid query.
+- **extensibility** — `RegisterFunction`, STRICT tables with UUID / DECIMAL /
+  BOOLEAN / JSONB columns, generated columns, prepared statements, upsert with
+  `RETURNING`, `QueryEach`, window functions, FTS5, and savepoints.
+- **servers** — the HTTP JSON API, native binary protocol (pipelined), and
+  PostgreSQL wire protocol on one database, each with token auth, in-process
+  on ephemeral ports. The Postgres demo uses a tiny hand-rolled client.
+- **migration** — import a real SQLite 3 file with `ImportSQLiteFile` and
+  export portable SQL. Needs the `sqlite3` CLI to generate the legacy file and
+  skips cleanly without it.
+- **geojson_nepal** — downloads Nepal's real administrative boundaries
+  (country, provinces, districts, municipalities), stores them with
+  `ImportGeoJSON`, proves a lossless `ExportGeoJSON` round trip after a
+  close/reopen, and queries them: which region contains a place, largest
+  districts by area, bounding-box windows, centroid joins and nearest
+  municipalities. It also treats every municipality as a polygon place: nearest
+  places by boundary distance (0 inside), a radius search, region intersection and
+  neighbour detection. It ends with a speed comparison of the R-tree index versus
+  SQL. Data is cached under the user cache dir after the first run.
 
 ## Basic API
 

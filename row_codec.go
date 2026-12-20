@@ -25,23 +25,7 @@ func encodeRowVersion(schema *catalog.Table, row rowVersion) ([]byte, error) {
 	if schema == nil {
 		return nil, errors.New("missing table schema")
 	}
-	var buf bytes.Buffer
-	buf.WriteString(rowCodecMagic)
-	buf.WriteByte(rowCodecVersion)
-	var fixed [28]byte
-	binary.LittleEndian.PutUint64(fixed[0:8], uint64(row.RowID))
-	binary.LittleEndian.PutUint64(fixed[8:16], row.Created)
-	binary.LittleEndian.PutUint64(fixed[16:24], row.Deleted)
-	binary.LittleEndian.PutUint32(fixed[24:28], uint32(len(schema.Columns)))
-	buf.Write(fixed[:])
-	row.ensurePositioned(schema)
-	values := row.positionedValues()
-	for i := range schema.Columns {
-		if err := encodeRowValue(&buf, values[i]); err != nil {
-			return nil, err
-		}
-	}
-	return buf.Bytes(), nil
+	return encodeRowVersionV2(schema, row)
 }
 
 func decodeRowVersion(schema *catalog.Table, data []byte) (rowVersion, error) {
@@ -56,7 +40,13 @@ func decodeRowVersionWithOptions(schema *catalog.Table, data []byte, includeValu
 	if schema == nil {
 		return rowVersion{}, errors.New("missing table schema")
 	}
+	if bytes.HasPrefix(data, []byte(rowCodecV2Magic)) {
+		return decodeRowVersionV2(schema, data, includeValues)
+	}
 	if !bytes.HasPrefix(data, []byte(rowCodecMagic)) {
+		if len(data) == 0 || data[0] != '{' {
+			return rowVersion{}, errors.New("unrecognized row codec format")
+		}
 		var row rowVersion
 		err := json.Unmarshal(data, &row)
 		return row, err
@@ -77,15 +67,17 @@ func decodeRowVersionWithOptions(schema *catalog.Table, data []byte, includeValu
 	}
 	count := int(binary.LittleEndian.Uint32(data[pos+24 : pos+28]))
 	pos += 28
-	if count != len(schema.Columns) {
-		return rowVersion{}, errors.New("row column count does not match schema")
+	if count < 0 || count > 100000 {
+		return rowVersion{}, errors.New("invalid row column count")
 	}
-	for i := range schema.Columns {
+	for i := 0; i < count; i++ {
 		value, next, err := decodeRowValue(data, pos)
 		if err != nil {
 			return rowVersion{}, err
 		}
-		row.Pos[i] = value
+		if i < len(row.Pos) {
+			row.Pos[i] = value
+		}
 		pos = next
 	}
 	if pos != len(data) {

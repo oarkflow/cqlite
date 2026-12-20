@@ -2,11 +2,15 @@ const vscode = require('vscode');
 const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const tools = require('./tools');
 
 let extensionContext;
 let activeExplorer;
 const queryDocumentDatabases = new Map();
 const databaseWorkbenchPanels = new Map();
+// Encryption passphrases live in memory for the session and in VS Code's
+// SecretStorage; they reach the bridge through the environment, never argv.
+const databasePassphrases = new Map();
 
 class SqliteExplorer {
   constructor() {
@@ -144,6 +148,10 @@ async function handleDatabaseMessage(explorer, webviewPanel, dbPath, message) {
       entry.scriptReady = true;
       if (entry.rendered) entry.markReady();
     }
+    return;
+  }
+  if (message.type === 'openTools') {
+    await vscode.commands.executeCommand('cQlite.openTools');
     return;
   }
   if (message.type === 'refresh') {
@@ -311,6 +319,20 @@ function activate(context) {
       }
     })
   );
+
+  tools.register(context, {
+    bridge,
+    ensureDatabase,
+    normalize: normalizedDbPath,
+    schema: db => bridge(['schema'], { db }),
+    refresh: db => refreshSchema(explorer, false, db),
+    open: async dbPath => {
+      await setDatabase(dbPath);
+      const schema = await refreshSchema(explorer, false, dbPath);
+      const objects = schemaObjects(schema);
+      await openDatabaseObjectPanel(explorer, dbPath, objects[0] ? objects[0].name : '');
+    }
+  });
 
   const db = currentDatabase();
   if (db) {
@@ -666,6 +688,7 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         <span class="connection-state${schema ? '' : ' disconnected'}"><i></i>${schema ? 'Connected' : 'Not connected'}</span>
         <div class="actions topbar-actions">
           <button id="refresh" class="icon-button" title="Refresh database" aria-label="Refresh database">${iconSvg('refresh')}</button>
+          <button id="openTools" class="icon-button" title="Database tools: health, backup, import/export, vector and geo search" aria-label="Open database tools">${iconSvg('settings')}</button>
           <button id="open" class="icon-button" title="Open selected object in a new tab" aria-label="Open selected object in a new tab">${iconSvg('open')}</button>
         </div>
       </header>
@@ -859,6 +882,7 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
       let inlineSqlRequest = 0;
       let inlineSqlRunning = false;
       let pageLimit = ${Number(config().get('resultLimit', 200))};
+      document.getElementById('openTools').addEventListener('click', () => vscode.postMessage({ type: 'openTools' }));
       document.getElementById('refresh').addEventListener('click', () => {
         if (isImporting) return;
         if ((pendingEdits.length || draftRow) && !confirm('Discard staged changes before refreshing this database?')) return;
@@ -2392,7 +2416,40 @@ function config() {
   return vscode.workspace.getConfiguration('cQlite');
 }
 
-function bridge(args, options) {
+async function bridge(args, options) {
+  const db = options.db;
+  const key = normalizedDbPath(db);
+  if (!databasePassphrases.has(key) && extensionContext && extensionContext.secrets) {
+    try {
+      const saved = await extensionContext.secrets.get(`cQlite.passphrase:${key}`);
+      if (saved) databasePassphrases.set(key, saved);
+    } catch (_) { /* secret storage unavailable; prompt instead */ }
+  }
+  try {
+    return await bridgeOnce(args, options);
+  } catch (err) {
+    if (err.code !== 'wrong_key') throw err;
+    const known = databasePassphrases.has(key);
+    const entered = await vscode.window.showInputBox({
+      title: `Unlock ${path.basename(db)}`,
+      prompt: known ? 'The saved passphrase was rejected. Enter the passphrase for this encrypted database.' : 'This database is encrypted. Enter its passphrase.',
+      password: true,
+      ignoreFocusOut: true
+    });
+    if (!entered) throw err;
+    databasePassphrases.set(key, entered);
+    const result = await bridgeOnce(args, options).catch(retryErr => {
+      if (retryErr.code === 'wrong_key') databasePassphrases.delete(key);
+      throw retryErr;
+    });
+    if (extensionContext && extensionContext.secrets) {
+      Promise.resolve(extensionContext.secrets.store(`cQlite.passphrase:${key}`, entered)).catch(() => {});
+    }
+    return result;
+  }
+}
+
+function bridgeOnce(args, options) {
   const cfg = config();
   const db = options.db;
   const cwd = workspaceRoot();
@@ -2416,8 +2473,22 @@ function bridge(args, options) {
   }
   const fullArgs = [...prefixArgs, '-db', db, ...flagArgs, ...commandArgs];
   return new Promise((resolve, reject) => {
-    cp.execFile(command, fullArgs, { cwd, maxBuffer: 1024 * 1024 * 16 }, (err, stdout, stderr) => {
+    const env = { ...process.env };
+    const passphrase = databasePassphrases.get(normalizedDbPath(db));
+    if (passphrase) env.CQLITE_PASSPHRASE = passphrase;
+    cp.execFile(command, fullArgs, { cwd, env, maxBuffer: 1024 * 1024 * 16 }, (err, stdout, stderr) => {
       if (err) {
+        // The bridge reports failures as JSON on stdout; surface its message
+        // and machine-readable code instead of the raw payload.
+        try {
+          const parsed = JSON.parse(stdout);
+          if (parsed && parsed.error) {
+            const failure = new Error(parsed.error);
+            if (parsed.code) failure.code = parsed.code;
+            reject(failure);
+            return;
+          }
+        } catch (_) { /* not JSON: fall through to raw output */ }
         reject(new Error((stderr || stdout || err.message).trim()));
         return;
       }

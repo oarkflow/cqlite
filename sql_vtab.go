@@ -96,8 +96,16 @@ func vtabRowContext(vt *VirtualTable, simple *ast.SimpleTable, rowid int64, valu
 // contexts and select-list projection can treat it uniformly.
 func vtabTableSchema(vt *VirtualTable, name string) *catalog.Table {
 	cols := make([]catalog.Column, 0, len(vt.Columns))
-	for _, c := range vt.Columns {
-		cols = append(cols, catalog.Column{Name: catalog.Normalize(c), Type: catalog.Text, DeclType: "TEXT"})
+	for i, c := range vt.Columns {
+		typ, decl := catalog.Text, "TEXT"
+		if strings.HasPrefix(vt.Module, "rtree") {
+			if i == 0 {
+				typ, decl = catalog.Integer, "INTEGER"
+			} else {
+				typ, decl = catalog.Real, "REAL"
+			}
+		}
+		cols = append(cols, catalog.Column{Name: catalog.Normalize(c), Type: typ, DeclType: decl})
 	}
 	return &catalog.Table{Name: name, Columns: cols}
 }

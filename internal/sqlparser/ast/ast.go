@@ -71,6 +71,17 @@ func (n *Literal) node()      {}
 func (n *Literal) exprNode()  {}
 func (n *Literal) Pos() int32 { return n.TokPos }
 
+// RowExpr is a row value: (a, b, ...). It is valid as an operand of a
+// comparison or IN, and nowhere else.
+type RowExpr struct {
+	Items  []Expr
+	TokPos int32
+}
+
+func (n *RowExpr) node()      {}
+func (n *RowExpr) exprNode()  {}
+func (n *RowExpr) Pos() int32 { return n.TokPos }
+
 // NullLit is NULL.
 type NullLit struct{ TokPos int32 }
 
@@ -82,6 +93,10 @@ func (n *NullLit) Pos() int32 { return n.TokPos }
 type Param struct {
 	Raw    []byte
 	TokPos int32
+	// Index is the 1-based ordinal of a positional "?" within its statement
+	// (textual order, so it is stable across CTEs and subqueries). It is 0
+	// for named parameters.
+	Index int32
 }
 
 func (n *Param) node()      {}
@@ -130,6 +145,7 @@ type FuncCall struct {
 	Star     bool // COUNT(*)
 	Filter   Expr
 	Over     *WindowSpec
+	OrderBy  []OrderByItem // aggregate ORDER BY (group_concat etc.)
 	TokPos   int32
 }
 
@@ -177,12 +193,49 @@ func (n *InExpr) node()      {}
 func (n *InExpr) exprNode()  {}
 func (n *InExpr) Pos() int32 { return n.TokPos }
 
-// LikeExpr is expr [NOT] LIKE pattern [ESCAPE e].
+// LikeExpr is expr [NOT] LIKE/GLOB pattern [ESCAPE e].
 type LikeExpr struct {
 	Expr, Pattern, Escape Expr
 	Not                   bool
-	TokPos                int32
+	Glob                  bool
+	// Mode selects an extended matcher (LikeRegexp ...). The zero value keeps
+	// the classic LIKE / GLOB behaviour selected by Glob.
+	Mode   LikeMode
+	TokPos int32
 }
+
+// LikeMode identifies the matcher of a LikeExpr beyond LIKE and GLOB.
+type LikeMode uint8
+
+const (
+	LikeDefault   LikeMode = iota // LIKE, or GLOB when Glob is set
+	LikeRegexp                    // REGEXP / ~  (case-sensitive RE2)
+	LikeRegexpCI                  // ~*          (case-insensitive RE2)
+	LikeILike                     // ILIKE       (case-insensitive LIKE)
+	LikeSimilarTo                 // SIMILAR TO  (SQL regular expression)
+)
+
+// CollateExpr is expr COLLATE name.
+type CollateExpr struct {
+	Expr      Expr
+	Collation string
+	TokPos    int32
+}
+
+func (n *CollateExpr) node()      {}
+func (n *CollateExpr) exprNode()  {}
+func (n *CollateExpr) Pos() int32 { return n.TokPos }
+
+// IsExpr is expr IS [NOT] [DISTINCT FROM] expr (NULL-safe equality).
+type IsExpr struct {
+	Left, Right Expr
+	Not         bool
+	TokPos      int32
+}
+
+func (n *IsExpr) node()      {}
+func (n *IsExpr) exprNode()  {}
+func (n *IsExpr) Pos() int32 { return n.TokPos }
 
 func (n *LikeExpr) node()      {}
 func (n *LikeExpr) exprNode()  {}
@@ -307,10 +360,25 @@ func (n *ValuesTable) Pos() int32    { return n.TokPos }
 type JoinTable struct {
 	Left, Right TableRef
 	Kind        JoinKind
+	Natural     bool
 	On          Expr
 	Using       []*Ident
 	TokPos      int32
 }
+
+// FuncTable is a table-valued function in FROM: name(args) [AS alias(cols)].
+type FuncTable struct {
+	Name    *QualifiedIdent
+	Args    []Expr
+	Alias   *Ident
+	Columns []*Ident
+	TokPos  int32
+}
+
+func (n *FuncTable) node()         {}
+func (n *FuncTable) tableRefNode() {}
+func (n *FuncTable) Pos() int32    { return n.TokPos }
+
 type JoinKind uint8
 
 const (
@@ -456,6 +524,7 @@ type Assignment struct {
 type UpdateStmt struct {
 	With      *WithClause
 	Tables    []TableRef
+	From      []TableRef
 	Set       []Assignment
 	Where     Expr
 	Order     []OrderByItem
@@ -489,17 +558,19 @@ func (n *DeleteStmt) Pos() int32 { return n.TokPos }
 
 // CreateTableStmt represents CREATE [TEMPORARY] TABLE.
 type CreateTableStmt struct {
-	Table       *QualifiedIdent
-	Temporary   bool
-	Unlogged    bool
-	OrReplace   bool
-	IfNotExists bool
-	Columns     []*ColumnDef
-	Constraints []*TableConstraint
-	Options     []TableOption
-	Select      *SelectStmt // CREATE TABLE ... AS SELECT
-	Like        *QualifiedIdent
-	TokPos      int32
+	Table        *QualifiedIdent
+	Temporary    bool
+	Unlogged     bool
+	OrReplace    bool
+	IfNotExists  bool
+	Columns      []*ColumnDef
+	Constraints  []*TableConstraint
+	Options      []TableOption
+	Select       *SelectStmt // CREATE TABLE ... AS SELECT
+	Like         *QualifiedIdent
+	Strict       bool
+	WithoutRowID bool
+	TokPos       int32
 }
 
 func (n *CreateTableStmt) node()      {}
@@ -519,6 +590,7 @@ type ColumnDef struct {
 	References    *ForeignKeyRef
 	Check         Expr
 	Generated     *GeneratedCol
+	Collation     string
 	Identity      bool
 	OnUpdate      Expr
 	TokPos        int32

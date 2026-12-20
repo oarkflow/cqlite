@@ -5,6 +5,7 @@ package parser
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
@@ -41,6 +42,7 @@ type Parser struct {
 	opts       ParseOptions
 	tokenCount int
 	depth      int
+	paramSeq   int32 // positional ? seen so far in the current statement
 }
 
 // ParseOptions controls guarded parsing for untrusted or production inputs.
@@ -149,6 +151,7 @@ func (p *Parser) ParseOne() (ast.Statement, error) {
 	if p.tok.Type == lexer.EOF {
 		return nil, nil
 	}
+	p.paramSeq = 0
 	stmt, err := p.parseStatement()
 	if err != nil {
 		return nil, err
@@ -181,6 +184,7 @@ func (p *Parser) ParseAll() ([]ast.Statement, error) {
 		if err := p.checkLimits(p.tok.Pos); err != nil {
 			return stmts, err
 		}
+		p.paramSeq = 0
 		stmt, err := p.parseStatement()
 		if err != nil {
 			return stmts, err
@@ -397,7 +401,7 @@ func arenaNode[T any](a *arena, v T) *T {
 
 func (p *Parser) parseStatement() (ast.Statement, error) {
 	switch p.tok.Type {
-	case lexer.SELECT:
+	case lexer.SELECT, lexer.VALUES:
 		return p.parseSelect()
 	case lexer.WITH:
 		return p.parseWithStatement()
@@ -440,7 +444,7 @@ func (p *Parser) parseWithStatement() (ast.Statement, error) {
 		return nil, err
 	}
 	switch p.tok.Type {
-	case lexer.SELECT:
+	case lexer.SELECT, lexer.VALUES:
 		stmt, err := p.parseSelect()
 		if err != nil {
 			return nil, err
@@ -551,6 +555,18 @@ func (p *Parser) parseSelect() (*ast.SelectStmt, error) {
 }
 
 func (p *Parser) parseSelectCore(pos int32) (*ast.SelectStmt, error) {
+	// A bare VALUES (...), (...) list is a select body in its own right (CTE
+	// bodies, subqueries, compound arms): SELECT * FROM (VALUES ...).
+	if p.is(lexer.VALUES) {
+		vt, err := p.parseValuesTable(false)
+		if err != nil {
+			return nil, err
+		}
+		stmt := arenaNode(&p.arena, ast.SelectStmt{TokPos: pos})
+		stmt.Columns = arenaAppend(&p.arena, stmt.Columns, ast.SelectColumn{Star: true})
+		stmt.From = arenaAppend(&p.arena, stmt.From, ast.TableRef(vt))
+		return stmt, nil
+	}
 	if err := p.eatKeyword(lexer.SELECT); err != nil {
 		return nil, err
 	}
@@ -682,6 +698,10 @@ func (p *Parser) parseWith() (*ast.WithClause, error) {
 		if err := p.eatKeyword(lexer.AS); err != nil {
 			return nil, err
 		}
+		p.tryEatKeyword(lexer.MATERIALIZED)
+		if p.tryEatKeyword(lexer.NOT) {
+			p.tryEatKeyword(lexer.MATERIALIZED)
+		}
 		if _, err := p.eat(lexer.LPAREN); err != nil {
 			return nil, err
 		}
@@ -692,6 +712,11 @@ func (p *Parser) parseWith() (*ast.WithClause, error) {
 		cte.Subq = sq
 		if _, err := p.eat(lexer.RPAREN); err != nil {
 			return nil, err
+		}
+		for _, prev := range w.CTEs {
+			if equalASCIIFold(prev.Name.Raw, string(cte.Name.Raw)) {
+				return nil, p.errorf("duplicate WITH table name: %s", cte.Name.Raw)
+			}
 		}
 		w.CTEs = arenaAppend(&p.arena, w.CTEs, cte)
 		if !p.tryEat(lexer.COMMA) {
@@ -760,6 +785,23 @@ func (p *Parser) parseTableRefs() ([]ast.TableRef, error) {
 }
 
 func (p *Parser) parseTableRef() (ast.TableRef, error) {
+	left, err := p.parseTablePrimary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		joined, err := p.parseJoin(left)
+		if err != nil {
+			return nil, err
+		}
+		if joined == left {
+			return left, nil
+		}
+		left = joined
+	}
+}
+
+func (p *Parser) parseTablePrimary() (ast.TableRef, error) {
 	var left ast.TableRef
 	var err error
 	lateral := p.tryEatKeyword(lexer.LATERAL)
@@ -808,33 +850,28 @@ func (p *Parser) parseTableRef() (ast.TableRef, error) {
 			if err != nil {
 				return nil, err
 			}
-			st := arenaNode(&p.arena, ast.SimpleTable{Name: name, Lateral: lateral})
-			st.Alias, st.Columns, _ = p.parseOptionalAlias()
-			left = st
+			if p.is(lexer.LPAREN) {
+				fc, err := p.parseFuncCall(name)
+				if err != nil {
+					return nil, err
+				}
+				ft := arenaNode(&p.arena, ast.FuncTable{Name: name, Args: fc.Args, TokPos: fc.TokPos})
+				ft.Alias, ft.Columns, _ = p.parseOptionalAlias()
+				left = ft
+			} else {
+				st := arenaNode(&p.arena, ast.SimpleTable{Name: name, Lateral: lateral})
+				st.Alias, st.Columns, _ = p.parseOptionalAlias()
+				left = st
+			}
 		}
 	}
 
-	// JOIN chains
-	for {
-		left, err = p.parseJoin(left)
-		if err != nil {
-			return nil, err
-		}
-		if _, ok := left.(*ast.JoinTable); !ok {
-			break
-		}
-		// keep chaining
-		switch p.tok.Type {
-		case lexer.INNER, lexer.LEFT, lexer.RIGHT, lexer.FULL, lexer.CROSS, lexer.NATURAL, lexer.JOIN:
-			continue
-		}
-		break
-	}
 	return left, nil
 }
 
 func (p *Parser) parseJoin(left ast.TableRef) (ast.TableRef, error) {
 	var kind ast.JoinKind
+	natural := false
 	switch p.tok.Type {
 	case lexer.INNER:
 		p.advance()
@@ -871,10 +908,32 @@ func (p *Parser) parseJoin(left ast.TableRef) (ast.TableRef, error) {
 		kind = ast.CrossJoin
 	case lexer.NATURAL:
 		p.advance()
+		natural = true
+		switch p.tok.Type {
+		case lexer.LEFT:
+			p.advance()
+			p.tryEatKeyword(lexer.OUTER)
+			kind = ast.LeftJoin
+		case lexer.RIGHT:
+			p.advance()
+			p.tryEatKeyword(lexer.OUTER)
+			kind = ast.RightJoin
+		case lexer.FULL:
+			p.advance()
+			p.tryEatKeyword(lexer.OUTER)
+			kind = ast.FullJoin
+		case lexer.INNER:
+			p.advance()
+			kind = ast.InnerJoin
+		case lexer.CROSS:
+			p.advance()
+			kind = ast.CrossJoin
+		default:
+			kind = ast.NaturalJoin
+		}
 		if err := p.eatKeyword(lexer.JOIN); err != nil {
 			return nil, err
 		}
-		kind = ast.NaturalJoin
 	case lexer.JOIN:
 		p.advance()
 		kind = ast.InnerJoin
@@ -882,11 +941,11 @@ func (p *Parser) parseJoin(left ast.TableRef) (ast.TableRef, error) {
 		return left, nil
 	}
 	pos := p.tok.Pos
-	right, err := p.parseTableRef()
+	right, err := p.parseTablePrimary()
 	if err != nil {
 		return nil, err
 	}
-	jt := arenaNode(&p.arena, ast.JoinTable{Left: left, Right: right, Kind: kind, TokPos: pos})
+	jt := arenaNode(&p.arena, ast.JoinTable{Left: left, Right: right, Kind: kind, Natural: natural, TokPos: pos})
 	if p.tryEatKeyword(lexer.ON) {
 		cond, err := p.parseExpr(0)
 		if err != nil {
@@ -1005,6 +1064,53 @@ func tokenPrec(t lexer.TokenType) (precedence, bool) {
 	return 0, false
 }
 
+// operandFollows reports whether the token after a REGEXP/ILIKE/SIMILAR word
+// can begin its right-hand side, which is what distinguishes the operator from
+// an ordinary identifier (for example a column alias called "regexp").
+func (p *Parser) operandFollows(mode ast.LikeMode) bool {
+	next := p.peekToken()
+	if mode == ast.LikeSimilarTo {
+		return next.Type == lexer.TO
+	}
+	switch next.Type {
+	case lexer.STRING, lexer.INT, lexer.FLOAT, lexer.DISTANCE, lexer.HEXLIT, lexer.IDENT, lexer.NAMEDPARAM,
+		lexer.QUESTION, lexer.LPAREN, lexer.MINUS, lexer.PLUS, lexer.TILDE, lexer.BANG, lexer.NOT, lexer.NULL_KW,
+		lexer.CASE, lexer.TRUE_KW, lexer.FALSE_KW, lexer.EXISTS, lexer.DQUOTE, lexer.BACKTICK:
+		return true
+	}
+	return false
+}
+
+// likeWordMode maps the spelling of REGEXP / ILIKE / SIMILAR to its matcher.
+func likeWordMode(raw []byte) (ast.LikeMode, bool) {
+	switch {
+	case equalASCIIFold(raw, "regexp"):
+		return ast.LikeRegexp, true
+	case equalASCIIFold(raw, "ilike"):
+		return ast.LikeILike, true
+	case equalASCIIFold(raw, "similar"):
+		return ast.LikeSimilarTo, true
+	}
+	return 0, false
+}
+
+// finishLikeLike parses "<pattern> [ESCAPE e]" for REGEXP/ILIKE/SIMILAR TO.
+func (p *Parser) finishLikeLike(left ast.Expr, pos int32, mode ast.LikeMode, not bool) (ast.Expr, error) {
+	right, err := p.parseExpr(precBitOr)
+	if err != nil {
+		return nil, err
+	}
+	like := arenaNode(&p.arena, ast.LikeExpr{Expr: left, Pattern: right, Not: not, Mode: mode, TokPos: pos})
+	if mode != ast.LikeRegexp && p.tryEatKeyword(lexer.ESCAPE) {
+		esc, err := p.parseExpr(precBitOr)
+		if err != nil {
+			return nil, err
+		}
+		like.Escape = esc
+	}
+	return like, nil
+}
+
 func (p *Parser) parseExpr(minPrec precedence) (ast.Expr, error) {
 	if err := p.enterDepth(p.tok.Pos); err != nil {
 		return nil, err
@@ -1065,25 +1171,72 @@ func (p *Parser) parseExpr(minPrec precedence) (ast.Expr, error) {
 			pos := p.tok.Pos
 			p.advance()
 			not := p.tryEatKeyword(lexer.NOT)
-			if _, err := p.eat(lexer.NULL_KW); err != nil {
+			if p.tryEatKeyword(lexer.NULL_KW) {
+				left = arenaNode(&p.arena, ast.IsNullExpr{Expr: left, Not: not, TokPos: pos})
+				continue
+			}
+			if p.tryEatKeyword(lexer.DISTINCT) {
+				if err := p.eatKeyword(lexer.FROM); err != nil {
+					return nil, err
+				}
+				// IS DISTINCT FROM is NULL-safe inequality; IS NOT DISTINCT
+				// FROM is NULL-safe equality.
+				right, err := p.parseExpr(precComparison + 1)
+				if err != nil {
+					return nil, err
+				}
+				left = arenaNode(&p.arena, ast.IsExpr{Left: left, Right: right, Not: !not, TokPos: pos})
+				continue
+			}
+			right, err := p.parseExpr(precComparison + 1)
+			if err != nil {
 				return nil, err
 			}
-			left = arenaNode(&p.arena, ast.IsNullExpr{Expr: left, Not: not, TokPos: pos})
+			left = arenaNode(&p.arena, ast.IsExpr{Left: left, Right: right, Not: not, TokPos: pos})
+			continue
+
+		case lexer.COLLATE:
+			pos := p.tok.Pos
+			p.advance()
+			name, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			left = arenaNode(&p.arena, ast.CollateExpr{Expr: left, Collation: string(name.Raw), TokPos: pos})
+			continue
+
+		case lexer.GLOB:
+			pos := p.tok.Pos
+			p.advance()
+			right, err := p.parseExpr(precBitOr)
+			if err != nil {
+				return nil, err
+			}
+			left = arenaNode(&p.arena, ast.LikeExpr{Expr: left, Pattern: right, Glob: true, TokPos: pos})
 			continue
 
 		case lexer.NOT:
 			pos := p.tok.Pos
 			switch p.peekToken().Type {
+			case lexer.GLOB:
+				p.advance()
+				p.advance()
+				right, err := p.parseExpr(precBitOr)
+				if err != nil {
+					return nil, err
+				}
+				left = arenaNode(&p.arena, ast.LikeExpr{Expr: left, Pattern: right, Not: true, Glob: true, TokPos: pos})
+				continue
 			case lexer.LIKE:
 				p.advance()
 				p.advance()
-				right, err := p.parseExpr(precMulDiv)
+				right, err := p.parseExpr(precBitOr)
 				if err != nil {
 					return nil, err
 				}
 				like := arenaNode(&p.arena, ast.LikeExpr{Expr: left, Pattern: right, Not: true, TokPos: pos})
 				if p.tryEatKeyword(lexer.ESCAPE) {
-					esc, err := p.parseExpr(precMulDiv)
+					esc, err := p.parseExpr(precBitOr)
 					if err != nil {
 						return nil, err
 					}
@@ -1091,10 +1244,26 @@ func (p *Parser) parseExpr(minPrec precedence) (ast.Expr, error) {
 				}
 				left = like
 				continue
+			case lexer.IDENT:
+				if mode, ok := likeWordMode(p.peekToken().Raw); ok {
+					p.advance()
+					p.advance()
+					if mode == ast.LikeSimilarTo {
+						if err := p.eatKeyword(lexer.TO); err != nil {
+							return nil, err
+						}
+					}
+					like, err := p.finishLikeLike(left, pos, mode, true)
+					if err != nil {
+						return nil, err
+					}
+					left = like
+					continue
+				}
 			case lexer.MATCH:
 				p.advance()
 				p.advance()
-				right, err := p.parseExpr(precMulDiv)
+				right, err := p.parseExpr(precBitOr)
 				if err != nil {
 					return nil, err
 				}
@@ -1131,13 +1300,13 @@ func (p *Parser) parseExpr(minPrec precedence) (ast.Expr, error) {
 		case lexer.LIKE:
 			pos := p.tok.Pos
 			p.advance()
-			right, err := p.parseExpr(precMulDiv)
+			right, err := p.parseExpr(precBitOr)
 			if err != nil {
 				return nil, err
 			}
 			like := arenaNode(&p.arena, ast.LikeExpr{Expr: left, Pattern: right, TokPos: pos})
 			if p.tryEatKeyword(lexer.ESCAPE) {
-				esc, err := p.parseExpr(precMulDiv)
+				esc, err := p.parseExpr(precBitOr)
 				if err != nil {
 					return nil, err
 				}
@@ -1146,12 +1315,51 @@ func (p *Parser) parseExpr(minPrec precedence) (ast.Expr, error) {
 			left = like
 			continue
 
+		case lexer.TILDE, lexer.TILDESTAR, lexer.NOTTILDE, lexer.NOTTILDESTAR:
+			// PostgreSQL regex operators: a ~ p, a ~* p, a !~ p, a !~* p.
+			pos := p.tok.Pos
+			mode, not := ast.LikeRegexp, false
+			switch p.tok.Type {
+			case lexer.TILDESTAR:
+				mode = ast.LikeRegexpCI
+			case lexer.NOTTILDE:
+				not = true
+			case lexer.NOTTILDESTAR:
+				mode, not = ast.LikeRegexpCI, true
+			}
+			p.advance()
+			right, err := p.parseExpr(precBitOr)
+			if err != nil {
+				return nil, err
+			}
+			left = arenaNode(&p.arena, ast.LikeExpr{Expr: left, Pattern: right, Not: not, Mode: mode, TokPos: pos})
+			continue
+
+		case lexer.IDENT:
+			// REGEXP, ILIKE and SIMILAR TO are matched by spelling so they stay
+			// usable as ordinary identifiers elsewhere.
+			if mode, ok := likeWordMode(p.tok.Raw); ok && p.operandFollows(mode) {
+				pos := p.tok.Pos
+				p.advance()
+				if mode == ast.LikeSimilarTo {
+					if err := p.eatKeyword(lexer.TO); err != nil {
+						return nil, err
+					}
+				}
+				like, err := p.finishLikeLike(left, pos, mode, false)
+				if err != nil {
+					return nil, err
+				}
+				left = like
+				continue
+			}
+
 		case lexer.MATCH:
 			// col MATCH 'query' is how FTS virtual tables are probed. Model it
 			// as a binary expression so the engine can dispatch on the operator.
 			pos := p.tok.Pos
 			p.advance()
-			right, err := p.parseExpr(precMulDiv)
+			right, err := p.parseExpr(precBitOr)
 			if err != nil {
 				return nil, err
 			}
@@ -1208,13 +1416,13 @@ func (p *Parser) parseInRHS(left ast.Expr, pos int32, not bool) (ast.Expr, error
 		return nil, err
 	}
 	inExpr := arenaNode(&p.arena, ast.InExpr{Expr: left, Not: not, TokPos: pos})
-	if p.is(lexer.SELECT) || p.is(lexer.WITH) {
+	if p.is(lexer.SELECT) || p.is(lexer.WITH) || p.is(lexer.VALUES) {
 		sq, err := p.parseSelect()
 		if err != nil {
 			return nil, err
 		}
 		inExpr.Subq = sq
-	} else {
+	} else if !p.is(lexer.RPAREN) { // IN () is an empty list (always false)
 		list, err := p.parseExprList()
 		if err != nil {
 			return nil, err
@@ -1253,14 +1461,26 @@ func (p *Parser) parseUnary() (ast.Expr, error) {
 			return nil, err
 		}
 		return arenaNode(&p.arena, ast.UnaryExpr{Expr: expr, Op: lexer.TILDE, TokPos: pos}), nil
-	case lexer.NOT:
+	case lexer.NOT, lexer.BANG:
+		// ! is a synonym for NOT (as in MySQL/PostgreSQL clients and C-style
+		// SQL): !flag, !(a > 1), !EXISTS (...). It binds like a unary operator.
+		op := lexer.NOT
+		isKeyword := p.tok.Type == lexer.NOT
 		pos := p.tok.Pos
 		p.advance()
-		expr, err := p.parseUnary()
+		var expr ast.Expr
+		var err error
+		if isKeyword {
+			// The NOT keyword is looser than comparison: NOT a = b is
+			// NOT (a = b), NOT x LIKE y is NOT (x LIKE y); AND/OR stay outside.
+			expr, err = p.parseExpr(precNot)
+		} else {
+			expr, err = p.parseUnary()
+		}
 		if err != nil {
 			return nil, err
 		}
-		return arenaNode(&p.arena, ast.UnaryExpr{Expr: expr, Op: lexer.NOT, TokPos: pos}), nil
+		return arenaNode(&p.arena, ast.UnaryExpr{Expr: expr, Op: op, TokPos: pos}), nil
 	case lexer.EXISTS:
 		pos := p.tok.Pos
 		p.advance()
@@ -1281,7 +1501,7 @@ func (p *Parser) parseUnary() (ast.Expr, error) {
 
 func (p *Parser) parsePrimary() (ast.Expr, error) {
 	switch p.tok.Type {
-	case lexer.INT, lexer.FLOAT, lexer.STRING, lexer.HEXLIT, lexer.BITLIT:
+	case lexer.INT, lexer.FLOAT, lexer.DISTANCE, lexer.STRING, lexer.HEXLIT, lexer.BITLIT:
 		t := p.advance()
 		return arenaNode(&p.arena, ast.Literal{Raw: t.Raw, Kind: t.Type, TokPos: t.Pos}), nil
 
@@ -1295,7 +1515,26 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 
 	case lexer.NAMEDPARAM, lexer.QUESTION:
 		t := p.advance()
-		return arenaNode(&p.arena, ast.Param{Raw: t.Raw, TokPos: t.Pos}), nil
+		prm := ast.Param{Raw: t.Raw, TokPos: t.Pos}
+		if t.Type == lexer.QUESTION {
+			// ?NNN is an explicit 1-based index (as in SQLite); a bare ? takes
+			// the next index after the largest used so far.
+			if p.tok.Type == lexer.INT && p.tok.Pos == t.Pos+1 {
+				n, err := strconv.ParseInt(string(p.tok.Raw), 10, 32)
+				if err != nil || n < 1 || n > 32766 {
+					return nil, p.errorf("bind parameter index out of range: ?%s", p.tok.Raw)
+				}
+				p.advance()
+				prm.Index = int32(n)
+				if prm.Index > p.paramSeq {
+					p.paramSeq = prm.Index
+				}
+			} else {
+				p.paramSeq++
+				prm.Index = p.paramSeq
+			}
+		}
+		return arenaNode(&p.arena, prm), nil
 
 	case lexer.STAR:
 		t := p.advance()
@@ -1313,9 +1552,24 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 			}
 			return arenaNode(&p.arena, ast.SubqueryExpr{Subq: sq, TokPos: sq.TokPos}), nil
 		}
+		lparen := p.tok.Pos
 		expr, err := p.parseExpr(0)
 		if err != nil {
 			return nil, err
+		}
+		if p.is(lexer.COMMA) { // a row value: (a, b, ...)
+			items := []ast.Expr{expr}
+			for p.tryEat(lexer.COMMA) {
+				next, err := p.parseExpr(0)
+				if err != nil {
+					return nil, err
+				}
+				items = append(items, next)
+			}
+			if _, err := p.eat(lexer.RPAREN); err != nil {
+				return nil, err
+			}
+			return arenaNode(&p.arena, ast.RowExpr{Items: items, TokPos: lparen}), nil
 		}
 		if _, err := p.eat(lexer.RPAREN); err != nil {
 			return nil, err
@@ -1373,6 +1627,18 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 	// and friends are all valid calls. Only word-shaped tokens qualify, so
 	// operators such as '+(' are unaffected.
 	if p.tok.Type != lexer.IDENT && isWordToken(p.tok.Raw) {
+		if p.peekToken().Type != lexer.LPAREN && !isReservedWord(p.tok.Type) {
+			// SQLite allows most keywords as column names: key, value,
+			// type, name, action, ... in expression position.
+			name, err := p.parseQualifiedIdent()
+			if err != nil {
+				return nil, err
+			}
+			if len(name.Parts) == 1 {
+				return name.Parts[0], nil
+			}
+			return name, nil
+		}
 		if nxt := p.peekToken(); nxt.Type == lexer.LPAREN {
 			part := arenaNode(&p.arena, ast.Ident{Raw: p.tok.Raw, Unquoted: lowerASCIIStringArena(&p.arena, p.tok.Raw), TokPos: p.tok.Pos})
 			var parts []*ast.Ident
@@ -1527,6 +1793,17 @@ func (p *Parser) parseFuncCall(name *ast.QualifiedIdent) (*ast.FuncCall, error) 
 			return nil, err
 		}
 		fc.Args = args
+		if p.is(lexer.ORDER) {
+			p.advance()
+			if err := p.eatKeyword(lexer.BY); err != nil {
+				return nil, err
+			}
+			items, err := p.parseOrderBy()
+			if err != nil {
+				return nil, err
+			}
+			fc.OrderBy = items
+		}
 	}
 	if _, err := p.eat(lexer.RPAREN); err != nil {
 		return nil, err
@@ -1996,6 +2273,9 @@ func (p *Parser) parseReplace() (*ast.InsertStmt, error) {
 func (p *Parser) parseUpdate() (*ast.UpdateStmt, error) {
 	pos := p.tok.Pos
 	p.advance()
+	if p.tryEatKeyword(lexer.OR) {
+		p.advance() // IGNORE/REPLACE/ABORT/FAIL/ROLLBACK
+	}
 	stmt := arenaNode(&p.arena, ast.UpdateStmt{TokPos: pos})
 	refs, err := p.parseTableRefs()
 	if err != nil {
@@ -2010,6 +2290,13 @@ func (p *Parser) parseUpdate() (*ast.UpdateStmt, error) {
 		return nil, err
 	}
 	stmt.Set = asgn
+	if p.tryEatKeyword(lexer.FROM) {
+		refs, err := p.parseTableRefs()
+		if err != nil {
+			return nil, err
+		}
+		stmt.From = refs
+	}
 	if p.tryEatKeyword(lexer.WHERE) {
 		w, err := p.parseExpr(0)
 		if err != nil {
@@ -2017,28 +2304,34 @@ func (p *Parser) parseUpdate() (*ast.UpdateStmt, error) {
 		}
 		stmt.Where = w
 	}
-	if p.is(lexer.ORDER) && p.peekToken().Type == lexer.BY {
-		p.advance()
-		p.advance()
-		ord, err := p.parseOrderBy()
-		if err != nil {
-			return nil, err
+	for {
+		if p.is(lexer.ORDER) && p.peekToken().Type == lexer.BY {
+			p.advance()
+			p.advance()
+			ord, err := p.parseOrderBy()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Order = ord
+			continue
 		}
-		stmt.Order = ord
-	}
-	if p.tryEatKeyword(lexer.LIMIT) {
-		lim, err := p.parseLimit()
-		if err != nil {
-			return nil, err
+		if p.tryEatKeyword(lexer.LIMIT) {
+			lim, err := p.parseLimit()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Limit = lim
+			continue
 		}
-		stmt.Limit = lim
-	}
-	if p.tryEatKeyword(lexer.RETURNING) {
-		ret, err := p.parseSelectColumns()
-		if err != nil {
-			return nil, err
+		if p.tryEatKeyword(lexer.RETURNING) {
+			ret, err := p.parseSelectColumns()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Returning = ret
+			continue
 		}
-		stmt.Returning = ret
+		break
 	}
 	return stmt, nil
 }
@@ -2239,6 +2532,29 @@ func (p *Parser) parseCreateTable(orReplace, temporary, unlogged bool) (*ast.Cre
 		}
 	}
 
+	// SQLite table options: STRICT, WITHOUT ROWID (either order, comma-sep).
+	for p.is(lexer.IDENT) || p.is(lexer.WITHOUT) {
+		word := string(p.tok.Raw)
+		if equalASCIIFold(p.tok.Raw, "strict") {
+			p.advance()
+			stmt.Strict = true
+			p.tryEat(lexer.COMMA)
+			continue
+		}
+		if equalASCIIFold(p.tok.Raw, "without") {
+			p.advance()
+			if p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "rowid") {
+				p.advance()
+				stmt.WithoutRowID = true
+				p.tryEat(lexer.COMMA)
+				continue
+			}
+			return nil, p.errorf("expected ROWID after WITHOUT")
+		}
+		_ = word
+		break
+	}
+
 	// Table options (ENGINE=..., CHARSET=..., etc.)
 	for p.is(lexer.IDENT) || p.is(lexer.ENGINE) || p.is(lexer.COMMENT_KW) || p.is(lexer.DEFAULT) {
 		if p.is(lexer.DEFAULT) {
@@ -2316,11 +2632,19 @@ func (p *Parser) parseColumnDef() (*ast.ColumnDef, error) {
 		return nil, err
 	}
 	col := arenaNode(&p.arena, ast.ColumnDef{Name: name, TokPos: name.TokPos})
-	dt, err := p.parseDataType()
-	if err != nil {
-		return nil, err
+	if p.is(lexer.COMMA) || p.is(lexer.RPAREN) || p.isConstraintStart() ||
+		p.is(lexer.NOT) || p.is(lexer.NULL_KW) || p.is(lexer.DEFAULT) ||
+		p.is(lexer.PRIMARY) || p.is(lexer.UNIQUE) || p.is(lexer.REFERENCES) ||
+		p.is(lexer.CHECK) || p.is(lexer.COLLATE) {
+		// Typeless column: BLOB affinity in SQLite.
+		col.Type = arenaNode(&p.arena, ast.DataType{Name: []byte(""), TokPos: name.TokPos})
+	} else {
+		dt, err := p.parseDataType()
+		if err != nil {
+			return nil, err
+		}
+		col.Type = dt
 	}
-	col.Type = dt
 
 	// column attributes
 	for {
@@ -2347,6 +2671,22 @@ func (p *Parser) parseColumnDef() (*ast.ColumnDef, error) {
 			p.advance()
 			p.tryEatKeyword(lexer.KEY)
 			col.PrimaryKey = true
+			// Optional ASC/DESC and ON CONFLICT clause.
+			p.tryEatKeyword(lexer.ASC)
+			p.tryEatKeyword(lexer.DESC)
+			if p.is(lexer.ON) {
+				p.advance()
+				if p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "conflict") {
+					p.advance()
+					p.advance() // ROLLBACK/ABORT/FAIL/IGNORE/REPLACE
+				} else if err := p.eatKeyword(lexer.UPDATE); err == nil {
+					expr, err := p.parseExpr(0)
+					if err != nil {
+						return nil, err
+					}
+					col.OnUpdate = expr
+				}
+			}
 		case lexer.UNIQUE:
 			p.advance()
 			p.tryEatKeyword(lexer.KEY)
@@ -2425,7 +2765,10 @@ func (p *Parser) parseColumnDef() (*ast.ColumnDef, error) {
 			// unknown attribute keyword used as ident (e.g. COLLATE, CHARACTER SET)
 			if p.is(lexer.COLLATE) {
 				p.advance()
-				p.advance() // skip collation name
+				if p.is(lexer.IDENT) || p.is(lexer.BACKTICK) || p.is(lexer.DQUOTE) {
+					col.Collation = string(p.tok.Raw)
+					p.advance()
+				}
 				continue
 			}
 			return col, nil
@@ -2437,6 +2780,45 @@ func (p *Parser) parseDataType() (*ast.DataType, error) {
 	name := p.tok.Raw
 	pos := p.tok.Pos
 	p.advance()
+	// SQLite type names are a sequence of identifiers: DOUBLE PRECISION,
+	// UNSIGNED BIG INT, VARYING CHARACTER, NATIVE CHARACTER, LONG VARCHAR,
+	// TIMESTAMP WITH TIME ZONE, INT UNSIGNED, TEXT[], ...
+	for {
+		if p.is(lexer.BACKTICK) && len(p.tok.Raw) >= 2 && p.tok.Raw[0] == '[' {
+			// Array suffix lexed as a bracket token: TEXT[] / INT[3]
+			name = append(append([]byte{}, name...), '[', ']')
+			p.advance()
+			continue
+		}
+		if p.is(lexer.LBRACKET) {
+			// Array suffix: TEXT[] / INT[3]
+			p.advance()
+			if p.is(lexer.INT) {
+				p.advance()
+			}
+			if _, err := p.eat(lexer.RBRACKET); err != nil {
+				return nil, err
+			}
+			name = append(append([]byte{}, name...), '[', ']')
+			continue
+		}
+		if !isWordToken(p.tok.Raw) || p.is(lexer.COMMA) || p.is(lexer.RPAREN) {
+			break
+		}
+		switch p.tok.Type {
+		case lexer.NOT, lexer.NULL_KW, lexer.DEFAULT, lexer.PRIMARY,
+			lexer.UNIQUE, lexer.REFERENCES, lexer.CHECK, lexer.COLLATE,
+			lexer.CONSTRAINT, lexer.AUTO_INCREMENT, lexer.COMMENT_KW:
+			goto done
+		}
+		if p.is(lexer.IDENT) && (equalASCIIFold(p.tok.Raw, "generated") ||
+			equalASCIIFold(p.tok.Raw, "stored") || equalASCIIFold(p.tok.Raw, "virtual")) {
+			goto done
+		}
+		name = append(append(append([]byte{}, name...), ' '), p.tok.Raw...)
+		p.advance()
+	}
+done:
 	dt := arenaNode(&p.arena, ast.DataType{Name: name, TokPos: pos})
 
 	if p.is(lexer.LPAREN) {
@@ -3330,7 +3712,7 @@ func (p *Parser) parseIdent() (*ast.Ident, error) {
 		return arenaNode(&p.arena, ast.Ident{Raw: t.Raw, Unquoted: unquoted, TokPos: t.Pos}), nil
 	default:
 		// Allow keywords as identifiers in column/table positions
-		if t.Type > lexer.ILLEGAL && t.Type < lexer.INT {
+		if isWordToken(t.Raw) {
 			p.advance()
 			return arenaNode(&p.arena, ast.Ident{Raw: t.Raw, Unquoted: lowerASCIIStringArena(&p.arena, t.Raw), TokPos: t.Pos}), nil
 		}
@@ -3416,6 +3798,9 @@ func unquoteIdentArena(a *arena, raw []byte) string {
 	if (raw[0] == '`' || raw[0] == '"') && raw[len(raw)-1] == raw[0] {
 		return bytesToString(raw[1 : len(raw)-1])
 	}
+	if raw[0] == '[' && raw[len(raw)-1] == ']' {
+		return bytesToString(raw[1 : len(raw)-1])
+	}
 	return lowerASCIIStringArena(a, raw)
 }
 
@@ -3478,4 +3863,20 @@ func atoiBytes(raw []byte) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+// isReservedWord reports keywords that cannot start a column reference.
+func isReservedWord(t lexer.TokenType) bool {
+	switch t {
+	case lexer.SELECT, lexer.FROM, lexer.WHERE, lexer.GROUP, lexer.ORDER,
+		lexer.LIMIT, lexer.HAVING, lexer.JOIN, lexer.ON, lexer.USING,
+		lexer.UNION, lexer.INTERSECT, lexer.EXCEPT, lexer.VALUES,
+		lexer.INTO, lexer.SET, lexer.AND, lexer.OR, lexer.NOT, lexer.IN,
+		lexer.IS, lexer.LIKE, lexer.BETWEEN, lexer.CASE, lexer.WHEN,
+		lexer.THEN, lexer.ELSE, lexer.END, lexer.AS, lexer.ASC, lexer.DESC,
+		lexer.DISTINCT, lexer.ALL, lexer.EXISTS, lexer.CAST, lexer.WINDOW,
+		lexer.OVER, lexer.FILTER, lexer.RETURNING, lexer.WITH:
+		return true
+	}
+	return false
 }

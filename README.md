@@ -1,0 +1,192 @@
+# cQlite
+
+A modern, embeddable SQL database in pure Go — a robust SQLite alternative
+with zero dependencies. No CGO, no external modules: `go get` and go.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+
+	db "github.com/oarkflow/cqlite"
+)
+
+func main() {
+	ctx := context.Background()
+	d, err := db.Open("app.cq", db.Options{}) // single file, or a directory path
+	if err != nil { panic(err) }
+	defer d.Close()
+
+	d.Exec(ctx, `CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)`)
+	d.Exec(ctx, `INSERT INTO users VALUES (1, 'Ada')`)
+	rows, _ := d.Query(ctx, `SELECT name FROM users WHERE id = ?`, int64(1))
+	row, _ := rows.Next()
+	fmt.Println(row[0]) // Ada
+}
+```
+
+Or through `database/sql`:
+
+```go
+import _ "github.com/oarkflow/cqlite/driver"
+sqlDB, _ := sql.Open("cqlite", "file:app.cq?mode=rwc&_pragma=foreign_keys(1)")
+```
+
+## SQL surface
+
+SQLite-compatible core: CTEs (recursive, MATERIALIZED), window functions,
+triggers, views, ATTACH, FTS5 with MATCH/BM25/highlight/snippet, rtree,
+JSON functions, date/time functions, upsert + RETURNING (also via
+`DB.Query`), `UPDATE ... FROM`, STRICT and WITHOUT ROWID tables,
+partial/expression/covering indexes, savepoints, generated columns,
+foreign keys, subquery/VALUES/table-valued functions in FROM
+(`json_each`, `generate_series`, `pragma_table_info`, ...), `VALUES` bodies,
+`WITH ... INSERT/UPDATE/DELETE`, recursive CTEs with `LIMIT`, and
+multi-statement scripts in `Exec`/`Query`. Correctness
+is audited against sqlite3 as an oracle (see CHANGELOG 2.2.0).
+
+Data types: any declared type name works with SQLite affinity. Extended
+types validate and canonicalize on write — BOOLEAN, UUID, JSONB,
+VECTOR(n), ARRAY/`type[]`, DATE/TIME/DATETIME/TIMESTAMP, ENUM/SET,
+INET/CIDR, POINT/GEOMETRY, DECIMAL(p,s) (exact in STRICT tables),
+SERIAL/BIGSERIAL. STRICT accepts these extended types (SQLite does not),
+and `sqlite_version()` returns the cQlite version.
+
+Modern additions:
+
+- `uuid()`, `uuid_valid()`, exact `decimal_add/sub/mul/div/cmp` (TEXT out,
+  no float error), `sha256_hex()`, `mask_email()`, `mask_phone()`
+- Vectors stored as JSON arrays: `vector_distance_cosine/l2/dot()`,
+  `vector_dims()`, `vector_norm()`, plus an HNSW index
+  (`BuildVectorIndex`/`SearchVector`, recall@10 ≈ 0.996 measured)
+- Geo: `geo_distance(lat1, lon1, lat2, lon2 [, unit])` (units: `m`, `km`,
+  `mi`/`mile`, `y`/`yd`/`yard`, `ft`, `in`, `cm`, `mm`, `nmi`; default metres),
+  distance literals `5km`, `2.5mi`, `100yd` (evaluate to metres) and quoted
+  distances comparable to it (`geo_distance(...) < '5km'`),
+  `haversine_m()`, `geo_distance_km()`, R-tree index
+  (`BuildGeoIndex`/`SearchGeoNearest`)
+- **Logic**: `NOT` and `!`, three-valued `IN`/`NOT IN`, row values
+  (`(a, b) IN (SELECT x, y ...)`), `?`, `?NNN`, `:name` parameters.
+- **Pattern matching**: `LIKE` (ASCII-insensitive, `ESCAPE`), `GLOB`,
+  `REGEXP` / `regexp()` (RE2), plus PostgreSQL-style `ILIKE`, `SIMILAR TO`,
+  `~`, `~*`, `!~`, `!~*`. All run in linear time.
+- **Polygon places**: a place can be any GeoJSON geometry.
+  `geo_distance_to(geom, lat, lon [, unit])` (0 inside), `geo_intersects`,
+  `geo_within`, and `SearchGeoJSONNearest` / `SearchGeoJSONWithin` /
+  `SearchGeoJSONIntersecting` on the in-memory index.
+- **GeoJSON**: `ImportGeoJSON` / `ExportGeoJSON` (lossless round trip),
+  strict `GEOMETRY` validation, and SQL `geo_contains(geom, lat, lon)`
+  (lat first, like the other geo functions; GeoJSON text itself is
+  `[lon, lat]`), `geo_area_km2`, `geo_centroid`, `geo_bbox`,
+  `geojson_valid`. `BuildGeoJSONIndex` / `SearchGeoJSONContaining` do R-tree +
+  point-in-polygon in microseconds. See `examples/geojson_nepal`.
+- User-defined scalar functions: `RegisterFunction(name, fn)`
+- `random()`/`randomblob()` use `crypto/rand`
+
+## Storage & durability
+
+- Directory mode (per-table/index page files + WAL) or single-file `.cq`
+  archive mode. Checkpointing writes only rows changed since the previous
+  checkpoint as delta segments (compacting to a base segment after 8),
+  records are packed many-per-page, and the WAL is truncated after each
+  checkpoint (one previous segment retained for recovery).
+- Commits write delta WAL records (changed rows only), not whole-state
+  snapshots. CRC-protected WAL, torn-tail repair, recovery from missing or
+  corrupt checkpoint files via retained WAL segments.
+- Row codec v2 with stable column IDs: adding/dropping/renaming columns
+  does not corrupt existing rows.
+- Sync policies: `SyncFull` (default), `SyncNormal`, `SyncOff`.
+  `CheckpointIntervalBytes` (default 16 MiB) bounds WAL growth.
+- Cross-process writer lock; concurrent handles refresh from WAL and
+  rebase; schema-change conflicts return `ErrConflict`.
+
+## Security & data protection
+
+- Encryption at rest: AES-256-GCM for WAL + page payloads.
+  `Options{Passphrase: "..."}` (PBKDF2-HMAC-SHA256, 600k iterations) or
+  `Options{EncryptionKey: key32}`. Wrong key → `ErrWrongKey`.
+  `DB.Rekey(nil, "new-pass")` rotates (take a backup first; rekey is not
+  crash-atomic).
+- Optional flate compression: `Options{Compression: db.CompressionFlate}`.
+- Read-only handles and read-only transactions (`ErrReadOnly` on writes).
+- Limits: `MaxSQLBytes`, `MaxParams`, `MaxResultRows`, `QueryTimeout`.
+- Authorizer hook + `RBACAuthorizer(Role{Grants: ...})` table privileges.
+- Audit log with SHA-256 hash chain: `NewFileAuditLogger`,
+  `VerifyAuditLog` detects edits/deletes/reordering.
+- Change data capture: `DB.Subscribe` / `SubscribeHandle` row events.
+- Backup/restore with SHA-256 manifest verification (`DB.Backup`,
+  `RestoreBackup`), SQL dump/load (`ExportSQL`/`ImportSQL`), WAL archiving
+  (`Options.ArchiveDir`) and point-in-time restore (`RestorePointInTime`).
+- Import a real SQLite 3 file: `DB.ImportSQLiteFile(ctx, "old.db")`
+  (pure-Go parser; source must be checkpointed).
+
+## Servers
+
+`cmd/cqlited` serves one database over three protocols, all with token
+auth and optional TLS:
+
+```sh
+CQLITE_TOKEN=secret go run ./cmd/cqlited -data app.cq -protocols binary,postgres,http
+```
+
+- **binary** (127.0.0.1:7466): native length-prefixed protocol with
+  pipelined concurrent requests; Go client in `server/binaryproto`.
+- **postgres** (127.0.0.1:5433): PostgreSQL wire subset — `psql` simple
+  query flow works.
+- **http** (127.0.0.1:8080): JSON API, `POST /query`, `POST /exec`,
+  `GET /health`, `GET /stats`, bearer-token auth.
+
+## CLI
+
+```sh
+go run ./cmd/cqlite -data app.cq
+cqlite> .tables
+cqlite> .mode json
+cqlite> SELECT * FROM users;
+cqlite> .backup backup.cqb
+cqlite> .dump dump.sql
+cqlite> .import-sqlite old.db
+cqlite> .stats
+cqlite> .integrity
+```
+
+## Maintenance
+
+`PRAGMA integrity_check / quick_check / foreign_key_check /
+wal_checkpoint`, `VACUUM`, `ANALYZE` (persisted table/index statistics),
+`REINDEX`, plus `DB.IntegrityCheck`, `DB.Vacuum`, `DB.Analyze`,
+`DB.DatabaseSize`, `DB.Stats`.
+
+## Honest limits
+
+- Storage is directory-of-page-files (or a `.cq` archive of the same), not
+  yet a single random-access B+tree file; runtime indexes are rebuilt in
+  memory on open. Large databases therefore use more RAM than SQLite.
+- Transactions are snapshot-clone based with schema-conflict detection,
+  not full MVCC version chains; writers serialize on a lock.
+- `QueryEach` streams to your callback but results are materialized
+  internally; there is no spill-to-disk sort/hash yet.
+- Vector/geo indexes are in-memory and rebuilt on demand, not persisted
+  SQL index types. No replication, branching, columnar/HTAP, or
+  row-level security yet — authorizer + RBAC grants + masking functions
+  are the current access-control layer.
+- PostgreSQL wire support is the simple-query subset (no extended
+  protocol/prepared statements over the wire). There is no MySQL wire
+  protocol; use binary/postgres/http.
+
+## Development
+
+```sh
+make test    # go vet + full test suite
+make race    # race detector on core packages
+make bench   # comparison benchmarks vs mattn/go-sqlite3 (benchmark/)
+```
+
+Requires Go 1.24+. The root module has zero dependencies; only the
+separate `benchmark/` module pulls `mattn/go-sqlite3` for comparison.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

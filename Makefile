@@ -56,9 +56,26 @@ test-extension:
 	GOPROXY=off GOCACHE="$(GOCACHE)" go test ./cmd/cqlite-vscode-bridge
 	GOPROXY=off GOCACHE="$(GOCACHE)" go build -o $(BRIDGE_BIN) ./cmd/cqlite-vscode-bridge
 	node --check vscode-extension/src/extension.js
+	node --check vscode-extension/src/tools.js
 	node -e "JSON.parse(require('fs').readFileSync('vscode-extension/package.json','utf8')); console.log('package ok')"
 	node vscode-extension/test/workbench-smoke.js
+	node vscode-extension/test/tools-smoke.js
 
 clean-extension:
 	@rm -rf "$(EXTENSION_DIR)"
 	@echo "Removed $(EXTENSION_DIR)"
+
+.PHONY: test race bench build
+test:
+	go vet ./...
+	go test ./...
+
+race:
+	go test -race . ./driver/ ./server/... ./internal/...
+
+bench:
+	cd benchmark && go test -run '^$$' -bench . -benchmem -benchtime=1s .
+
+build:
+	go build -o bin/cqlite ./cmd/cqlite
+	go build -o bin/cqlited ./cmd/cqlited
