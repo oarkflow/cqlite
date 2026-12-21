@@ -469,11 +469,20 @@ func checkAgainst(b *testing.B, ref, other engine, q question) {
 	}
 }
 
-func heapMB() float64 {
+func memorySnapshot() runtime.MemStats {
 	runtime.GC()
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	return float64(m.HeapAlloc) / 1e6
+	return m
+}
+
+func reportLoadMemory(b *testing.B, n int, engine string, before, after runtime.MemStats) {
+	b.Helper()
+	b.Logf("LOAD rows=%d engine=%s heap_change_mb=%.1f process_live_heap_mb=%.1f go_alloc_mb=%.1f go_allocs=%d",
+		n, engine, (float64(after.HeapAlloc)-float64(before.HeapAlloc))/1e6,
+		float64(after.HeapAlloc)/1e6,
+		float64(after.TotalAlloc-before.TotalAlloc)/1e6,
+		after.Mallocs-before.Mallocs)
 }
 
 // ---------- the benchmark ----------
@@ -482,20 +491,28 @@ func BenchmarkScale(b *testing.B) {
 	cqliteMax := envInt("BENCH_CQLITE_MAX", 100000)
 	for _, n := range scalesFromEnv() {
 		b.Run(fmt.Sprintf("rows=%d", n), func(b *testing.B) {
+			mem0 := memorySnapshot()
 			t0 := time.Now()
 			ref := newSQLite(b, n)
 			b.Logf("LOAD rows=%d engine=sqlite seconds=%.2f", n, time.Since(t0).Seconds())
+			mem1 := memorySnapshot()
+			reportLoadMemory(b, n, "sqlite-go-heap", mem0, mem1)
 
 			engines := []engine{ref}
+			mem0 = memorySnapshot()
 			t0 = time.Now()
-			base := heapMB()
 			samb := newSamb(b, n)
-			b.Logf("LOAD rows=%d engine=sambandha seconds=%.2f heap_mb=%.0f", n, time.Since(t0).Seconds(), heapMB()-base)
+			b.Logf("LOAD rows=%d engine=sambandha seconds=%.2f", n, time.Since(t0).Seconds())
+			mem1 = memorySnapshot()
+			reportLoadMemory(b, n, "sambandha", mem0, mem1)
 			engines = append(engines, samb)
 			if n <= cqliteMax {
+				mem0 = memorySnapshot()
 				t0 = time.Now()
 				c := newCQlite(b, n)
 				b.Logf("LOAD rows=%d engine=cqlite seconds=%.2f", n, time.Since(t0).Seconds())
+				mem1 = memorySnapshot()
+				reportLoadMemory(b, n, "cqlite", mem0, mem1)
 				engines = append(engines, c)
 			}
 

@@ -1,6 +1,8 @@
 package cqlite
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/oarkflow/cqlite/internal/catalog"
@@ -47,6 +49,73 @@ func TestRowVersionMaintainsSchemaPositionedValues(t *testing.T) {
 	row.ensureValues(schema)
 	if row.Values["name"] != "Ada" || row.Values["score"] != int64(8) {
 		t.Fatalf("rebuilt values = %#v", row.Values)
+	}
+}
+
+func TestStoredRowVersionKeepsNonUniqueIndexedRowsPositional(t *testing.T) {
+	schema := &catalog.Table{
+		Name: "items",
+		Columns: []catalog.Column{
+			{Name: "id", Type: catalog.Integer, DeclType: "INTEGER", PrimaryKey: true},
+			{Name: "name", Type: catalog.Text},
+		},
+		Indexes: []catalog.Index{{Name: "items_name_idx", Columns: []string{"name"}}},
+	}
+	row := storedRowVersion(schema, 7, map[string]any{"id": int64(7), "name": "Ada"}, 1)
+	if row.Values != nil {
+		t.Fatalf("stored row retained duplicate map: %#v", row.Values)
+	}
+	if got := row.value(schema, "name"); got != "Ada" {
+		t.Fatalf("positional name = %#v, want Ada", got)
+	}
+	data := &tableData{Rows: []rowVersion{row}}
+	data.rebuildRuntime(schema)
+	if got := data.lookupIndexPositions("items_name_idx", runtimeIndexLookupKey(schema.Indexes[0], "Ada")); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("indexed positions for Ada = %v, want [0]", got)
+	}
+	unique := *schema
+	unique.Indexes = []catalog.Index{{Name: "items_name_unique", Columns: []string{"name"}, Unique: true}}
+	if got := storedRowVersion(&unique, 8, map[string]any{"id": int64(8), "name": "Grace"}, 1); got.Values == nil {
+		t.Fatal("unique-index row must retain map for commit-time revalidation")
+	}
+}
+
+func TestPositionalIndexedRowsSurviveCheckpointAndReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compact.db")
+	db, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)`,
+		`CREATE INDEX items_name_idx ON items(name)`,
+		`INSERT INTO items VALUES (1, 'Ada'), (2, 'Grace')`,
+	} {
+		if _, err := db.Exec(context.Background(), query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query(context.Background(), `SELECT id, name FROM items WHERE name = 'Grace'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, ok := rows.Next()
+	if !ok || row[0] != int64(2) || row[1] != "Grace" {
+		t.Fatalf("reopened indexed row = %#v, %v", row, ok)
+	}
+	if _, ok := rows.Next(); ok {
+		t.Fatal("index lookup returned extra rows")
 	}
 }
 

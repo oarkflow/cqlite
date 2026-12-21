@@ -86,10 +86,13 @@ func isIdentStart(c byte) bool { return c == '_' || c >= 'a' && c <= 'z' || c >=
 func isIdentChar(c byte) bool  { return isIdentStart(c) || c >= '0' && c <= '9' }
 
 type parser struct {
-	toks   []tok
-	pos    int
-	params []any
-	pi     int
+	toks       []tok
+	pos        int
+	params     []any
+	pi         int
+	fieldArena []fieldVal
+	objArena   []objVal
+	objCount   int
 }
 
 func (p *parser) peek() tok {
@@ -298,7 +301,27 @@ func (p *parser) parseObj(kind string) (*objVal, error) {
 	if err := p.expectSym("{"); err != nil {
 		return nil, err
 	}
-	o := &objVal{Kind: kind}
+	if p.objArena == nil {
+		p.objArena = make([]objVal, 0, p.objectCount())
+	}
+	if p.objCount >= cap(p.objArena) {
+		return nil, fmt.Errorf("internal object arena capacity exceeded")
+	}
+	p.objArena = p.objArena[:p.objCount+1]
+	o := &p.objArena[p.objCount]
+	p.objCount++
+	*o = objVal{Kind: kind}
+	if p.fieldArena == nil {
+		// Reserve exactly the field pairs in this statement. Nested object
+		// slices then share one stable backing array without excess capacity.
+		p.fieldArena = make([]fieldVal, 0, p.objectFieldCapacity())
+	}
+	fieldCount := p.objectFieldCount()
+	fieldStart := len(p.fieldArena)
+	for i := 0; i < fieldCount; i++ {
+		p.fieldArena = append(p.fieldArena, fieldVal{})
+	}
+	fieldPos := fieldStart
 	if !p.sym("}") {
 		for {
 			name, err := p.ident()
@@ -312,7 +335,11 @@ func (p *parser) parseObj(kind string) (*objVal, error) {
 			if err != nil {
 				return nil, err
 			}
-			o.Fields = append(o.Fields, fieldVal{name, v})
+			if fieldPos >= len(p.fieldArena) {
+				return nil, fmt.Errorf("internal object field arena capacity exceeded")
+			}
+			p.fieldArena[fieldPos] = fieldVal{name, v}
+			fieldPos++
 			if !p.eatSym(",") {
 				break
 			}
@@ -321,10 +348,57 @@ func (p *parser) parseObj(kind string) (*objVal, error) {
 			}
 		}
 	}
+	o.Fields = p.fieldArena[fieldStart:fieldPos]
 	if err := p.expectSym("}"); err != nil {
 		return nil, err
 	}
 	return o, nil
+}
+
+func (p *parser) objectFieldCapacity() int {
+	count := 0
+	for i := 0; i+1 < len(p.toks); i++ {
+		if p.toks[i].kind == "ident" && p.toks[i+1].kind == "sym" && p.toks[i+1].val == ":" {
+			count++
+		}
+	}
+	return count
+}
+
+func (p *parser) objectCount() int {
+	count := 0
+	for _, t := range p.toks {
+		if t.kind == "sym" && t.val == "{" {
+			count++
+		}
+	}
+	return count
+}
+
+// objectFieldCount counts only fields directly inside the next object. It
+// reserves one contiguous arena span before nested objects claim their spans.
+func (p *parser) objectFieldCount() int {
+	depth := 0
+	count := 0
+	for i := p.pos; i < len(p.toks); i++ {
+		t := p.toks[i]
+		if depth == 0 && t.kind == "ident" && i+1 < len(p.toks) && p.toks[i+1].kind == "sym" && p.toks[i+1].val == ":" {
+			count++
+		}
+		if t.kind != "sym" {
+			continue
+		}
+		switch t.val {
+		case "{", "[", "(":
+			depth++
+		case "}", "]", ")":
+			if depth == 0 {
+				return count
+			}
+			depth--
+		}
+	}
+	return count
 }
 
 func (p *parser) parsePath() (pathExpr, error) {

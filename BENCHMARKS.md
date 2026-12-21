@@ -496,3 +496,159 @@ and `go test ./sambandha -run XXX -bench 'Traditional|Sambandha'`.
 | Group-by doctor SUM/COUNT | 3,889,245 ns | 2,400,186 ns | 1.62x Sambandha |
 | Multi-hop distinct drugs | 136,977 ns | 139,432 ns | tie (shared-VM noise; separate 500x runs: 87us vs 139us) |
 | Insert relationship | 319,531 ns | 56,665 ns | 5.6x Sambandha |
+
+## One-million-row load and query run — 2026-12-21
+
+Ran `BenchmarkScale` with `BENCH_SCALES=1000000 BENCH_CQLITE_MAX=1000000` and
+`-benchtime=1x` on a 13th Gen Intel Core i9-13900K host. All seven result
+comparisons passed against SQLite. This is a single run, so use it to find
+bottlenecks rather than as a stable cross-engine ranking.
+
+| Engine/workload | Time | Allocated bytes | Allocations |
+|---|---:|---:|---:|
+| cQlite load 1M rows | 2.99–3.01 s | — | — |
+| Sambandha load 1M rows | 14.97–15.13 s | +2,634 MB live heap | — |
+| cQlite joined point query, before fast aggregate change | 6.59 s | 9.14 GB | 46.4M |
+| cQlite group by doctor, before fast aggregate change | 4.95 s | 5.59 GB | 40.2M |
+| cQlite group by drug, before fast aggregate change | 5.28 s | 5.31 GB | 36.0M |
+| cQlite filtered group, before fast aggregate change | 6.60 s | 9.52 GB | 47.1M |
+| cQlite scalar sum/count/avg/min/max, before fast aggregate change | 1.27 s | 2.81 GB | 20.0M |
+| cQlite having, before fast aggregate change | 6.08 s | 7.91 GB | 41.2M |
+| cQlite multi-hop join, before fast aggregate change | 4.33 s | 7.01 GB | 51.7M |
+| cQlite scalar sum/count/avg/min/max, after fast aggregate change | 38.1 ms | 22.6 KB | 47 |
+
+The scalar-aggregate follow-up reloaded all three engines and again passed all
+seven cross-engine result checks. The scalar aggregate now scans positioned
+values directly. Generic joins and grouped queries still allocate multiple
+gigabytes at one million rows and remain major scalability blockers.
+
+### Allocation work and 2026-12-21 follow-up
+
+The latest run used the same i9-13900K host, 100k and 1M rows, and `-benchtime=1x`.
+It passed all seven result comparisons at both sizes. Load memory is Go heap and
+does not include cgo SQLite allocations. It records live heap after GC plus
+cumulative Go allocations during load.
+
+| Engine/load | Rows | Time | Process heap increase | Process live heap after load | Go allocated | Go allocations |
+|---|---:|---:|---:|---:|---:|---:|
+| SQLite | 100k | 0.68 s | 0.8 MB | 0.8 MB | 50.2 MB | 1.46M |
+| Sambandha | 100k, parser arena and hashed unique index | 1.71 s | 175.3 MB | 176.2 MB | 640.8 MB | 10.52M |
+| cQlite | 100k, positional indexed rows and argument arena | 0.33 s | 35.4 MB | 190.9 MB | 208.2 MB | 1.49M |
+| SQLite | 1M | 6.81 s | 0.8 MB | 0.8 MB | 501.0 MB | 14.60M |
+| Sambandha | 1M, before history sharing | 13.37 s | 2,615.1 MB | 2,615.9 MB | 8,723.2 MB | 158.36M |
+| Sambandha | 1M, parser arena and hashed unique index | 11.36 s | 1,713.8 MB | 1,714.6 MB | 6,480.8 MB | 105.16M |
+| cQlite | 1M, positional indexed rows and argument arena | 3.48 s | 336.5 MB | 1,858.6 MB | 4,069.2 MB | 25.55M |
+
+Recent cQlite query results (single execution, after aggregate fast paths):
+
+| Query | Rows | Time | Bytes/op | Allocs/op |
+|---|---:|---:|---:|---:|
+| Scalar sum/count/avg/min/max | 1M | 123.5 ms | 22.6 KB | 47 |
+| Group by doctor | 1M | 111.7 ms | 16.5 MB | 2,804 |
+| Group by drug with average | 1M | 38.1 ms | 43.5 KB | 469 |
+| Joined patient lookup, before in-place join merge | 1M | 5.24 s | 7.88 GB | 40.35M |
+| Joined patient lookup, after in-place join merge | 100k | 559 ms | 661 MB | 3.63M |
+| Joined patient lookup, after map capacity correction | 100k | 507 ms | 531 MB | 3.63M |
+| Joined patient lookup, after map capacity correction | 1M | 3.30 s | 5.31 GB | 36.31M |
+| Joined patient lookup, after projection pruning | 100k | 502 ms | 355 MB | 3.31M |
+| Joined patient lookup, after projection pruning | 1M | 2.92 s | 3.55 GB | 33.12M |
+| Joined patient lookup, after key-form and rowid pruning | 100k | 237–248 ms | 128 MB | 1.79M |
+| Joined patient lookup, after key-form and rowid pruning | 1M | 1.48–1.61 s | 1.28 GB | 17.91M |
+| Joined patient lookup, after key-form and rowid pruning | 2M | 2.75 s | 2.55 GB | 35.81M |
+| Joined patient lookup, with inner-join filter propagation | 100k | 64.5–69.0 ms | 12.1 MB | 200k |
+| Joined patient lookup, with inner-join filter propagation | 1M | 206 ms | 117 MB | 1.99M |
+| Joined patient lookup, with inner-join filter propagation | 2M | 370–564 ms | 234 MB | 3.97M |
+| Multi-hop join, with propagated filter and IN set | 100k | 88.2 ms | 5.8 MB | 45.7k |
+| Multi-hop join, with propagated filter and IN set | 1M | 323 ms | 58.7 MB | 454k |
+| Multi-hop join, with propagated filter and IN set | 2M | 596–832 ms | 118.7 MB | 908.6k |
+| Grouped COUNT with supported HAVING fast path | 100k | 5.3 ms | 2.2 MB | 1.86k |
+| Grouped COUNT with supported HAVING fast path | 1M | 107 ms | 16.6 MB | 3.21k |
+| Grouped COUNT with supported HAVING fast path | 2M | 85–237 ms | 33.0 MB | 4.74k |
+
+The one-candidate join merge reduced the 100k lookup from the immediately
+preceding run's 689 ms / 788 MB / 4.04M allocations to 559 ms / 661 MB / 3.63M.
+The SQL join executor still builds map-backed row contexts; the 1M generic join
+workloads remain too allocation-heavy for billion-row targets. Projection
+pruning cuts lookup allocations by about one third at both tested sizes, while
+runtime improves modestly. Only referenced bare/qualified keys are now stored
+in join row contexts, and rowid aliases are omitted unless referenced. Inner
+join equalities now propagate filters from WHERE-constrained dimensions into
+fact scans; large IN filters use prebuilt scalar key sets, and propagation
+falls back without truncating key lists above the cap. At 1M rows this cut the
+joined lookup to 117 MB / 1.99M allocations and multi-hop join to 58.7 MB /
+454k allocations. A regression test checks that a key set over the cap returns
+all 5,000 matching rows.
+Sambandha's
+history sharing cut its 1M live heap delta by 836 MB and load allocations by
+835 MB. These results are measured improvements, not evidence of billion-row
+readiness.
+
+### Two-million-row stress run — 2026-12-21
+
+Reran the complete load and seven-query correctness gate at 2M rows after the
+current cQlite and Sambandha changes. All comparisons against SQLite passed.
+SQLite loaded in 13.77 s, Sambandha in 21.42 s (3,514.5 MB live Go heap,
+13.47 GB allocated, 210.30M allocations), and cQlite in 5.81 s (672.8 MB heap
+increase, 3,717.3 MB cumulative process live heap, 8.04 GB allocated,
+51.19M allocations). cQlite's joined lookup took 540 ms and allocated 234 MB
+across 3.97M allocations; multi-hop took 832 ms and allocated 118.7 MB across
+908.6k allocations; grouped COUNT with HAVING took 127 ms and allocated 33.0 MB
+across 4.74k allocations. The run completed without an out-of-memory failure. This
+confirms scaling through 2M only; it does not establish billion-row capacity.
+
+### Remaining scale blockers
+
+The measured load heap is still too large for a billion-row target. Linear
+extrapolation from the 1M and 2M runs gives roughly 337 GB of cQlite live heap
+and 1.75 TB of Sambandha live heap per billion rows. These are estimates from
+two points, not billion-row test results.
+
+cQlite still keeps row versions and runtime index structures in Go memory;
+positional storage reduced per-row overhead but did not add partitioned or
+out-of-core query execution. Several general joins and aggregates still build
+large row-context or group maps, while fast paths cover only specific query
+shapes. Sambandha still retains a Node and field/link maps for each fact, and
+its JSON transaction payload is materialized in memory before hashing. Schema
+catalog scaling for billions of tables or columns has not been tested. These
+remain the next architectural work items before a billion-scale capacity claim
+can be made.
+
+The supported `GROUP BY ... HAVING COUNT(*) <op> constant-or-parameter` path
+also avoids constructing a row map per fact: at 1M it took 74.8 ms and
+allocated 16.6 MB / 3.21k objects, versus the prior generic path's 896 ms and
+611 MB / 9.82M allocations. Other HAVING forms still use the generic executor.
+
+Sambandha MERGE checks indexed natural-key candidates directly without a
+temporary result slice or probe map. A statement-local parser arena reuses
+nested object and field storage, unique relation keys use fixed-size hashes
+with exact collision checks, and commit hashing no longer copies the entire
+serialized record. At 100k rows, load allocations fell to 641 MB / 10.52M and
+live heap to 176 MB. At 2M rows, the current load used 13.47 GB of allocations
+and retained 3.51 GB. This is a measured reduction, but retained heap still
+rules out claiming billion-row readiness. cQlite now stores non-unique indexed
+rows positionally and copies transaction arguments into chunked storage. At
+2M this cut load allocations from 8.80 GB / 58.33M to 8.04 GB / 51.19M; its
+live heap increase rose from 623 MB to 673 MB, trading retained arena space
+for fewer allocations.
+
+Ordinary cQlite rows with no uniqueness, foreign-key or check constraint now
+retain only positional values, including rows with non-unique indexes. The
+1M cQlite heap contribution measured about 119 MB. Checkpoint/reopen and
+indexed-lookup tests pass. Validation still creates a temporary input map, so
+cumulative cQlite load allocations did not change.
+
+Sambandha history entries share field/link maps with live nodes until a later
+mutation, which detaches the live maps. Its 1M load retained 836 MB less heap
+and allocated 835 MB fewer bytes after this change. The B+ tree delete path
+removes entries and prunes empty nodes locally instead of rebuilding the full
+tree. Sambandha node creation sizes field/link maps from the node kind and only
+creates a field map when fields exist. Its warm relationship insert benchmark
+went from 16.9 KB / 177 allocs to 8.3 KB / 133 allocs per operation. The
+focused Go suites and scale correctness gates passed. A prior full-repository test run still had SQLite parity failures for
+FTS5 availability, `mod`, `%U`, Unicode case/LIKE behavior, and UNIQUE handling;
+the UNIQUE failure reproduced with the original B+ tree implementation.
+
+Reproduce the full initial run from the `benchmark` module with:
+`BENCH_SCALES=1000000 BENCH_CQLITE_MAX=1000000 go test . -run '^$' -bench 'BenchmarkScale/rows=1000000$' -benchtime=1x -timeout=60m -v`.
+To rerun only scalar aggregate timing plus the full correctness checks, use
+`-bench 'BenchmarkScale/rows=1000000/sum_all$'`.

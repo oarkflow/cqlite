@@ -140,8 +140,8 @@ func (d *DB) bindSourceIDs(u *unboundInserts, lastRowID int64) error {
 	}
 	for i, nodeID := range u.nodes {
 		if n := d.st.Nodes[nodeID]; n != nil {
+			d.touchNode(n)
 			n.Fields["__src_id"] = ids[i]
-			d.markDirty(nodeID)
 		}
 	}
 	d.idx = nil

@@ -92,13 +92,14 @@ func (k *Kind) naturalKeyFields() []string {
 
 // Node is one thing instance or one relation fact.
 type Node struct {
-	ID      int64              `json:"id"`
-	Kind    string             `json:"kind"`
-	Fields  map[string]any     `json:"fields,omitempty"`
-	Links   map[string][]int64 `json:"links,omitempty"`
-	Gen     int64              `json:"gen"`
-	Deleted bool               `json:"deleted,omitempty"`
-	pending bool
+	ID            int64              `json:"id"`
+	Kind          string             `json:"kind"`
+	Fields        map[string]any     `json:"fields,omitempty"`
+	Links         map[string][]int64 `json:"links,omitempty"`
+	Gen           int64              `json:"gen"`
+	Deleted       bool               `json:"deleted,omitempty"`
+	pending       bool
+	historyShared bool
 }
 
 type Invariant struct {
@@ -301,8 +302,10 @@ func recordPayload(stmt string, dlt *delta) []byte {
 }
 
 func recordHash(prev string, payload []byte) string {
-	h := sha256.Sum256(append([]byte(prev), payload...))
-	return hex.EncodeToString(h[:])
+	h := sha256.New()
+	_, _ = h.Write([]byte(prev))
+	_, _ = h.Write(payload)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func checkRecordIntegrity(rec *txRecord, payload []byte) error {
@@ -378,7 +381,8 @@ func (d *DB) commitLocked(stmt string) error {
 	dlt := &delta{NextID: d.st.NextID, Nodes: map[int64]*Node{}}
 	for id := range d.dirtyNodes {
 		if n, ok := d.st.Nodes[id]; ok {
-			dlt.Nodes[id] = copyNode(n)
+			dlt.Nodes[id] = snapshotNode(n)
+			n.historyShared = true
 		} else {
 			dlt.Purged = append(dlt.Purged, id)
 		}

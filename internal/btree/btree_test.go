@@ -100,6 +100,31 @@ func TestPutManyOwned(t *testing.T) {
 	}
 }
 
+func TestAppendValueGrowsWithoutChangingNeighbors(t *testing.T) {
+	tree := New()
+	tree.PutOwned([]byte("a"), []byte{1, 0, 0, 0, 10})
+	tree.PutOwned([]byte("b"), []byte{7})
+	for i := byte(11); i < 100; i++ {
+		prefix := []byte{byte(i - 10), 0, 0, 0}
+		if !tree.AppendValue([]byte("a"), prefix, []byte{i}) {
+			t.Fatalf("append %d failed", i)
+		}
+	}
+	value, ok := tree.Get([]byte("a"))
+	if !ok || len(value) != 4+90 {
+		t.Fatalf("a value length = %d, found=%v; want %d", len(value), ok, 4+90)
+	}
+	if value[0] != 89 || value[4] != 10 || value[len(value)-1] != 99 {
+		t.Fatalf("a value contents = %v ... %v", value[:5], value[len(value)-1])
+	}
+	if value, ok := tree.Get([]byte("b")); !ok || len(value) != 1 || value[0] != 7 {
+		t.Fatalf("neighbor value changed: %v found=%v", value, ok)
+	}
+	if tree.AppendValue([]byte("missing"), []byte{1}, []byte{2}) {
+		t.Fatal("append unexpectedly created a missing key")
+	}
+}
+
 func TestTreeSplitsAndScansInOrder(t *testing.T) {
 	tr := NewWithOrder(4)
 	for i := 99; i >= 0; i-- {

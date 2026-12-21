@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -17,28 +18,29 @@ type revEntry struct {
 	Role string
 }
 type index struct {
-	byType   map[string][]int64
-	nodes    map[string][]*Node   // live nodes per kind, same order as byType (read-only for callers)
-	reverse  map[int64][]revEntry // target -> referrers, sorted by From
-	field    map[string][]int64   // kind.field\x00value -> node ids sorted
-	indexed  map[int64]bool
-	unique   map[string]int64
-	cols     map[string][]any
-	link1    map[string][]int64
-	scaled   map[string][]int64
-	maxID    int64
-	stamp    []int32
-	stampGen int32
-	slot     []int32 // scratch for columnar GROUP BY: target id -> group number (0 = none); always left zeroed
-	revName  map[string]map[int64][]int64
-	revKind  map[string]*Kind
+	byType           map[string][]int64
+	nodes            map[string][]*Node   // live nodes per kind, same order as byType (read-only for callers)
+	reverse          map[int64][]revEntry // target -> referrers, sorted by From
+	field            map[string][]int64   // kind.field\x00value -> node ids sorted
+	indexed          map[int64]bool
+	unique           map[uint64]int64
+	uniqueCollisions map[uint64][]int64
+	cols             map[string][]any
+	link1            map[string][]int64
+	scaled           map[string][]int64
+	maxID            int64
+	stamp            []int32
+	stampGen         int32
+	slot             []int32 // scratch for columnar GROUP BY: target id -> group number (0 = none); always left zeroed
+	revName          map[string]map[int64][]int64
+	revKind          map[string]*Kind
 }
 
 func (d *DB) indexLocked() *index {
 	if d.idx != nil && d.idxState == d.st {
 		return d.idx
 	}
-	idx := &index{byType: map[string][]int64{}, nodes: map[string][]*Node{}, reverse: map[int64][]revEntry{}, field: map[string][]int64{}, indexed: map[int64]bool{}, unique: map[string]int64{}}
+	idx := &index{byType: map[string][]int64{}, nodes: map[string][]*Node{}, reverse: map[int64][]revEntry{}, field: map[string][]int64{}, indexed: map[int64]bool{}, unique: map[uint64]int64{}}
 	ids := make([]int64, 0, len(d.st.Nodes))
 	for id, n := range d.st.Nodes {
 		if !n.Deleted && !n.pending {
@@ -52,7 +54,7 @@ func (d *DB) indexLocked() *index {
 		idx.byType[n.Kind] = append(idx.byType[n.Kind], id)
 		idx.nodes[n.Kind] = append(idx.nodes[n.Kind], n)
 		if k := d.st.Kinds[n.Kind]; k != nil && len(k.Unique) > 0 {
-			idx.unique[uniqueKey(k, n)] = id
+			idx.addUnique(k, n, d.st.Nodes)
 		}
 		for fname, v := range n.Fields {
 			key := n.Kind + "." + fname + "\x00" + fmt.Sprint(v)
@@ -188,7 +190,7 @@ func (d *DB) addNodeToIndex(n *Node) {
 	d.idx.byType[n.Kind] = append(d.idx.byType[n.Kind], n.ID)
 	d.idx.nodes[n.Kind] = append(d.idx.nodes[n.Kind], n)
 	if k := d.st.Kinds[n.Kind]; k != nil && len(k.Unique) > 0 {
-		d.idx.unique[uniqueKey(k, n)] = n.ID
+		d.idx.addUnique(k, n, d.st.Nodes)
 	}
 	for fname, v := range n.Fields {
 		key := n.Kind + "." + fname + "\x00" + fmt.Sprint(v)
@@ -201,16 +203,122 @@ func (d *DB) addNodeToIndex(n *Node) {
 	}
 }
 
-func uniqueKey(k *Kind, n *Node) string {
-	parts := []string{k.Name}
-	for _, u := range k.Unique {
-		if f := k.field(u); f != nil && f.Link {
-			parts = append(parts, fmt.Sprint(n.Links[u]))
+const uniqueHashOffset uint64 = 14695981039346656037
+const uniqueHashPrime uint64 = 1099511628211
+
+func uniqueHashByte(hash uint64, value byte) uint64 { return (hash ^ uint64(value)) * uniqueHashPrime }
+
+func uniqueHashBytes(hash uint64, value []byte) uint64 {
+	for _, b := range value {
+		hash = uniqueHashByte(hash, b)
+	}
+	return hash
+}
+
+func uniqueHashString(hash uint64, value string) uint64 {
+	for i := 0; i < len(value); i++ {
+		hash = uniqueHashByte(hash, value[i])
+	}
+	return hash
+}
+
+func uniqueHash(k *Kind, n *Node) uint64 {
+	hash := uniqueHashString(uniqueHashOffset, k.Name)
+	hash = uniqueHashByte(hash, 0)
+	for _, name := range k.Unique {
+		f := k.field(name)
+		if f != nil && f.Link {
+			hash = uniqueHashByte(hash, '[')
+			var digits [20]byte
+			for i, id := range n.Links[name] {
+				if i != 0 {
+					hash = uniqueHashByte(hash, ' ')
+				}
+				hash = uniqueHashBytes(hash, strconv.AppendInt(digits[:0], id, 10))
+			}
+			hash = uniqueHashByte(hash, ']')
 		} else {
-			parts = append(parts, fmt.Sprint(n.Fields[u]))
+			hash = hashUniqueScalar(hash, n.Fields[name])
+		}
+		hash = uniqueHashByte(hash, 0)
+	}
+	return hash
+}
+
+func hashUniqueScalar(hash uint64, value any) uint64 {
+	switch x := value.(type) {
+	case nil:
+		return uniqueHashString(hash, "<nil>")
+	case string:
+		return uniqueHashString(hash, x)
+	case Decimal:
+		return uniqueHashString(hash, string(x))
+	case int64:
+		var digits [20]byte
+		return uniqueHashBytes(hash, strconv.AppendInt(digits[:0], x, 10))
+	case bool:
+		if x {
+			return uniqueHashByte(uniqueHashByte(uniqueHashByte(uniqueHashByte(hash, 't'), 'r'), 'u'), 'e')
+		}
+		return uniqueHashByte(uniqueHashByte(uniqueHashByte(uniqueHashByte(uniqueHashByte(hash, 'f'), 'a'), 'l'), 's'), 'e')
+	default:
+		return uniqueHashBytes(hash, []byte(fmt.Sprint(value)))
+	}
+}
+
+func uniqueValuesEqual(k *Kind, a, b *Node) bool {
+	for _, name := range k.Unique {
+		f := k.field(name)
+		if f != nil && f.Link {
+			x, y := a.Links[name], b.Links[name]
+			if len(x) != len(y) {
+				return false
+			}
+			for i := range x {
+				if x[i] != y[i] {
+					return false
+				}
+			}
+		} else if fmt.Sprint(a.Fields[name]) != fmt.Sprint(b.Fields[name]) {
+			return false
 		}
 	}
-	return strings.Join(parts, "\x00")
+	return true
+}
+
+func (idx *index) addUnique(k *Kind, n *Node, nodes map[int64]*Node) {
+	hash := uniqueHash(k, n)
+	if id, exists := idx.unique[hash]; exists {
+		if other := nodes[id]; other != nil && uniqueValuesEqual(k, other, n) {
+			return
+		}
+		for _, collisionID := range idx.uniqueCollisions[hash] {
+			if other := nodes[collisionID]; other != nil && uniqueValuesEqual(k, other, n) {
+				return
+			}
+		}
+		if idx.uniqueCollisions == nil {
+			idx.uniqueCollisions = make(map[uint64][]int64)
+		}
+		idx.uniqueCollisions[hash] = append(idx.uniqueCollisions[hash], n.ID)
+		return
+	}
+	idx.unique[hash] = n.ID
+}
+
+func (idx *index) uniqueConflict(k *Kind, n *Node, nodes map[int64]*Node) (int64, bool) {
+	hash := uniqueHash(k, n)
+	if id, exists := idx.unique[hash]; exists {
+		if other := nodes[id]; other != nil && uniqueValuesEqual(k, other, n) {
+			return id, true
+		}
+	}
+	for _, id := range idx.uniqueCollisions[hash] {
+		if other := nodes[id]; other != nil && uniqueValuesEqual(k, other, n) {
+			return id, true
+		}
+	}
+	return 0, false
 }
 
 // scaledMissing marks a scaled-column slot with no exact scaled value: the

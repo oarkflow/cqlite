@@ -7,6 +7,7 @@ import (
 
 	"github.com/oarkflow/cqlite/internal/catalog"
 	"github.com/oarkflow/cqlite/internal/sqlparser/ast"
+	"github.com/oarkflow/cqlite/internal/sqlparser/lexer"
 )
 
 // Join, subquery, VALUES and table-valued-function row sources.
@@ -118,6 +119,16 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 	prevTables := s.currentTables
 	s.currentTables = append(append([]*catalog.Table{}, lt...), rt...)
 	defer func() { s.currentTables = prevTables }()
+	var index *joinIndex
+	// When ON is exactly one plain column equality, a successful hash lookup
+	// proves the predicate. Avoid building a merged map and evaluating the same
+	// equality again for every result row.
+	exactEqui := false
+	if be, ok := r.On.(*ast.BinaryExpr); ok && be.Op == lexer.EQ {
+		_, leftOK := joinKey(be.Left)
+		_, rightOK := joinKey(be.Right)
+		exactEqui = leftOK && rightOK
+	}
 	match := func(l, right rowContext) (bool, error) {
 		for _, c := range eqCols {
 			lv, lok := l.Values[c]
@@ -131,6 +142,9 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 			}
 		}
 		if r.On != nil {
+			if exactEqui && index != nil {
+				return true, nil
+			}
 			row := mergeRows(l, right)
 			v, err := evalExprState(s, r.On, row.Values, &binder{args: s.stmtArgs, state: s})
 			if err != nil {
@@ -153,11 +167,24 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 		}
 		return row
 	}
+	mergeSingle := func(l, right rowContext) rowContext {
+		// Each left row is consumed once by this join. When there is only one
+		// indexed candidate, extend its map in place instead of cloning every
+		// qualified and unqualified value into a second map.
+		for k, v := range right.Values {
+			l.Values[k] = v
+		}
+		for _, c := range eqCols {
+			if l.Values[c] == nil {
+				l.Values[c] = right.Values[c]
+			}
+		}
+		return l
+	}
 	var out []rowContext
 	rightMatched := make([]bool, len(rr))
 	// Hash only the equality conjuncts of ON (USING / NATURAL columns are
 	// equalities too); the full predicate still decides every candidate pair.
-	var index *joinIndex
 	if len(rr) > 8 && len(lr) > 0 {
 		pairs := equiConjuncts(r.On, sampleKeys(lr), sampleKeys(rr))
 		for _, c := range eqCols {
@@ -184,7 +211,11 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 			if ok {
 				matched = true
 				rightMatched[i] = true
-				out = append(out, merge(l, right))
+				if len(cands) == 1 {
+					out = append(out, mergeSingle(l, right))
+				} else {
+					out = append(out, merge(l, right))
+				}
 			}
 		}
 		if !matched && (kind == ast.LeftJoin || kind == ast.FullJoin) {

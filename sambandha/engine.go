@@ -577,6 +577,38 @@ func (d *DB) findByField(kind, field string, val any) []*Node {
 	return out
 }
 
+// findMatchingByField tests natural-key candidates in place so MERGE and
+// uniqueness checks do not allocate a temporary result slice for every row.
+func (d *DB) findMatchingByField(kind, field string, val any, fields []string, object []fieldVal, values map[string]any, skipID int64) *Node {
+	k, err := d.kind(kind)
+	if err != nil {
+		return nil
+	}
+	idx := d.indexLocked()
+	key := k.Name + "." + field + "\x00" + fmt.Sprint(normalize(val))
+	for _, id := range idx.field[key] {
+		n := d.st.Nodes[id]
+		if n == nil || n.Deleted || n.ID == skipID {
+			continue
+		}
+		match := true
+		for _, name := range fields {
+			want, present := values[name]
+			if object != nil {
+				want, present = objectFieldValue(object, name)
+			}
+			if !present || fmt.Sprint(n.Fields[name]) != fmt.Sprint(want) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return n
+		}
+	}
+	return nil
+}
+
 // createNode validates and inserts one thing/relation from an object.
 func (d *DB) createNode(kindName string, o *objVal) (*Node, error) {
 	k, err := d.kind(kindName)
@@ -588,40 +620,67 @@ func (d *DB) createNode(kindName string, o *objVal) (*Node, error) {
 			return nil, fmt.Errorf("strict mode: MERGE auto-creation disabled")
 		}
 		if nk := k.naturalKeyFields(); len(nk) > 0 {
-			probe := &Node{Fields: map[string]any{}}
-			ok := true
-			for _, fv := range o.Fields {
-				probe.Fields[fv.Name] = fv.Val
-			}
-			for _, f := range nk {
-				if _, has := probe.Fields[f]; !has {
-					ok = false
-				}
-			}
-			if ok {
-				for _, n := range d.findByField(k.Name, nk[0], probe.Fields[nk[0]]) {
-					if keyOf(n, nk) == keyOf(probe, nk) {
-						return n, nil
-					}
+			first, hasFirst := objectFieldValue(o.Fields, nk[0])
+			if hasFirst && objectHasFields(o.Fields, nk) {
+				if n := d.findMatchingByField(k.Name, nk[0], first, nk, o.Fields, nil, 0); n != nil {
+					return n, nil
 				}
 			}
 		}
 	}
-	n := &Node{ID: d.st.NextID, Kind: k.Name, Fields: map[string]any{}, Links: map[string][]int64{}, Gen: 1, pending: true}
+	fieldCap, linkCap := 0, 0
+	for _, fv := range o.Fields {
+		if f := k.field(fv.Name); f != nil && f.Link {
+			linkCap++
+		} else {
+			fieldCap++
+		}
+	}
+	for _, f := range k.Fields {
+		if f.Default != nil && !f.Link {
+			fieldCap++
+		}
+		if f.Link {
+			linkCap++
+		}
+	}
+	n := &Node{ID: d.st.NextID, Kind: k.Name, Gen: 1, pending: true}
+	if fieldCap > 0 {
+		n.Fields = make(map[string]any, fieldCap)
+	}
+	if linkCap > 0 {
+		n.Links = make(map[string][]int64, linkCap)
+	}
 	d.st.NextID++
 	d.st.Nodes[n.ID] = n // visible for nested/self references; atomicity via snapshot
 
-	seen := map[string]bool{}
+	var seenMask uint64
+	var seenWords []uint64
+	if len(k.Fields) > 64 {
+		seenWords = make([]uint64, (len(k.Fields)+63)/64)
+	}
 	for _, fv := range o.Fields {
 		f := k.field(fv.Name)
 		if f == nil {
 			return nil, fmt.Errorf("%s has no field/role %q (valid: %s)", k.Name, fv.Name, fieldNames(k))
 		}
-		seen[f.Name] = true
+		for i, schemaField := range k.Fields {
+			if schemaField == f {
+				if i < 64 {
+					seenMask |= uint64(1) << uint(i)
+				} else {
+					seenWords[i/64] |= uint64(1) << uint(i%64)
+				}
+				break
+			}
+		}
 		if f.Link {
 			ids, err := d.resolveLink(f, fv.Val)
 			if err != nil {
 				return nil, err
+			}
+			if n.Links == nil {
+				n.Links = make(map[string][]int64, 1)
 			}
 			n.Links[f.Name] = ids
 		} else {
@@ -629,11 +688,18 @@ func (d *DB) createNode(kindName string, o *objVal) (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
+			if n.Fields == nil {
+				n.Fields = make(map[string]any, 1)
+			}
 			n.Fields[f.Name] = v
 		}
 	}
-	for _, f := range k.Fields {
-		if seen[f.Name] {
+	for i, f := range k.Fields {
+		isSeen := seenMask&(uint64(1)<<uint(i)) != 0
+		if i >= 64 {
+			isSeen = seenWords[i/64]&(uint64(1)<<uint(i%64)) != 0
+		}
+		if isSeen {
 			continue
 		}
 		if f.Default != nil && !f.Link {
@@ -664,17 +730,14 @@ func (d *DB) createNode(kindName string, o *objVal) (*Node, error) {
 	}
 	// natural key uniqueness
 	if nk := k.naturalKeyFields(); len(nk) > 0 {
-		for _, other := range d.findByField(k.Name, nk[0], n.Fields[nk[0]]) {
-			if other.ID != n.ID && keyOf(other, nk) == keyOf(n, nk) {
-				return nil, fmt.Errorf("%s with natural key %s already exists (use MERGE to reuse)", k.Name, keyOf(n, nk))
-			}
+		if other := d.findMatchingByField(k.Name, nk[0], n.Fields[nk[0]], nk, nil, n.Fields, n.ID); other != nil {
+			return nil, fmt.Errorf("%s with natural key %s already exists (use MERGE to reuse)", k.Name, keyOf(n, nk))
 		}
 	}
 	// unique over roles/fields via index key
 	if len(k.Unique) > 0 {
 		idx := d.indexLocked()
-		key := uniqueKey(k, n)
-		if otherID, exists := idx.unique[key]; exists && otherID != n.ID {
+		if otherID, exists := idx.uniqueConflict(k, n, d.st.Nodes); exists && otherID != n.ID {
 			return nil, fmt.Errorf("%s violates unique (%s): already exists", k.Name, strings.Join(k.Unique, ", "))
 		}
 	}
@@ -685,6 +748,26 @@ func (d *DB) createNode(kindName string, o *objVal) (*Node, error) {
 	d.addNodeToIndex(n)
 	d.markDirty(n.ID)
 	return n, nil
+}
+
+func objectFieldValue(fields []fieldVal, name string) (any, bool) {
+	var value any
+	found := false
+	for _, field := range fields {
+		if strings.EqualFold(field.Name, name) {
+			value, found = field.Val, true
+		}
+	}
+	return value, found
+}
+
+func objectHasFields(fields []fieldVal, names []string) bool {
+	for _, name := range names {
+		if _, ok := objectFieldValue(fields, name); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func fieldNames(k *Kind) string {

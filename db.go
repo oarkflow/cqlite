@@ -3828,7 +3828,7 @@ func (d *DB) writeIndexPages(name string, table *catalog.Table, data *tableData,
 			if row.Deleted != 0 {
 				continue
 			}
-			payload, err := encodeIndexRecord(row.RowID, indexKey(idx, row.Values))
+			payload, err := encodeIndexRecord(row.RowID, indexKeyRow(idx, table, row))
 			if err != nil {
 				_ = pg.Close()
 				return err
@@ -3964,12 +3964,20 @@ func removeOldGenerationFiles(pattern, keep string) error {
 }
 
 func indexKey(idx catalog.Index, values map[string]any) []any {
+	return indexKeyFrom(idx, func(col string) any { return values[col] })
+}
+
+func indexKeyRow(idx catalog.Index, table *catalog.Table, row rowVersion) []any {
+	return indexKeyFrom(idx, func(col string) any { return row.value(table, col) })
+}
+
+func indexKeyFrom(idx catalog.Index, value func(string) any) []any {
 	if len(idx.Columns) == 0 {
 		return nil
 	}
 	key := make([]any, 0, len(idx.Columns))
 	for _, col := range idx.Columns {
-		key = append(key, values[col])
+		key = append(key, value(col))
 	}
 	return key
 }
@@ -4006,6 +4014,8 @@ type Tx struct {
 	savepoints     []savepoint
 	ops            []logicalRecord
 	pendingInserts []pendingInsertRun
+	argChunks      [][]any
+	argUsed        int
 	closed         bool
 	readOnly       bool
 }
@@ -4102,8 +4112,28 @@ func (t *Tx) logOpWithPlan(query string, args []any, plan simpleDMLPlan, planOK 
 		return
 	}
 	t.flushPendingInsertLogs()
-	copied := append([]any(nil), args...)
+	copied := t.copyLogArgs(args)
 	t.ops = append(t.ops, logicalRecord{SQL: query, Args: copied})
+}
+
+func (t *Tx) copyLogArgs(args []any) []any {
+	if len(args) == 0 {
+		return nil
+	}
+	if len(t.argChunks) == 0 || len(t.argChunks[len(t.argChunks)-1])-t.argUsed < len(args) {
+		capacity := 8192
+		if len(args) > capacity {
+			capacity = len(args)
+		}
+		t.argChunks = append(t.argChunks, make([]any, capacity))
+		t.argUsed = 0
+	}
+	chunk := t.argChunks[len(t.argChunks)-1]
+	end := t.argUsed + len(args)
+	copied := chunk[t.argUsed:end:end]
+	copy(copied, args)
+	t.argUsed = end
+	return copied
 }
 
 func (t *Tx) pendingInsertRef(plan simpleDMLPlan, planOK bool, argCount int) (pendingInsertRun, bool) {
@@ -4111,7 +4141,7 @@ func (t *Tx) pendingInsertRef(plan simpleDMLPlan, planOK bool, argCount int) (pe
 		return pendingInsertRun{}, false
 	}
 	table, ok := t.writes.Catalog.Table(plan.table)
-	if !ok || !canFastPositionedInsert(&t.writes, table) {
+	if !ok || len(table.Indexes) > 0 || !canFastPositionedInsert(&t.writes, table) {
 		return pendingInsertRun{}, false
 	}
 	data := t.writes.Tables[table.Name]
@@ -4142,7 +4172,7 @@ func (t *Tx) flushPendingInsertLogs() {
 			row := data.Pending[i]
 			t.ops = append(t.ops, logicalRecord{
 				SQL:  insertSQLForTable(table),
-				Args: append([]any(nil), row.positionedValues()...),
+				Args: t.copyLogArgs(row.positionedValues()),
 			})
 		}
 	}

@@ -23,6 +23,7 @@ type rowVersion struct {
 
 type positionArena struct {
 	remaining []any
+	chunkCap int
 }
 
 func (a *positionArena) alloc(width int) []any {
@@ -30,9 +31,20 @@ func (a *positionArena) alloc(width int) []any {
 		return nil
 	}
 	if len(a.remaining) < width {
-		capacity := 256
-		if capacity < width {
-			capacity = width
+		capacity := a.chunkCap
+		if capacity == 0 {
+			capacity = 256
+			if capacity < width {
+				capacity = width
+			}
+			a.chunkCap = width
+			maxInt := int(^uint(0) >> 1)
+			if width <= maxInt/1024 {
+				a.chunkCap = width * 1024
+			}
+			if a.chunkCap < capacity {
+				a.chunkCap = capacity
+			}
 		}
 		a.remaining = make([]any, capacity)
 	}
@@ -92,7 +104,8 @@ type persistedState struct {
 	// plans and makes table lookup honor schema-qualified names.
 	compositeRead bool
 	// leafKeep holds filters pushed into join inputs for the SELECT being built.
-	leafKeep map[*ast.SimpleTable]*leafFilter
+	leafKeep    map[*ast.SimpleTable]*leafFilter
+	leafColumns map[*ast.SimpleTable]map[string]uint8
 
 	// outerRows is the correlated-subquery scope stack: each entry is the
 	// outer query row visible inside a subquery. Never serialized.
@@ -606,7 +619,6 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 		}
 	}
 	for i, row := range t.Rows {
-		t.Rows[i].ensureValues(schema)
 		t.Rows[i].ensurePositioned(schema)
 		row = t.Rows[i]
 		t.addRowIDPosition(row.RowID, i)
@@ -617,7 +629,7 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 			if len(idx.Columns) == 0 {
 				continue
 			}
-			t.addIndexPosition(idx, i)
+			t.addIndexPosition(schema, idx, i)
 		}
 	}
 }
@@ -715,7 +727,7 @@ func (t *tableData) addRuntime(schema *catalog.Table, pos int) {
 		if len(idx.Columns) == 0 {
 			continue
 		}
-		t.addIndexPosition(idx, pos)
+		t.addIndexPosition(schema, idx, pos)
 	}
 }
 
@@ -884,7 +896,7 @@ func (t *tableData) eachRangeRowID(start *int64, end *int64, fn func(int) bool) 
 	return true
 }
 
-func (t *tableData) addIndexPosition(idx catalog.Index, pos int) {
+func (t *tableData) addIndexPosition(schema *catalog.Table, idx catalog.Index, pos int) {
 	if pos < 0 || pos >= len(t.Rows) {
 		return
 	}
@@ -893,11 +905,26 @@ func (t *tableData) addIndexPosition(idx catalog.Index, pos int) {
 		tr = btree.New()
 		t.indexes[idx.Name] = tr
 	}
-	key := []byte(indexRuntimeKey(idx, t.Rows[pos].Values))
-	positions, _ := tr.Get(key)
-	next := decodeIndexPositions(positions)
-	next = append(next, pos)
-	tr.Put(key, encodeIndexPositions(next))
+	key := []byte(indexRuntimeKeyRow(idx, schema, t.Rows[pos]))
+	var prefix [8]byte
+	var suffix [8]byte
+	found := false
+	tr.View(key, func(positions []byte) {
+		if len(positions) < len(prefix) {
+			return
+		}
+		count := binary.LittleEndian.Uint64(positions[:8])
+		if count > uint64((len(positions)-len(prefix))/8) || count == ^uint64(0) {
+			return
+		}
+		binary.LittleEndian.PutUint64(prefix[:], count+1)
+		binary.LittleEndian.PutUint64(suffix[:], uint64(pos))
+		found = true
+	})
+	if found && tr.AppendValue(key, prefix[:], suffix[:]) {
+		return
+	}
+	tr.PutOwned(key, encodeIndexPositions([]int{pos}))
 }
 
 func (t *tableData) lookupIndexPositions(indexName, key string) []int {
@@ -957,8 +984,16 @@ func (t *tableData) eachRangeIndexPosition(indexName string, start, end []byte, 
 }
 
 func indexRuntimeKey(idx catalog.Index, values map[string]any) string {
+	return indexRuntimeKeyFrom(idx, func(col string) any { return values[col] })
+}
+
+func indexRuntimeKeyRow(idx catalog.Index, schema *catalog.Table, row rowVersion) string {
+	return indexRuntimeKeyFrom(idx, func(col string) any { return row.value(schema, col) })
+}
+
+func indexRuntimeKeyFrom(idx catalog.Index, value func(string) any) string {
 	if strings.HasPrefix(idx.Name, uniqueColumnPrefix) && len(idx.Columns) == 1 {
-		return valueEqualityKey(idx.Expression, values[idx.Columns[0]])
+		return valueEqualityKey(idx.Expression, value(idx.Columns[0]))
 	}
 	if strings.HasPrefix(idx.Name, uniqueIndexPrefix) {
 		// Expression holds one collation per column, comma separated.
@@ -969,16 +1004,16 @@ func indexRuntimeKey(idx catalog.Index, values map[string]any) string {
 			if i < len(colls) {
 				coll = colls[i]
 			}
-			parts[i] = valueEqualityKey(coll, values[c])
+			parts[i] = valueEqualityKey(coll, value(c))
 		}
 		return strings.Join(parts, "\x00")
 	}
 	if len(idx.Columns) == 1 {
-		return runtimeValueKey(values[idx.Columns[0]])
+		return runtimeValueKey(value(idx.Columns[0]))
 	}
 	key := make([]any, 0, len(idx.Columns))
 	for _, col := range idx.Columns {
-		key = append(key, values[col])
+		key = append(key, value(col))
 	}
 	return fmt.Sprintf("%#v", key)
 }
@@ -1008,10 +1043,10 @@ func runtimeValueKey(v any) string {
 }
 
 func encodeIndexPositions(positions []int) []byte {
-	out := make([]byte, 4+len(positions)*8)
-	binary.LittleEndian.PutUint32(out[0:4], uint32(len(positions)))
+	out := make([]byte, 8+len(positions)*8)
+	binary.LittleEndian.PutUint64(out[0:8], uint64(len(positions)))
 	for i, pos := range positions {
-		binary.LittleEndian.PutUint64(out[4+i*8:12+i*8], uint64(pos))
+		binary.LittleEndian.PutUint64(out[8+i*8:16+i*8], uint64(pos))
 	}
 	return out
 }
@@ -1036,30 +1071,32 @@ func decodeIntPosition(data []byte) (int, bool) {
 }
 
 func decodeIndexPositions(data []byte) []int {
-	if len(data) < 4 {
+	if len(data) < 8 {
 		return nil
 	}
-	n := int(binary.LittleEndian.Uint32(data[0:4]))
-	if n < 0 || len(data) < 4+n*8 {
+	count := binary.LittleEndian.Uint64(data[:8])
+	if count > uint64((len(data)-8)/8) {
 		return nil
 	}
+	n := int(count)
 	out := make([]int, n)
 	for i := 0; i < n; i++ {
-		out[i] = int(binary.LittleEndian.Uint64(data[4+i*8 : 12+i*8]))
+		out[i] = int(binary.LittleEndian.Uint64(data[8+i*8 : 16+i*8]))
 	}
 	return out
 }
 
 func eachEncodedIndexPosition(data []byte, fn func(int) bool) {
-	if len(data) < 4 {
+	if len(data) < 8 {
 		return
 	}
-	n := int(binary.LittleEndian.Uint32(data[0:4]))
-	if n < 0 || len(data) < 4+n*8 {
+	count := binary.LittleEndian.Uint64(data[:8])
+	if count > uint64((len(data)-8)/8) {
 		return
 	}
+	n := int(count)
 	for i := 0; i < n; i++ {
-		if !fn(int(binary.LittleEndian.Uint64(data[4+i*8 : 12+i*8]))) {
+		if !fn(int(binary.LittleEndian.Uint64(data[8+i*8 : 16+i*8]))) {
 			return
 		}
 	}

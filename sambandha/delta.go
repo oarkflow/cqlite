@@ -174,6 +174,18 @@ func copyNode(n *Node) *Node {
 	return c
 }
 
+// snapshotNode makes an independent node header for the history record while
+// sharing its immutable maps with the live node. touchNode detaches those maps
+// before any later mutation, so a committed delta remains stable without
+// retaining a second full copy of every field and link map.
+func snapshotNode(n *Node) *Node {
+	if n == nil {
+		return nil
+	}
+	return &Node{ID: n.ID, Kind: n.Kind, Fields: n.Fields, Links: n.Links,
+		Gen: n.Gen, Deleted: n.Deleted, pending: n.pending}
+}
+
 func copyValue(v any) any {
 	switch x := v.(type) {
 	case []any:
@@ -297,10 +309,21 @@ func (d *DB) markDirty(id int64) {
 // copy for statement rollback when an undo journal is active.
 func (d *DB) touchNode(n *Node) {
 	d.markDirty(n.ID)
-	if d.undo == nil {
-		return
+	if d.undo != nil {
+		if _, ok := d.undo[n.ID]; !ok {
+			d.undo[n.ID] = copyNode(n)
+		}
 	}
-	if _, ok := d.undo[n.ID]; !ok {
-		d.undo[n.ID] = copyNode(n)
+	if n.historyShared {
+		fields := make(map[string]any, len(n.Fields))
+		for k, v := range n.Fields {
+			fields[k] = copyValue(v)
+		}
+		links := make(map[string][]int64, len(n.Links))
+		for k, ids := range n.Links {
+			links[k] = append([]int64(nil), ids...)
+		}
+		n.Fields, n.Links = fields, links
+		n.historyShared = false
 	}
 }

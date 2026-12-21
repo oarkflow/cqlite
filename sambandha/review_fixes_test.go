@@ -2,6 +2,8 @@ package sambandha
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -23,6 +25,15 @@ func openFile(t *testing.T, path string, opts Options) *DB {
 		t.Fatal(err)
 	}
 	return db
+}
+
+func TestRecordHashMatchesLegacyConcatenation(t *testing.T) {
+	prev := "0123456789abcdef"
+	payload := []byte(`{"delta":{"next_id":3}}`)
+	legacy := sha256.Sum256(append([]byte(prev), payload...))
+	if got, want := recordHash(prev, payload), hex.EncodeToString(legacy[:]); got != want {
+		t.Fatalf("record hash = %s, want %s", got, want)
+	}
 }
 
 func mustExec(t *testing.T, db *DB, q string, args ...any) *Result {
@@ -860,4 +871,43 @@ func TestExecSQLSourceFailureIsCompensatedInLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopenSame(t, db, path, Options{})
+}
+
+func TestHistoryNodeMapsDetachBeforeLaterMutation(t *testing.T) {
+	db, err := Open(":memory:", Options{SyncOff: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mustExec(t, db, schema)
+	mustExec(t, db, `INSERT INTO Person { name: 'A', email: 'a@x.com' }`)
+	var id int64
+	for nodeID, node := range db.st.Nodes {
+		if node.Kind == "Person" && node.Fields["email"] == "a@x.com" {
+			id = nodeID
+			break
+		}
+	}
+	if id == 0 {
+		t.Fatal("inserted Person node not found")
+	}
+	var snapshot *Node
+	for i := len(db.history) - 1; i >= 0; i-- {
+		if n := db.history[i].Delta.Nodes[id]; n != nil {
+			snapshot = n
+			break
+		}
+	}
+	if snapshot == nil || snapshot.Fields["name"] != "A" {
+		t.Fatalf("initial history snapshot = %#v", snapshot)
+	}
+	if _, err := db.Exec(`UPDATE Person SET name = 'B' WHERE email = 'a@x.com'`); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Fields["name"] != "A" {
+		t.Fatalf("later update changed prior history snapshot: %#v", snapshot.Fields)
+	}
+	if db.st.Nodes[id].Fields["name"] != "B" {
+		t.Fatalf("live node name = %#v, want B", db.st.Nodes[id].Fields["name"])
+	}
 }

@@ -70,6 +70,37 @@ func (t *Tree) PutOwned(key, value []byte) {
 	}
 }
 
+// AppendValue appends suffix to the existing value for key, overwrites its
+// first len(prefix) bytes, and keeps the value's capacity for later appends.
+// It returns false when key is absent or the existing value is shorter than
+// prefix. Prefix and suffix are copied into the retained value buffer.
+func (t *Tree) AppendValue(key, prefix, suffix []byte) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	leaf := findLeaf(t.root, key)
+	pos, found := searchKeys(leaf.keys, key)
+	if !found || len(prefix) > len(leaf.values[pos]) {
+		return false
+	}
+	value := leaf.values[pos]
+	newLen := len(value) + len(suffix)
+	if cap(value) < newLen {
+		newCap := cap(value) * 2
+		if newCap < newLen {
+			newCap = newLen
+		}
+		grown := make([]byte, len(value), newCap)
+		copy(grown, value)
+		value = grown[:newLen]
+	} else {
+		value = value[:newLen]
+	}
+	copy(value[:len(prefix)], prefix)
+	copy(value[newLen-len(suffix):], suffix)
+	leaf.values[pos] = value
+	return true
+}
+
 // PutInt64 inserts an ordered signed integer key and integer value without
 // allocating a separate byte slice for every entry. The tree retains the
 // encoded bytes from its own arena until the tree is collected.
@@ -127,19 +158,98 @@ func (t *Tree) View(key []byte, fn func([]byte)) bool {
 func (t *Tree) Delete(key []byte) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	entries := t.entriesLocked()
-	found := false
-	t.root = newLeaf(t.order)
-	for _, entry := range entries {
-		if bytes.Equal(entry.key, key) {
-			found = true
+	leaf, pred := t.findLeafAndPredecessor(key)
+	_, found := searchKeys(leaf.keys, key)
+	if !found {
+		return false
+	}
+	t.deleteFrom(t.root, key)
+	if len(leaf.keys) == 0 && pred != nil {
+		pred.next = leaf.next
+	}
+	for !t.root.leaf && len(t.root.children) == 1 {
+		t.root = t.root.children[0]
+	}
+	return true
+}
+
+// findLeafAndPredecessor follows one root-to-leaf path. The nearest ancestor
+// with a left sibling identifies the previous leaf without walking the tree.
+func (t *Tree) findLeafAndPredecessor(key []byte) (*node, *node) {
+	type step struct {
+		n   *node
+		pos int
+	}
+	var path [64]step
+	depth := 0
+	n := t.root
+	for !n.leaf {
+		pos := childPos(n.keys, key)
+		if depth < len(path) {
+			path[depth] = step{n: n, pos: pos}
+			depth++
+		}
+		n = n.children[pos]
+	}
+	for i := depth - 1; i >= 0; i-- {
+		if path[i].pos == 0 {
 			continue
 		}
-		if res := t.insert(t.root, entry.key, entry.value); res != nil {
-			t.installRootSplit(res)
+		pred := path[i].n.children[path[i].pos-1]
+		for !pred.leaf {
+			pred = pred.children[len(pred.children)-1]
+		}
+		return n, pred
+	}
+	return n, nil
+}
+
+// deleteFrom removes key from the selected leaf and prunes empty children.
+// Non-empty nodes may be underfull; keeping their existing height avoids a
+// costly whole-tree rebalance while preserving logarithmic routing.
+func (t *Tree) deleteFrom(n *node, key []byte) bool {
+	if n.leaf {
+		pos, found := searchKeys(n.keys, key)
+		if !found {
+			return len(n.keys) == 0
+		}
+		last := len(n.keys) - 1
+		copy(n.keys[pos:], n.keys[pos+1:])
+		copy(n.values[pos:], n.values[pos+1:])
+		n.keys[last], n.values[last] = nil, nil
+		n.keys, n.values = n.keys[:last], n.values[:last]
+		return len(n.keys) == 0
+	}
+	pos := childPos(n.keys, key)
+	if t.deleteFrom(n.children[pos], key) {
+		last := len(n.children) - 1
+		copy(n.children[pos:], n.children[pos+1:])
+		n.children[last] = nil
+		n.children = n.children[:last]
+	}
+	if len(n.children) == 0 {
+		return true
+	}
+	n.keys = n.keys[:0]
+	for i := 1; i < len(n.children); i++ {
+		if min := firstKey(n.children[i]); min != nil {
+			n.keys = append(n.keys, min)
 		}
 	}
-	return found
+	return false
+}
+
+func firstKey(n *node) []byte {
+	for n != nil && !n.leaf {
+		if len(n.children) == 0 {
+			return nil
+		}
+		n = n.children[0]
+	}
+	if n == nil || len(n.keys) == 0 {
+		return nil
+	}
+	return n.keys[0]
 }
 
 func (t *Tree) Scan(start, end []byte, fn func(key, value []byte) bool) {
@@ -262,21 +372,6 @@ func (t *Tree) leftmostLeaf() *node {
 		n = n.children[0]
 	}
 	return n
-}
-
-type entry struct {
-	key   []byte
-	value []byte
-}
-
-func (t *Tree) entriesLocked() []entry {
-	var out []entry
-	for leaf := t.leftmostLeaf(); leaf != nil; leaf = leaf.next {
-		for i := range leaf.keys {
-			out = append(out, entry{key: clone(leaf.keys[i]), value: clone(leaf.values[i])})
-		}
-	}
-	return out
 }
 
 func searchKeys(keys [][]byte, key []byte) (int, bool) {

@@ -465,6 +465,9 @@ func (d *DB) applyAssign(k *Kind, n *Node, path pathExpr, val any, remove bool, 
 		if err != nil {
 			return err
 		}
+		if n.Links == nil {
+			n.Links = make(map[string][]int64, 1)
+		}
 		n.Links[f.Name] = ids
 		return nil
 	}
@@ -494,12 +497,18 @@ func (d *DB) applyAssign(k *Kind, n *Node, path pathExpr, val any, remove bool, 
 		if err != nil {
 			return err
 		}
+		if n.Fields == nil {
+			n.Fields = make(map[string]any, 1)
+		}
 		n.Fields[f.Name] = v
 		return nil
 	}
 	v, err := validateValue(k, f, val)
 	if err != nil {
 		return err
+	}
+	if n.Fields == nil {
+		n.Fields = make(map[string]any, 1)
 	}
 	n.Fields[f.Name] = v
 	return nil
@@ -1222,7 +1231,8 @@ func (d *DB) checkKindUniqueness(k *Kind, targets []*Node) error {
 		isTarget[n.ID] = true
 	}
 	natSeen := map[string]int64{}
-	uniSeen := map[string]int64{}
+	uniSeen := map[uint64]int64{}
+	uniCollisions := map[uint64][]int64{}
 	for _, n := range d.liveNodes(k.Name) {
 		if len(nk) > 0 {
 			key := keyOf(n, nk)
@@ -1232,11 +1242,23 @@ func (d *DB) checkKindUniqueness(k *Kind, targets []*Node) error {
 			natSeen[key] = n.ID
 		}
 		if len(k.Unique) > 0 {
-			key := uniqueKey(k, n)
-			if o, dup := uniSeen[key]; dup && (isTarget[n.ID] || isTarget[o]) {
-				return fmt.Errorf("%s violates unique (%s): already exists", k.Name, strings.Join(k.Unique, ", "))
+			hash := uniqueHash(k, n)
+			if o, dup := uniSeen[hash]; dup {
+				other := d.st.Nodes[o]
+				if other != nil && uniqueValuesEqual(k, n, other) && (isTarget[n.ID] || isTarget[o]) {
+					return fmt.Errorf("%s violates unique (%s): already exists", k.Name, strings.Join(k.Unique, ", "))
+				}
+				for _, collisionID := range uniCollisions[hash] {
+					if other := d.st.Nodes[collisionID]; other != nil && uniqueValuesEqual(k, n, other) && (isTarget[n.ID] || isTarget[collisionID]) {
+						return fmt.Errorf("%s violates unique (%s): already exists", k.Name, strings.Join(k.Unique, ", "))
+					}
+				}
+				if other == nil || !uniqueValuesEqual(k, n, other) {
+					uniCollisions[hash] = append(uniCollisions[hash], n.ID)
+				}
+			} else {
+				uniSeen[hash] = n.ID
 			}
-			uniSeen[key] = n.ID
 		}
 	}
 	return nil

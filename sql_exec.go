@@ -394,7 +394,7 @@ func fastInsertValues(s *persistedState, table string, args []any) (Result, bool
 	if err := validateInsertFast(s, t, data, row, rowid); err != nil {
 		return Result{}, true, err
 	}
-	data.stageRow(t, newRowVersion(t, rowid, row, s.NextTx))
+	data.stageRow(t, storedRowVersion(t, rowid, row, s.NextTx))
 	if rowid >= t.NextRowID {
 		t.NextRowID = rowid + 1
 	}
@@ -402,19 +402,56 @@ func fastInsertValues(s *persistedState, table string, args []any) (Result, bool
 }
 
 func canFastPositionedInsert(s *persistedState, t *catalog.Table) bool {
-	if s.Pragmas.ForeignKeys || len(t.ForeignKeys) > 0 || len(t.Checks) > 0 || len(t.Indexes) > 0 {
+	if s.Pragmas.ForeignKeys || len(t.ForeignKeys) > 0 || len(t.Checks) > 0 {
 		return false
 	}
 	ipk := integerPrimaryKeyColumn(t)
 	for _, col := range t.Columns {
-		if col.Check != "" || col.References != nil {
+		if col.Check != "" || col.References != nil || col.Generated != "" {
 			return false
 		}
 		if (col.PrimaryKey || col.Unique) && col.Name != ipk {
 			return false
 		}
 	}
+	for _, idx := range t.Indexes {
+		if idx.Unique {
+			return false
+		}
+	}
 	return ipk != ""
+}
+
+// canStorePositionally reports whether a validated row can be retained in its
+// positional form without a row map. Constraints still use the input map while
+// validating; tables with commit-time uniqueness or foreign-key checks keep the
+// map because transaction revalidation needs it.
+func canStorePositionally(t *catalog.Table) bool {
+	if t == nil || t.WithoutRowID || len(t.ForeignKeys) > 0 || len(t.Checks) > 0 {
+		return false
+	}
+	ipk := integerPrimaryKeyColumn(t)
+	if len(t.PrimaryKeyColumns) > 0 && (len(t.PrimaryKeyColumns) != 1 || t.PrimaryKeyColumns[0] != ipk) {
+		return false
+	}
+	for _, col := range t.Columns {
+		if (col.Unique || col.PrimaryKey) && col.Name != ipk || col.Check != "" || col.References != nil {
+			return false
+		}
+	}
+	for _, idx := range t.Indexes {
+		if idx.Unique {
+			return false
+		}
+	}
+	return true
+}
+
+func storedRowVersion(t *catalog.Table, rowid int64, values map[string]any, created uint64) rowVersion {
+	if canStorePositionally(t) {
+		return newPositionedRowVersion(rowid, valuesToPositioned(t, values), created)
+	}
+	return newRowVersion(t, rowid, values, created)
 }
 
 func fastInsertPositioned(s *persistedState, t *catalog.Table, data *tableData, args []any) (Result, bool, error) {
@@ -460,7 +497,15 @@ func fastInsertPositioned(s *persistedState, t *catalog.Table, data *tableData, 
 
 func validateIntegerPrimaryKeyFast(t *catalog.Table, data *tableData, rowid int64, pkName string) error {
 	if data.rowids == nil {
-		data.rebuildRuntime(t)
+		if !data.deferRuntime {
+			data.rebuildRuntime(t)
+		} else {
+			for _, row := range data.Rows {
+				if row.RowID == rowid && row.Deleted == 0 {
+					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, pkName)
+				}
+			}
+		}
 	}
 	if pos, ok := data.lookupRowID(rowid); ok && pos >= 0 && pos < len(data.Rows) && data.Rows[pos].Deleted == 0 {
 		return fmt.Errorf("unique constraint failed: %s.%s", t.Name, pkName)
@@ -697,7 +742,7 @@ func fastInsertDML(s *persistedState, st *ast.InsertStmt, args []any) (Result, b
 	if err := validateInsertFast(s, t, data, row, rowid); err != nil {
 		return Result{}, true, err
 	}
-	data.stageRow(t, newRowVersion(t, rowid, row, s.NextTx))
+	data.stageRow(t, storedRowVersion(t, rowid, row, s.NextTx))
 	if rowid >= t.NextRowID {
 		t.NextRowID = rowid + 1
 	}
@@ -2046,7 +2091,7 @@ func execCreateTableAsSelect(s *persistedState, st *ast.CreateTableStmt, rawSQL 
 			}
 		}
 		rowid := t.NextRowID
-		data.Rows = append(data.Rows, newRowVersion(t, rowid, row, s.NextTx))
+		data.Rows = append(data.Rows, storedRowVersion(t, rowid, row, s.NextTx))
 		t.NextRowID++
 	}
 	data.rebuildRuntime(t)
@@ -2658,8 +2703,11 @@ func execAlterTable(s *persistedState, st *ast.AlterTableStmt) (Result, error) {
 			t.Columns = append(t.Columns, col)
 			for i := range s.Tables[t.Name].Rows {
 				s.Tables[t.Name].copyRow(i)
-				s.Tables[t.Name].Rows[i].Values[col.Name] = col.Default
-				s.Tables[t.Name].Rows[i].syncPositioned(t)
+				row := &s.Tables[t.Name].Rows[i]
+				if row.Values != nil {
+					row.Values[col.Name] = col.Default
+				}
+				row.Pos = append(row.Pos, col.Default)
 			}
 		case *ast.AlterColumnCmd:
 			colName := catalog.Normalize(c.Name.Unquoted)
@@ -2702,11 +2750,12 @@ func execAlterTable(s *persistedState, st *ast.AlterTableStmt) (Result, error) {
 						for ri := range data.Rows {
 							data.copyRow(ri)
 							row := &data.Rows[ri]
-							if v, exists := row.Values[colName]; exists {
-								delete(row.Values, colName)
-								row.Values[newCol] = v
+							if row.Values != nil {
+								if v, exists := row.Values[colName]; exists {
+									delete(row.Values, colName)
+									row.Values[newCol] = v
+								}
 							}
-							row.syncPositioned(t)
 						}
 					}
 				}
@@ -2762,8 +2811,13 @@ func execAlterTable(s *persistedState, st *ast.AlterTableStmt) (Result, error) {
 			}
 			for i := range s.Tables[t.Name].Rows {
 				s.Tables[t.Name].copyRow(i)
-				delete(s.Tables[t.Name].Rows[i].Values, name)
-				s.Tables[t.Name].Rows[i].syncPositioned(t)
+				row := &s.Tables[t.Name].Rows[i]
+				if row.Values != nil {
+					delete(row.Values, name)
+				}
+				if idx < len(row.Pos) {
+					row.Pos = append(row.Pos[:idx], row.Pos[idx+1:]...)
+				}
 			}
 		default:
 			return Result{}, fmt.Errorf("unsupported ALTER TABLE command: %T", cmd)
@@ -3102,7 +3156,7 @@ func execInsert(s *persistedState, st *ast.InsertStmt, args []any) (Result, erro
 				return false, 0, err
 			}
 		}
-		data.Rows = append(data.Rows, newRowVersion(t, rowid, row, s.NextTx))
+		data.Rows = append(data.Rows, storedRowVersion(t, rowid, row, s.NextTx))
 		if rowid >= t.NextRowID {
 			t.NextRowID = rowid + 1
 		}
@@ -3698,7 +3752,7 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 			// rebuild after the statement refreshes everything.
 			for _, idx := range runtimeIndexes(t) {
 				if len(idx.Columns) > 0 && indexRuntimeKey(idx, oldValues) != indexRuntimeKey(idx, next) {
-					data.addIndexPosition(idx, i)
+					data.addIndexPosition(t, idx, i)
 				}
 			}
 		}
@@ -3877,7 +3931,10 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 }
 
 func rowValuesWithRowID(table *catalog.Table, row *rowVersion) map[string]any {
-	values := cloneValues(row.Values)
+	values := cloneValues(rowValuesOf(table, *row))
+	if values == nil {
+		values = make(map[string]any, 6)
+	}
 	for _, name := range []string{"rowid", "_rowid_", "oid"} {
 		if _, exists := values[name]; !exists {
 			values[name] = row.RowID
@@ -4072,6 +4129,9 @@ func execSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error
 	// A CTE shadows any physical table of the same name, so the catalog-driven
 	// fast paths must not run while a WITH scope is active.
 	if len(s.ctes) == 0 && len(s.outerRows) == 0 {
+		if rows, ok, err := fastScalarAggregateSelect(s, st, args); ok || err != nil {
+			return rows, err
+		}
 		if rows, ok, err := fastJoinAggregateSelect(s, st, args); ok || err != nil {
 			return rows, err
 		}
@@ -4082,8 +4142,174 @@ func execSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error
 	return execSelectGeneric(s, st, args)
 }
 
+// fastScalarAggregateSelect scans positioned row values directly for common
+// scalar aggregates. The generic executor builds a map-backed row context for
+// every input row, which makes even a one-row aggregate allocate in proportion
+// to the entire table.
+func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, bool, error) {
+	if st == nil || len(st.From) != 1 || len(st.GroupBy) != 0 || st.Having != nil || st.OrderBy != nil || st.Limit != nil || st.SetOp != nil || st.Distinct || hasWindowSelect(st) {
+		return nil, false, nil
+	}
+	ref, ok := st.From[0].(*ast.SimpleTable)
+	if !ok {
+		return nil, false, nil
+	}
+	name := qname(ref.Name)
+	if isSchemaTableName(name) {
+		return nil, false, nil
+	}
+	if _, isVT := hasVirtualTables(s, name); isVT {
+		return nil, false, nil
+	}
+	schema := s.Catalog.Tables[catalog.Normalize(name)]
+	data := s.Tables[catalog.Normalize(name)]
+	if schema == nil || data == nil {
+		return nil, false, nil
+	}
+	predicate, supported, err := fastPredicate(schema, st.Where, &binder{args: args, state: s})
+	if err != nil || !supported {
+		return nil, supported, err
+	}
+	type aggSpec struct {
+		name      string
+		kind      string
+		pos       int
+		collation string
+		star      bool
+		seen      bool
+		count     int64
+		allInt    bool
+		intSum    int64
+		floatSum  float64
+		value     any
+	}
+	specs := make([]aggSpec, len(st.Columns))
+	cols := make([]string, len(st.Columns))
+	for i, column := range st.Columns {
+		fn, ok := column.Expr.(*ast.FuncCall)
+		if !ok || fn.Distinct || fn.Filter != nil || fn.Over != nil || len(fn.OrderBy) != 0 {
+			return nil, false, nil
+		}
+		kind := funcCallName(fn)
+		if kind != "count" && kind != "sum" && kind != "total" && kind != "avg" && kind != "min" && kind != "max" {
+			return nil, false, nil
+		}
+		sp := aggSpec{kind: kind, pos: -1, star: fn.Star}
+		if kind == "count" && fn.Star {
+			// COUNT(*) has no argument to read.
+		} else {
+			if len(fn.Args) != 1 {
+				return nil, false, nil
+			}
+			argName := exprColumnName(fn.Args[0])
+			if argName == "" {
+				return nil, false, nil
+			}
+			col, pos, found := schema.Column(argName)
+			ok = found
+			sp.pos = pos
+			if !ok {
+				return nil, false, nil
+			}
+			sp.collation = strings.ToUpper(col.Collation)
+		}
+		if column.Alias != nil {
+			cols[i] = column.Alias.Unquoted
+		} else {
+			cols[i] = "expr"
+		}
+		specs[i] = sp
+	}
+	for _, row := range data.Rows {
+		if row.Deleted != 0 || !predicate(row) {
+			continue
+		}
+		for i := range specs {
+			sp := &specs[i]
+			if sp.kind == "count" && sp.star {
+				sp.count++
+				continue
+			}
+			v, exists := row.positionalAt(sp.pos)
+			if !exists {
+				if sp.pos >= 0 && sp.pos < len(schema.Columns) {
+					v = row.Values[schema.Columns[sp.pos].Name]
+				} else {
+					return nil, false, nil
+				}
+			}
+			if v == nil {
+				continue
+			}
+			if sp.kind == "count" {
+				sp.count++
+				continue
+			}
+			if sp.kind == "min" || sp.kind == "max" {
+				if !sp.seen {
+					sp.value, sp.seen = v, true
+					continue
+				}
+				cmp, comparable := compareValues(v, sp.value, sp.collation)
+				if !comparable {
+					continue
+				}
+				if sp.kind == "min" && cmp < 0 || sp.kind == "max" && cmp > 0 {
+					sp.value = v
+				}
+				continue
+			}
+			if integer, integerOK := aggregateIntegerValue(v); integerOK {
+				if !sp.seen {
+					sp.allInt = true
+				}
+				sp.count++
+				if sp.allInt && sp.kind == "sum" {
+					if integer > 0 && sp.intSum > math.MaxInt64-integer || integer < 0 && sp.intSum < math.MinInt64-integer {
+						return nil, true, errors.New("integer overflow")
+					}
+					sp.intSum += integer
+				}
+				sp.floatSum += float64(integer)
+				sp.seen = true
+			} else if number, numberOK := sumFloatValue(v); numberOK {
+				sp.allInt = false
+				sp.count++
+				sp.floatSum += number
+				sp.seen = true
+			}
+		}
+	}
+	out := make([]any, len(specs))
+	for i, sp := range specs {
+		switch sp.kind {
+		case "count":
+			out[i] = sp.count
+		case "sum":
+			if sp.seen {
+				if sp.allInt {
+					out[i] = sp.intSum
+				} else {
+					out[i] = sp.floatSum
+				}
+			}
+		case "total":
+			out[i] = sp.floatSum
+		case "avg":
+			if sp.count > 0 {
+				out[i] = sp.floatSum / float64(sp.count)
+			}
+		case "min", "max":
+			if sp.seen {
+				out[i] = sp.value
+			}
+		}
+	}
+	return isql.NewRows(cols, [][]any{out}), true, nil
+}
+
 func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error) {
-	tables, contexts, err := buildRowSetForSelect(s, st.From, st.Where, args)
+	tables, contexts, err := buildRowSetForSelect(s, st, args)
 	if err != nil {
 		return nil, err
 	}
@@ -4425,7 +4651,7 @@ func fastSingleTableSelect(s *persistedState, st *ast.SelectStmt, args []any) (*
 }
 
 func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, bool, error) {
-	if len(args) != 0 || len(st.From) != 1 || st.Where != nil || st.Having != nil || st.Limit != nil || st.SetOp != nil {
+	if len(st.From) != 1 || st.Where != nil || st.Limit != nil || st.SetOp != nil || st.Having != nil && !fastCountHavingSupported(st.Having) {
 		return nil, false, nil
 	}
 	if _, isVT := hasVirtualTables(s, refSimpleName(st.From[0])); isVT {
@@ -4434,7 +4660,7 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 	if st.Distinct || hasWindowSelect(st) {
 		return nil, false, nil
 	}
-	if len(st.Columns) != 3 || len(st.GroupBy) != 1 {
+	if len(st.Columns) < 2 || len(st.GroupBy) != 1 {
 		return nil, false, nil
 	}
 	join, ok := st.From[0].(*ast.JoinTable)
@@ -4451,6 +4677,22 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 	}
 	leftName := qname(leftRef.Name)
 	rightName := qname(rightRef.Name)
+	leftAlias, rightAlias := leftName, rightName
+	if leftRef.Alias != nil {
+		leftAlias = catalog.Normalize(leftRef.Alias.Unquoted)
+	}
+	if rightRef.Alias != nil {
+		rightAlias = catalog.Normalize(rightRef.Alias.Unquoted)
+	}
+	resolveTable := func(table string) string {
+		if table == leftAlias || table == leftName {
+			return leftName
+		}
+		if table == rightAlias || table == rightName {
+			return rightName
+		}
+		return table
+	}
 	on, ok := join.On.(*ast.BinaryExpr)
 	if !ok || on.Op != lexer.EQ {
 		return nil, false, nil
@@ -4459,32 +4701,75 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 	if !ok {
 		return nil, false, nil
 	}
+	onLeft.table = resolveTable(onLeft.table)
 	onRight, ok := qualifiedColumn(on.Right)
 	if !ok {
 		return nil, false, nil
 	}
+	onRight.table = resolveTable(onRight.table)
 	groupRef, ok := qualifiedColumn(st.GroupBy[0])
 	if !ok {
 		return nil, false, nil
 	}
-	groupTable, groupCol := groupRef.table, groupRef.col
-	selectGroupRef, ok := qualifiedColumn(st.Columns[0].Expr)
-	if !ok || selectGroupRef.table != groupTable || selectGroupRef.col != groupCol {
+	groupTable, groupCol := resolveTable(groupRef.table), groupRef.col
+	groupIdx := -1
+	type outputSpec struct {
+		kind string
+		name string
+	}
+	outputs := make([]outputSpec, len(st.Columns))
+	sumTable, sumCol := "", ""
+	for i, column := range st.Columns {
+		if colRef, isCol := qualifiedColumn(column.Expr); isCol && resolveTable(colRef.table) == groupTable && colRef.col == groupCol {
+			if groupIdx >= 0 {
+				return nil, false, nil
+			}
+			groupIdx = i
+			name := groupCol
+			if column.Alias != nil {
+				name = column.Alias.Unquoted
+			}
+			outputs[i] = outputSpec{kind: "group", name: name}
+			continue
+		}
+		fn, isFn := column.Expr.(*ast.FuncCall)
+		if !isFn || fn.Distinct || fn.Filter != nil || fn.Over != nil || len(fn.OrderBy) != 0 {
+			return nil, false, nil
+		}
+		kind := funcName(fn)
+		switch kind {
+		case "count":
+			if !fn.Star || len(fn.Args) != 0 {
+				return nil, false, nil
+			}
+		case "sum", "avg":
+			if fn.Star || len(fn.Args) != 1 {
+				return nil, false, nil
+			}
+			ref, isRef := qualifiedColumn(fn.Args[0])
+			if !isRef {
+				return nil, false, nil
+			}
+			ref.table = resolveTable(ref.table)
+			if ref.table != leftName && ref.table != rightName {
+				return nil, false, nil
+			}
+			if sumTable != "" && (sumTable != ref.table || sumCol != ref.col) {
+				return nil, false, nil
+			}
+			sumTable, sumCol = ref.table, ref.col
+		default:
+			return nil, false, nil
+		}
+		name := "expr"
+		if column.Alias != nil {
+			name = column.Alias.Unquoted
+		}
+		outputs[i] = outputSpec{kind: kind, name: name}
+	}
+	if groupIdx < 0 {
 		return nil, false, nil
 	}
-	countFn, ok := st.Columns[1].Expr.(*ast.FuncCall)
-	if !ok || !countFn.Star || funcName(countFn) != "count" {
-		return nil, false, nil
-	}
-	sumFn, ok := st.Columns[2].Expr.(*ast.FuncCall)
-	if !ok || funcName(sumFn) != "sum" || len(sumFn.Args) != 1 {
-		return nil, false, nil
-	}
-	sumRef, ok := qualifiedColumn(sumFn.Args[0])
-	if !ok {
-		return nil, false, nil
-	}
-	sumTable, sumCol := sumRef.table, sumRef.col
 	if len(st.OrderBy) > 1 {
 		return nil, false, nil
 	}
@@ -4493,14 +4778,24 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 			return nil, false, nil
 		}
 		orderRef, ok := qualifiedColumn(st.OrderBy[0].Expr)
-		if !ok || orderRef.table != groupTable || orderRef.col != groupCol {
+		if !ok || resolveTable(orderRef.table) != groupTable || orderRef.col != groupCol {
 			return nil, false, nil
 		}
 	}
 	if !((onLeft.table == leftName && onRight.table == rightName) || (onLeft.table == rightName && onRight.table == leftName)) {
 		return nil, false, nil
 	}
-	if groupTable != leftName && groupTable != rightName || sumTable != leftName && sumTable != rightName || groupTable == sumTable {
+	if groupTable != leftName && groupTable != rightName {
+		return nil, false, nil
+	}
+	if sumTable == "" {
+		if groupTable == leftName {
+			sumTable = rightName
+		} else {
+			sumTable = leftName
+		}
+	}
+	if sumTable != leftName && sumTable != rightName || groupTable == sumTable {
 		return nil, false, nil
 	}
 	groupJoinCol := ""
@@ -4524,6 +4819,9 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 	if groupSchema == nil || sumSchema == nil {
 		return nil, false, nil
 	}
+	if !hasSingleColumnUniqueKey(groupSchema, groupJoinCol) {
+		return nil, false, nil
+	}
 	_, groupJoinPos, ok := groupSchema.Column(groupJoinCol)
 	if !ok {
 		return nil, false, nil
@@ -4536,31 +4834,12 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 	if !ok {
 		return nil, false, nil
 	}
-	_, sumValuePos, ok := sumSchema.Column(sumCol)
-	if !ok {
-		return nil, false, nil
-	}
-	groupValueByJoin := make(map[any]any, len(groupData.Rows))
-	for _, row := range groupData.Rows {
-		if row.Deleted != 0 {
-			continue
-		}
-		joinValue, exists := row.positionalAt(groupJoinPos)
-		if !exists {
-			joinValue = row.Values[groupJoinCol]
-		}
-		if joinValue == nil {
-			continue
-		}
-		key, ok := comparableKey(joinValue)
+	sumValuePos := -1
+	if sumCol != "" {
+		_, sumValuePos, ok = sumSchema.Column(sumCol)
 		if !ok {
 			return nil, false, nil
 		}
-		groupValue, exists := row.positionalAt(groupValuePos)
-		if !exists {
-			groupValue = row.Values[groupCol]
-		}
-		groupValueByJoin[key] = groupValue
 	}
 	type aggregate struct {
 		key      any
@@ -4571,7 +4850,10 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 		allInt   bool
 		overflow bool
 	}
-	byGroup := make(map[any]aggregate, len(groupValueByJoin))
+	groupValueByJoin := make(map[int64]int, len(groupData.Rows))
+	groupIndex := make(map[any]int, len(groupData.Rows))
+	groups := make([]aggregate, 0, min(len(groupData.Rows), 256))
+	usedJoin := make(map[int64]struct{}, min(len(sumData.Rows), len(groupData.Rows)))
 	for _, row := range sumData.Rows {
 		if row.Deleted != 0 {
 			continue
@@ -4583,23 +4865,70 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 		if joinValue == nil {
 			continue
 		}
-		joinKey, ok := comparableKey(joinValue)
+		key, ok := integerJoinKey(joinValue)
 		if !ok {
 			return nil, false, nil
 		}
-		groupValue, ok := groupValueByJoin[joinKey]
+		usedJoin[key] = struct{}{}
+	}
+	for _, row := range groupData.Rows {
+		if row.Deleted != 0 {
+			continue
+		}
+		joinValue, exists := row.positionalAt(groupJoinPos)
+		if !exists {
+			joinValue = row.Values[groupJoinCol]
+		}
+		if joinValue == nil {
+			continue
+		}
+		key, ok := integerJoinKey(joinValue)
+		if !ok {
+			return nil, false, nil
+		}
+		if _, used := usedJoin[key]; !used {
+			continue
+		}
+		groupValue, exists := row.positionalAt(groupValuePos)
+		if !exists {
+			groupValue = row.Values[groupCol]
+		}
+		valueKey, ok := comparableKey(groupValue)
+		if !ok {
+			return nil, false, nil
+		}
+		groupID, exists := groupIndex[valueKey]
+		if !exists {
+			groupID = len(groups)
+			groupIndex[valueKey] = groupID
+			groups = append(groups, aggregate{key: groupValue})
+		}
+		groupValueByJoin[key] = groupID
+	}
+	for _, row := range sumData.Rows {
+		if row.Deleted != 0 {
+			continue
+		}
+		joinValue, exists := row.positionalAt(sumJoinPos)
+		if !exists {
+			joinValue = row.Values[sumJoinCol]
+		}
+		if joinValue == nil {
+			continue
+		}
+		joinKey, ok := integerJoinKey(joinValue)
+		if !ok {
+			return nil, false, nil
+		}
+		groupID, ok := groupValueByJoin[joinKey]
 		if !ok {
 			continue
 		}
-		key, ok := comparableKey(groupValue)
-		if !ok {
-			return nil, false, nil
-		}
-		agg := byGroup[key]
-		if agg.count == 0 {
-			agg.key = groupValue
-		}
+		agg := &groups[groupID]
 		agg.count++
+		if sumCol == "" {
+			continue
+		}
 		scoreValue, exists := row.positionalAt(sumValuePos)
 		if !exists {
 			scoreValue = row.Values[sumCol]
@@ -4625,16 +4954,11 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 			agg.allInt = false
 			agg.sumFloat += score
 		}
-		byGroup[key] = agg
 	}
-	for _, agg := range byGroup {
+	for _, agg := range groups {
 		if agg.overflow {
 			return nil, true, errors.New("integer overflow")
 		}
-	}
-	groups := make([]aggregate, 0, len(byGroup))
-	for _, agg := range byGroup {
-		groups = append(groups, agg)
 	}
 	groupCollation := columnCollation(groupSchema, groupCol)
 	descending := len(st.OrderBy) == 1 && st.OrderBy[0].Desc
@@ -4648,8 +4972,17 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 		}
 		return c < 0
 	})
-	out := make([]any, 0, len(groups)*3)
+	out := make([]any, 0, len(groups)*len(outputs))
 	for _, agg := range groups {
+		if st.Having != nil {
+			keep, err := fastCountHaving(s, st.Having, agg.count, args)
+			if err != nil {
+				return nil, true, err
+			}
+			if !keep {
+				continue
+			}
+		}
 		var sum any
 		if agg.sumCount > 0 {
 			if agg.allInt {
@@ -4658,9 +4991,130 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 				sum = agg.sumFloat
 			}
 		}
-		out = append(out, agg.key, agg.count, sum)
+		for _, spec := range outputs {
+			switch spec.kind {
+			case "group":
+				out = append(out, agg.key)
+			case "count":
+				out = append(out, agg.count)
+			case "sum":
+				out = append(out, sum)
+			case "avg":
+				if agg.sumCount == 0 {
+					out = append(out, nil)
+				} else {
+					out = append(out, agg.sumFloat/float64(agg.sumCount))
+				}
+			}
+		}
 	}
-	return isql.NewFlatRows([]string{groupCol, "expr", "expr"}, out), true, nil
+	cols := make([]string, len(outputs))
+	for i, spec := range outputs {
+		cols[i] = spec.name
+	}
+	return isql.NewFlatRows(cols, out), true, nil
+}
+
+func fastCountHavingSupported(expr ast.Expr) bool {
+	be, ok := expr.(*ast.BinaryExpr)
+	if !ok || (be.Op != lexer.EQ && be.Op != lexer.NEQ && be.Op != lexer.LT && be.Op != lexer.LTE && be.Op != lexer.GT && be.Op != lexer.GTE) {
+		return false
+	}
+	isCount := func(e ast.Expr) bool {
+		fn, ok := e.(*ast.FuncCall)
+		return ok && funcName(fn) == "count" && fn.Star && len(fn.Args) == 0 && !fn.Distinct && fn.Filter == nil && fn.Over == nil
+	}
+	return isCount(be.Left) && isConstantExpr(be.Right) || isCount(be.Right) && isConstantExpr(be.Left)
+}
+
+func fastCountHaving(s *persistedState, expr ast.Expr, count int64, args []any) (bool, error) {
+	be := expr.(*ast.BinaryExpr) // checked by fastCountHavingSupported before row aggregation
+	valueExpr := be.Right
+	reverse := false
+	if _, ok := be.Left.(*ast.FuncCall); !ok {
+		valueExpr = be.Left
+		reverse = true
+	}
+	value, err := evalExprState(s, valueExpr, nil, &binder{args: args, state: s})
+	if err != nil {
+		return false, err
+	}
+	cmp, comparable := compareSQLite(count, value, "BINARY")
+	if !comparable {
+		return false, nil
+	}
+	if reverse {
+		cmp = -cmp
+	}
+	switch be.Op {
+	case lexer.EQ:
+		return cmp == 0, nil
+	case lexer.NEQ:
+		return cmp != 0, nil
+	case lexer.LT:
+		return cmp < 0, nil
+	case lexer.LTE:
+		return cmp <= 0, nil
+	case lexer.GT:
+		return cmp > 0, nil
+	case lexer.GTE:
+		return cmp >= 0, nil
+	default:
+		return false, nil
+	}
+}
+
+func integerJoinKey(value any) (int64, bool) {
+	switch v := value.(type) {
+	case int:
+		return int64(v), true
+	case int8:
+		return int64(v), true
+	case int16:
+		return int64(v), true
+	case int32:
+		return int64(v), true
+	case int64:
+		return v, true
+	case bool:
+		if v {
+			return 1, true
+		}
+		return 0, true
+	case float32:
+		f := float64(v)
+		if f == math.Trunc(f) && f >= math.MinInt64 && f < math.MaxInt64 {
+			return int64(f), true
+		}
+	case float64:
+		if v == math.Trunc(v) && v >= math.MinInt64 && v < math.MaxInt64 {
+			return int64(v), true
+		}
+	}
+	return 0, false
+}
+
+func hasSingleColumnUniqueKey(t *catalog.Table, col string) bool {
+	if t == nil {
+		return false
+	}
+	if len(t.PrimaryKeyColumns) == 1 && catalog.Normalize(t.PrimaryKeyColumns[0]) == catalog.Normalize(col) {
+		return true
+	}
+	for _, c := range t.Columns {
+		if c.PrimaryKey && catalog.Normalize(c.Name) == catalog.Normalize(col) {
+			return len(t.PrimaryKeyColumns) <= 1
+		}
+	}
+	for _, idx := range t.Indexes {
+		if !idx.Unique || len(idx.Columns) != 1 {
+			continue
+		}
+		if catalog.Normalize(idx.Columns[0]) == catalog.Normalize(col) {
+			return true
+		}
+	}
+	return false
 }
 
 func compareGroupOrderValues(left, right any, collation string) (int, bool) {
@@ -5342,7 +5796,7 @@ func queryPragma(s *persistedState, query string) (*Rows, bool, error) {
 				if row.Deleted != 0 {
 					continue
 				}
-				if err := validateRow(s, table, data, row.Values, row.RowID); err != nil {
+				if err := validateRow(s, table, data, rowValuesOf(table, row), row.RowID); err != nil {
 					check = err.Error()
 					break
 				}
@@ -5695,7 +6149,11 @@ func buildRowSetWhere(s *persistedState, refs []ast.TableRef, where ast.Expr) ([
 	return tables, rows, nil
 }
 
-func buildRowSetForSelect(s *persistedState, refs []ast.TableRef, where ast.Expr, args []any) ([]*catalog.Table, []rowContext, error) {
+func buildRowSetForSelect(s *persistedState, st *ast.SelectStmt, args []any) ([]*catalog.Table, []rowContext, error) {
+	refs, where := st.From, st.Where
+	previousColumns := s.leafColumns
+	s.leafColumns = selectedLeafColumns(s, st)
+	defer func() { s.leafColumns = previousColumns }()
 	if len(refs) > 1 || (len(refs) == 1 && isJoinRef(refs[0])) {
 		computeLeafFilters(s, refs, where, args)
 		defer func() { s.leafKeep = nil }()
@@ -5749,6 +6207,146 @@ func buildRowSetForSelect(s *persistedState, refs []ast.TableRef, where ast.Expr
 	return buildRowSetWhere(s, refs, where)
 }
 
+const (
+	leafBareKey uint8 = 1 << iota
+	leafQualifiedKey
+)
+
+// selectedLeafColumns narrows row-context maps to columns and key forms referenced by this
+// SELECT. A nil entry deliberately means "all columns" for stars, natural
+// joins and correlated subqueries whose outer references need conservative
+// handling.
+func selectedLeafColumns(s *persistedState, st *ast.SelectStmt) map[*ast.SimpleTable]map[string]uint8 {
+	if st == nil || st.SetOp != nil {
+		return nil
+	}
+	refs := make([]*ast.SimpleTable, 0, len(st.From))
+	qualified := make(map[string]map[string]struct{})
+	unqualified := make(map[string]struct{})
+	unsafe := false
+	var addExpr func(ast.Expr)
+	addExpr = func(expr ast.Expr) {
+		walkExprNodes(expr, func(e ast.Expr) {
+			switch x := e.(type) {
+			case *ast.Ident:
+				unqualified[catalog.Normalize(x.Unquoted)] = struct{}{}
+			case *ast.QualifiedIdent:
+				if len(x.Parts) >= 2 {
+					alias := catalog.Normalize(x.Parts[len(x.Parts)-2].Unquoted)
+					col := catalog.Normalize(x.Parts[len(x.Parts)-1].Unquoted)
+					if qualified[alias] == nil {
+						qualified[alias] = make(map[string]struct{})
+					}
+					qualified[alias][col] = struct{}{}
+				}
+			case *ast.SubqueryExpr, *ast.ExistsExpr, *ast.SelectStmt:
+				unsafe = true
+			case *ast.InExpr:
+				if x.Subq != nil {
+					unsafe = true
+				}
+			case *ast.FuncCall:
+				if x.Over != nil {
+					for _, expr := range x.Over.PartitionBy {
+						addExpr(expr)
+					}
+					for _, item := range x.Over.OrderBy {
+						addExpr(item.Expr)
+					}
+				}
+			}
+		})
+	}
+	var walkRef func(ast.TableRef)
+	walkRef = func(ref ast.TableRef) {
+		switch r := ref.(type) {
+		case *ast.SimpleTable:
+			refs = append(refs, r)
+		case *ast.JoinTable:
+			if r.Natural || r.Kind == ast.NaturalJoin {
+				unsafe = true
+			}
+			walkRef(r.Left)
+			walkRef(r.Right)
+			addExpr(r.On)
+			for _, col := range r.Using {
+				unqualified[catalog.Normalize(col.Unquoted)] = struct{}{}
+			}
+		case *ast.FuncTable:
+			for _, arg := range r.Args {
+				addExpr(arg)
+			}
+		case *ast.SubqueryTable:
+			// The inner SELECT builds its own row contexts. Outer references to
+			// this alias do not identify columns of a base table here.
+		case *ast.ValuesTable:
+		}
+	}
+	for _, ref := range st.From {
+		walkRef(ref)
+	}
+	for _, col := range st.Columns {
+		if col.Star {
+			unsafe = true
+		}
+		addExpr(col.Expr)
+	}
+	for _, expr := range st.DistinctOn {
+		addExpr(expr)
+	}
+	addExpr(st.Where)
+	for _, expr := range st.GroupBy {
+		addExpr(expr)
+	}
+	addExpr(st.Having)
+	for _, item := range st.OrderBy {
+		addExpr(item.Expr)
+	}
+	if st.Limit != nil {
+		addExpr(st.Limit.Count)
+		addExpr(st.Limit.Offset)
+	}
+	for _, win := range st.Windows {
+		if win.Spec == nil {
+			continue
+		}
+		for _, expr := range win.Spec.PartitionBy {
+			addExpr(expr)
+		}
+		for _, item := range win.Spec.OrderBy {
+			addExpr(item.Expr)
+		}
+	}
+	if unsafe {
+		return nil
+	}
+	out := make(map[*ast.SimpleTable]map[string]uint8, len(refs))
+	for _, ref := range refs {
+		name := catalog.Normalize(qname(ref.Name))
+		alias := name
+		if ref.Alias != nil {
+			alias = catalog.Normalize(ref.Alias.Unquoted)
+		}
+		table, ok := s.Catalog.Table(name)
+		if !ok {
+			continue
+		}
+		needed := make(map[string]uint8, len(qualified[alias])+len(unqualified))
+		for col := range qualified[alias] {
+			needed[col] |= leafQualifiedKey
+		}
+		for col := range unqualified {
+			if col == "rowid" || col == "_rowid_" || col == "oid" {
+				needed[col] |= leafBareKey
+			} else if _, _, exists := table.Column(col); exists {
+				needed[col] |= leafBareKey
+			}
+		}
+		out[ref] = needed
+	}
+	return out
+}
+
 func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, start, end *rangeBound) ([]rowContext, bool, error) {
 	name := qname(simple.Name)
 	if _, isVT := hasVirtualTables(s, name); isVT {
@@ -5777,7 +6375,7 @@ func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, star
 		if pos < 0 || pos >= len(data.Rows) || data.Rows[pos].Deleted != 0 {
 			continue
 		}
-		rows = append(rows, rowToContext(name, simple, t, data.Rows[pos]))
+		rows = append(rows, rowToContext(name, simple, t, data.Rows[pos], s.leafColumns[simple]))
 	}
 	return rows, true, nil
 }
@@ -5814,7 +6412,7 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 		if !ok || data.Rows[pos].Deleted != 0 {
 			return nil, true, nil
 		}
-		row := rowToContext(name, simple, t, data.Rows[pos])
+		row := rowToContext(name, simple, t, data.Rows[pos], s.leafColumns[simple])
 		return []rowContext{row}, true, nil
 	}
 	idxName := usableIndexForColumn(s, name, col)
@@ -5829,7 +6427,7 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 		if pos < 0 || pos >= len(data.Rows) || data.Rows[pos].Deleted != 0 {
 			return true
 		}
-		rows = append(rows, rowToContext(name, simple, t, data.Rows[pos]))
+		rows = append(rows, rowToContext(name, simple, t, data.Rows[pos], s.leafColumns[simple]))
 		return true
 	})
 	return rows, true, nil
@@ -6203,6 +6801,9 @@ func buildSimpleRows(s *persistedState, r *ast.SimpleTable, keep func(rowVersion
 	}
 	data := s.Tables[catalog.Normalize(name)]
 	var rows []rowContext
+	if keep == nil {
+		rows = make([]rowContext, 0, len(data.Rows))
+	}
 	for _, row := range data.Rows {
 		if row.Deleted != 0 {
 			continue
@@ -6210,7 +6811,7 @@ func buildSimpleRows(s *persistedState, r *ast.SimpleTable, keep func(rowVersion
 		if keep != nil && !keep(row) {
 			continue
 		}
-		rows = append(rows, rowToContext(name, r, t, row))
+		rows = append(rows, rowToContext(name, r, t, row, s.leafColumns[r]))
 	}
 	return []*catalog.Table{t}, rows, nil
 }
@@ -6273,22 +6874,53 @@ func viewRowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row []a
 	return rowContext{Values: vals}
 }
 
-func rowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row rowVersion) rowContext {
+func rowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row rowVersion, needed map[string]uint8) rowContext {
 	alias := name
 	if r.Alias != nil {
 		alias = catalog.Normalize(r.Alias.Unquoted)
 	}
-	vals := make(map[string]any, len(t.Columns)*3+9)
+	entryCount := len(t.Columns) * 2
+	if needed != nil {
+		entryCount = 0
+		for _, use := range needed {
+			if use&leafBareKey != 0 {
+				entryCount++
+			}
+			if use&leafQualifiedKey != 0 {
+				entryCount++
+			}
+		}
+	}
+	vals := make(map[string]any, entryCount+6)
 	for _, col := range t.Columns {
+		use := leafBareKey | leafQualifiedKey
+		if needed != nil {
+			use = needed[col.Name]
+			if use == 0 {
+				continue
+			}
+		}
 		v := row.value(t, col.Name)
-		vals[col.Name] = v
+		if use&leafBareKey != 0 {
+			vals[col.Name] = v
+		}
 		// Qualified keys use the alias only: with a self-join the table
 		// name would collide between the two instances.
-		vals[alias+"."+col.Name] = v
+		if use&leafQualifiedKey != 0 {
+			vals[alias+"."+col.Name] = v
+		}
 	}
 	for _, rowidName := range []string{"rowid", "_rowid_", "oid"} {
-		vals[rowidName] = row.RowID
-		vals[alias+"."+rowidName] = row.RowID
+		use := uint8(leafBareKey | leafQualifiedKey)
+		if needed != nil {
+			use = needed[rowidName]
+		}
+		if use&leafBareKey != 0 {
+			vals[rowidName] = row.RowID
+		}
+		if use&leafQualifiedKey != 0 {
+			vals[alias+"."+rowidName] = row.RowID
+		}
 	}
 	return rowContext{Values: vals}
 }
@@ -6502,7 +7134,7 @@ func validateForeignKey(s *persistedState, fk catalog.ForeignKey, values map[str
 		}
 		match := true
 		for i, col := range fk.Columns {
-			match = match && reflect.DeepEqual(values[col], row.Values[refCols[i]])
+			match = match && reflect.DeepEqual(values[col], rowColumn(refTable, row, refCols[i]))
 		}
 		if match {
 			return nil
@@ -9100,10 +9732,14 @@ func buildFilteredRows(s *persistedState, r *ast.SimpleTable, f *leafFilter) ([]
 	name := qname(r.Name)
 	t, _ := s.Catalog.Table(name)
 	data := s.Tables[catalog.Normalize(name)]
-	var rows []rowContext
+	capHint := len(data.Rows)
+	if f.hasPositions {
+		capHint = len(f.positions)
+	}
+	rows := make([]rowContext, 0, capHint)
 	emit := func(row rowVersion) {
 		if row.Deleted == 0 && (f.keep == nil || f.keep(row)) {
-			rows = append(rows, rowToContext(name, r, t, row))
+			rows = append(rows, rowToContext(name, r, t, row, s.leafColumns[r]))
 		}
 	}
 	if f.hasPositions {

@@ -192,6 +192,67 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 			}
 		}
 	}
+	// Propagate WHERE filters through plain inner-join equalities before row
+	// contexts are built. For example, d.name = ? plus d.id = rx.doctor_id
+	// becomes an indexed filter on rx.doctor_id. This prevents materialising a
+	// map-backed context for every fact row when only a small subset can match.
+	initial := make([]bool, len(leaves))
+	derived := make([]bool, len(leaves))
+	for i := range conds {
+		initial[i] = len(conds[i]) != 0
+	}
+	type leafJoinEdge struct {
+		left, right int
+		leftCol     string
+		rightCol    string
+	}
+	var edges []leafJoinEdge
+	var collectEdges func(ast.TableRef)
+	collectEdges = func(ref ast.TableRef) {
+		join, ok := ref.(*ast.JoinTable)
+		if !ok {
+			return
+		}
+		collectEdges(join.Left)
+		collectEdges(join.Right)
+		if join.Kind != ast.InnerJoin || join.On == nil {
+			return
+		}
+		for _, conjunct := range splitConjuncts(join.On) {
+			eq, ok := conjunct.(*ast.BinaryExpr)
+			if !ok || eq.Op != lexer.EQ {
+				continue
+			}
+			li, lc, lok := resolve(eq.Left)
+			ri, rc, rok := resolve(eq.Right)
+			if !lok || !rok || li == ri {
+				continue
+			}
+			leftColumn, _, leftOK := leaves[li].table.Column(lc)
+			rightColumn, _, rightOK := leaves[ri].table.Column(rc)
+			if !leftOK || !rightOK || columnCollation(leaves[li].table, lc) != "BINARY" || columnCollation(leaves[ri].table, rc) != "BINARY" || leftColumn.Type != rightColumn.Type {
+				continue
+			}
+			edges = append(edges, leafJoinEdge{left: li, right: ri, leftCol: lc, rightCol: rc})
+		}
+	}
+	for _, ref := range refs {
+		collectEdges(ref)
+	}
+	for _, edge := range edges {
+		if (initial[edge.left] || derived[edge.left]) && !initial[edge.right] {
+			if vals := filteredJoinValues(s, leaves[edge.left], conds[edge.left], edge.leftCol, 16384); len(vals) > 0 {
+				conds[edge.right] = append(conds[edge.right], leafCond{col: edge.rightCol, in: true, vals: vals})
+				derived[edge.right] = true
+			}
+		}
+		if (initial[edge.right] || derived[edge.right]) && !initial[edge.left] {
+			if vals := filteredJoinValues(s, leaves[edge.right], conds[edge.right], edge.rightCol, 16384); len(vals) > 0 {
+				conds[edge.left] = append(conds[edge.left], leafCond{col: edge.leftCol, in: true, vals: vals})
+				derived[edge.left] = true
+			}
+		}
+	}
 	for i, lf := range leaves {
 		if len(conds[i]) == 0 {
 			continue
@@ -204,20 +265,97 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 	}
 }
 
+func filteredJoinValues(s *persistedState, leaf joinLeaf, conds []leafCond, col string, limit int) []any {
+	if len(conds) == 0 || limit <= 0 {
+		return nil
+	}
+	data := s.Tables[catalog.Normalize(leaf.table.Name)]
+	if data == nil {
+		return nil
+	}
+	filter := makeLeafFilter(s, leaf, conds)
+	values := make([]any, 0, min(limit, 16))
+	overflow := false
+	add := func(row rowVersion) bool {
+		if row.Deleted != 0 || filter.keep != nil && !filter.keep(row) {
+			return true
+		}
+		value := row.value(leaf.table, col)
+		if value == nil {
+			return true
+		}
+		values = append(values, value)
+		if len(values) > limit {
+			overflow = true
+			return false
+		}
+		return true
+	}
+	if filter.hasPositions {
+		for _, pos := range filter.positions {
+			if pos >= 0 && pos < len(data.Rows) && !add(data.Rows[pos]) {
+				break
+			}
+		}
+	} else {
+		for _, row := range data.Rows {
+			if !add(row) {
+				break
+			}
+		}
+	}
+	if overflow {
+		return nil // never truncate an IN filter and change query results
+	}
+	return values
+}
+
 func makeLeafFilter(s *persistedState, lf joinLeaf, conds []leafCond) *leafFilter {
 	t := lf.table
+	inSets := make([]map[any]struct{}, len(conds))
+	for i, cond := range conds {
+		if !cond.in {
+			continue
+		}
+		set := make(map[any]struct{}, len(cond.vals))
+		collation := columnCollation(t, cond.col)
+		fast := true
+		for _, value := range cond.vals {
+			key := coerceForColumn(t, cond.col, value)
+			if collation != "BINARY" {
+				fast = false
+				break
+			}
+			switch key.(type) {
+			case nil, bool, int, int64, float64, string:
+				set[key] = struct{}{}
+			default:
+				fast = false
+			}
+			if !fast {
+				break
+			}
+		}
+		if fast {
+			inSets[i] = set
+		}
+	}
 	cmp := func(row rowVersion, col string, v any) (int, bool) {
 		return compareSQLite(row.value(t, col), coerceForColumn(t, col, v), columnCollation(t, col))
 	}
 	f := &leafFilter{keep: func(row rowVersion) bool {
-		for _, c := range conds {
+		for i, c := range conds {
 			switch {
 			case c.in:
 				match := false
-				for _, v := range c.vals {
-					if k, ok := cmp(row, c.col, v); ok && k == 0 {
-						match = true
-						break
+				if set := inSets[i]; set != nil {
+					_, match = set[coerceForColumn(t, c.col, row.value(t, c.col))]
+				} else {
+					for _, value := range c.vals {
+						if k, ok := cmp(row, c.col, value); ok && k == 0 {
+							match = true
+							break
+						}
 					}
 				}
 				if !match {
