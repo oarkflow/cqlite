@@ -750,23 +750,23 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
           <input id="object" type="hidden" value="${escAttr(selected)}" />
         </aside>
         <main class="workspace-main">
-      <nav class="main-tabs">
-        <button data-main-tab="editor" class="active">${iconSvg('table')}<span>Editor</span></button>
+      <nav class="main-tabs" aria-label="Database workspace">
+        <button data-main-tab="editor" class="active">${iconSvg('table')}<span>Data</span></button>
         <button data-main-tab="structure">${iconSvg('columns')}<span>Structure</span></button>
         <button data-main-tab="logs">${iconSvg('logs')}<span>History</span></button>
         <button data-main-tab="manage">${iconSvg('settings')}<span>Manage</span></button>
       </nav>
-      <section id="tab-structure" class="main-tab" hidden>
+      <section id="tab-structure" class="main-tab" hidden><div class="section-heading"><div><span class="eyebrow">SCHEMA</span><h1>Database structure</h1></div></div>
         <div id="structureView"></div>
       </section>
-      <section id="tab-editor" class="main-tab">
+      <section id="tab-editor" class="main-tab"><div class="section-heading"><div><span class="eyebrow">DATABASE WORKSPACE</span><h1>Explore your data</h1></div><span class="workspace-caption">Query, browse, and edit</span></div>
         <section class="inline-sql-editor">
-          <div class="inline-sql-heading"><strong>${iconSvg('query')} SQL Editor</strong><span>Run SQL against this database</span></div>
+          <div class="inline-sql-heading"><strong>${iconSvg('query')} SQL Editor</strong><kbd>⌘ / Ctrl + Enter</kbd></div>
           <div class="sql-editor-surface">
             <pre id="sqlHighlight" aria-hidden="true"><code></code></pre>
             <textarea id="inlineSql" spellcheck="false" wrap="off" aria-label="SQL editor">${esc(defaultObjectSQL(selected))}</textarea>
           </div>
-          <div class="inline-sql-footer"><span id="sqlStatus" role="status">Ready</span><button id="runInlineSql" class="primary-action">${iconSvg('play')}<span>Run</span></button></div>
+          <div class="inline-sql-footer"><span id="sqlStatus" role="status">Ready</span><button id="runInlineSql" class="primary-action">${iconSvg('play')}<span>Run query</span></button></div>
         </section>
         <section id="inlineSqlResults" class="inline-sql-results" hidden></section>
         <div class="data-actions">
@@ -779,12 +779,12 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
           <input id="importCsvFile" type="file" accept=".csv,text/csv" hidden />
           <span class="auto-save-hint" title="Cell edits are saved when you leave the cell">Auto-save on cell exit</span>
           <span class="action-divider"></span>
-          <input id="dataFilter" type="search" placeholder="Filter rows, e.g. status = 'open'" aria-label="Filter rows" />
-          <button id="applyFilter">${iconSvg('filter')}<span>Filter</span></button>
+          <div class="filter-controls"><input id="dataFilter" type="search" placeholder="Filter rows, e.g. status = 'open'" aria-label="Filter rows" />
+          <button id="applyFilter">${iconSvg('filter')}<span>Filter</span></button></div>
           <span class="action-spacer"></span>
-          <button id="prevPage" class="icon-button" aria-label="Previous page" title="Previous page">${iconSvg('chevronLeft')}</button>
+          <div class="pagination" aria-label="Data pagination"><button id="prevPage" class="icon-button" aria-label="Previous page" title="Previous page">${iconSvg('chevronLeft')}</button>
           <span id="pageLabel" class="page-label"></span>
-          <button id="nextPage" class="icon-button" aria-label="Next page" title="Next page">${iconSvg('chevronRight')}</button>
+          <button id="nextPage" class="icon-button" aria-label="Next page" title="Next page">${iconSvg('chevronRight')}</button></div>
         </div>
         <section id="csvImportPreview" class="csv-import-preview" hidden></section>
         <section class="resultbar">
@@ -803,7 +803,7 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
           <button type="button" data-cell-action="expression">Apply expression</button>
         </div>
       </section>
-      <section id="tab-logs" class="main-tab" hidden>
+      <section id="tab-logs" class="main-tab" hidden><div class="section-heading"><div><span class="eyebrow">ACTIVITY</span><h1>Query history</h1></div></div>
         <div class="data-actions">
           <input id="logFilter" type="search" placeholder="Search logs" />
           <button id="clearLogs">${iconSvg('trash')}<span>Clear history</span></button>
@@ -1365,6 +1365,7 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
       function activateMainTab(name) {
         for (const button of document.querySelectorAll('[data-main-tab]')) {
           button.classList.toggle('active', button.dataset.mainTab === name);
+          button.setAttribute('aria-current', button.dataset.mainTab === name ? 'page' : 'false');
         }
         for (const panel of document.querySelectorAll('.main-tab')) {
           panel.hidden = panel.id !== 'tab-' + name;
@@ -2215,171 +2216,7 @@ function page(title, body) {
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>${esc(title)}</title>
     <style>
-      body { color: var(--vscode-foreground); background: var(--vscode-editor-background); font-family: var(--vscode-font-family); margin: 0; font-size: 13px; }
-      [hidden] { display: none !important; }
-      .app { min-height: 100vh; display: flex; flex-direction: column; }
-      .topbar { position: sticky; top: 0; z-index: 3; display: flex; gap: 12px; align-items: center; min-height: 56px; padding: 0 18px; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-      .database-mark { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; color: var(--vscode-button-background); background: color-mix(in srgb, var(--vscode-button-background) 14%, transparent); }
-      .database-mark .ui-icon { width: 21px; height: 21px; }
-      .database-label { display: flex; flex-direction: column; min-width: 0; gap: 2px; color: var(--vscode-foreground); }
-      .database-label strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
-      .database-label small { overflow: hidden; max-width: 480px; text-overflow: ellipsis; white-space: nowrap; color: var(--vscode-descriptionForeground); font-size: 11px; }
-      .database-kind { color: var(--vscode-descriptionForeground); font-size: 9px; letter-spacing: .1em; }
-      .connection-state { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 11px; }
-      .connection-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--vscode-testing-iconPassed, #4caf79); }
-      .connection-state.disconnected i { background: var(--vscode-errorForeground, #e05b5b); }
-      .topbar-actions { margin-left: 4px; }
-      .workbench { display: grid; grid-template-columns: 244px minmax(0, 1fr); flex: 1; min-height: calc(100vh - 57px); }
-      .explorer { min-width: 0; padding: 14px 8px; border-right: 1px solid var(--vscode-panel-border); background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-      .explorer-heading, .object-group-heading { display: flex; justify-content: space-between; align-items: center; padding: 0 9px; color: var(--vscode-descriptionForeground); font-size: 10px; font-weight: 700; letter-spacing: .09em; }
-      .explorer-count, .object-group-heading span:last-child { color: var(--vscode-descriptionForeground); font-size: 10px; font-variant-numeric: tabular-nums; letter-spacing: 0; }
-      .object-search { display: flex; align-items: center; gap: 7px; margin: 12px 4px 16px; padding: 0 8px; border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 5px; color: var(--vscode-descriptionForeground); background: var(--vscode-input-background); }
-      .object-search .ui-icon { width: 14px; height: 14px; }
-      .object-search input { width: 100%; min-width: 0; border: 0; outline: 0; padding: 7px 0; background: transparent; }
-      .object-group { margin: 0 0 18px; }
-      .object-group-heading { padding: 0 9px 6px; }
-      .object-list { display: grid; gap: 2px; }
-      .object-row { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 30px; padding: 4px 9px; border: 0; border-radius: 4px; color: var(--vscode-foreground); background: transparent; text-align: left; }
-      .object-row:hover { background: var(--vscode-list-hoverBackground); }
-      .object-row.active { color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground)); background: var(--vscode-list-activeSelectionBackground, var(--vscode-list-hoverBackground)); }
-      .object-type-icon { display: inline-flex; color: var(--vscode-descriptionForeground); }
-      .object-row.active .object-type-icon { color: var(--vscode-focusBorder); }
-      .object-row-name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .object-row-count { color: var(--vscode-descriptionForeground); font-size: 10px; font-variant-numeric: tabular-nums; }
-      .empty-list { margin: 2px 9px; color: var(--vscode-descriptionForeground); font-size: 11px; }
-      .workspace-main { min-width: 0; display: flex; flex-direction: column; }
-      .actions, .toolbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-      .main-tabs { position: sticky; top: 56px; z-index: 2; display: flex; gap: 3px; overflow-x: auto; padding: 0 18px; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-editor-background); }
-      .main-tabs button { display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto; border: 0; border-radius: 0; color: var(--vscode-descriptionForeground); background: transparent; padding: 11px 11px 9px; border-bottom: 2px solid transparent; }
-      .main-tabs button.active { color: var(--vscode-foreground); border-bottom-color: var(--vscode-focusBorder); }
-      .main-tab { padding: 16px 18px; }
-      .inline-sql-editor { margin: 0 0 14px; padding: 12px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-      .inline-sql-heading, .inline-sql-footer { display: flex; align-items: center; gap: 8px; }
-      .inline-sql-heading { margin-bottom: 8px; }
-      .inline-sql-heading strong { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; }
-      .inline-sql-heading > span, #sqlStatus { color: var(--vscode-descriptionForeground); font-size: 11px; }
-      .inline-sql-editor textarea { height: 112px; min-height: 76px; font-size: var(--vscode-editor-font-size, 13px); }
-      .sql-editor-surface { position: relative; }
-      #sqlHighlight { position: absolute; z-index: 0; inset: 1px; overflow: hidden; box-sizing: border-box; margin: 0; padding: 6px 9px; border: 0; color: var(--vscode-editor-foreground); background: transparent; white-space: pre; font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size, 13px); font-weight: 400; line-height: 1.45; tab-size: 2; pointer-events: none; }
-      #sqlHighlight code { font: inherit; }
-      #inlineSql { position: relative; z-index: 1; display: block; height: 112px; min-height: 76px; overflow: auto; resize: vertical; box-sizing: border-box; color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--vscode-input-foreground); background: transparent; white-space: pre; font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size, 13px); line-height: 1.45; tab-size: 2; }
-      #inlineSql::selection { background: var(--vscode-editor-selectionBackground); }
-      .sql-token-keyword { color: var(--vscode-symbolIcon-keywordForeground, #569cd6); font-weight: 600; }
-      .sql-token-string { color: var(--vscode-debugTokenExpression-string, #ce9178); }
-      .sql-token-number { color: var(--vscode-debugTokenExpression-number, #b5cea8); }
-      .sql-token-comment { color: var(--vscode-descriptionForeground); font-style: italic; }
-      .sql-token-identifier { color: var(--vscode-symbolIcon-variableForeground, var(--vscode-editor-foreground)); }
-      .sql-token-function { color: var(--vscode-symbolIcon-functionForeground, #dcdcaa); }
-      .inline-sql-footer { justify-content: space-between; margin-top: 8px; }
-      .inline-sql-results { margin: 0 0 14px; }
-      .query-result-heading { margin-bottom: 8px; color: var(--vscode-descriptionForeground); font-size: 12px; }
-      .query-result-tabs { display: flex; gap: 2px; overflow-x: auto; margin-bottom: 8px; border-bottom: 1px solid var(--vscode-panel-border); }
-      .query-result-tabs button { flex: 0 0 auto; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--vscode-descriptionForeground); background: transparent; }
-      .query-result-tabs button.active { color: var(--vscode-foreground); border-bottom-color: var(--vscode-focusBorder); }
-      .data-actions { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
-      .data-actions input { min-width: 180px; flex: 1; }
-      .action-divider { height: 22px; border-left: 1px solid var(--vscode-panel-border); margin: 0 3px; }
-      .action-spacer { flex: 1; }
-      .selection-count { color: var(--vscode-descriptionForeground); font-size: 11px; white-space: nowrap; }
-      .auto-save-hint { color: var(--vscode-descriptionForeground); font-size: 11px; white-space: nowrap; }
-      .page-label { color: var(--vscode-descriptionForeground); min-width: 62px; text-align: center; font-variant-numeric: tabular-nums; }
-      button:disabled { opacity: .45; cursor: default; }
-      .object-card { padding: 12px 0; border-bottom: 1px solid var(--vscode-panel-border); }
-      .object-card h3, .object-card h4 { margin: 0 0 8px; }
-      .object-card ul { margin: 0 0 10px; padding-left: 18px; }
-      .manage-tab label { display: grid; gap: 6px; color: var(--vscode-descriptionForeground); }
-      .manage-intro { margin: -8px 0 16px; color: var(--vscode-descriptionForeground); font-size: 12px; }
-      .manage-panel { margin: 0 0 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-      .manage-panel > summary { display: flex; align-items: center; gap: 9px; padding: 11px 13px; cursor: pointer; list-style: none; color: var(--vscode-foreground); font-weight: 600; }
-      .manage-panel > summary::-webkit-details-marker { display: none; }
-      .manage-panel > summary::before { content: '›'; display: inline-block; width: 12px; color: var(--vscode-descriptionForeground); font-size: 18px; line-height: 12px; transition: transform .12s ease; }
-      .manage-panel[open] > summary::before { transform: rotate(90deg); }
-      .manage-panel[open] > summary { border-bottom: 1px solid var(--vscode-panel-border); }
-      .manage-panel .new-table-builder, .manage-panel .column-builder, .manage-panel .index-builder { margin: 0; border: 0; border-radius: 0; background: transparent; }
-      .manage-sql-panel { margin-top: 16px; padding: 13px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-      .manage-sql-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 9px; margin-bottom: 9px; }
-      .manage-sql-heading span { color: var(--vscode-descriptionForeground); font-size: 11px; }
-      .manage-sql-panel textarea { display: block; }
-      .manage-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
-      .manage-actions > button:not(#applySchema) { color: var(--vscode-foreground); background: transparent; border-color: transparent; }
-      .manage-actions > button:not(#applySchema):hover { background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground)); }
-      .new-table-builder { margin: 12px 0 18px; padding: 12px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-      .builder-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 12px; }
-      .builder-heading span { color: var(--vscode-descriptionForeground); font-size: 11px; }
-      .new-table-builder > label { max-width: 360px; margin-bottom: 12px; }
-      .new-table-columns { display: grid; gap: 8px; margin-bottom: 10px; }
-      .new-table-column { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(105px, .8fr) minmax(120px, 1.2fr) repeat(3, auto) 30px; gap: 8px; align-items: end; padding: 8px; border: 1px solid var(--vscode-panel-border); border-radius: 4px; }
-      .new-table-column .check-label { display: flex; align-items: center; gap: 5px; min-height: 30px; white-space: nowrap; }
-      .new-table-column .check-label input { margin: 0; }
-      .new-table-column .icon-button { width: 30px; height: 30px; padding: 5px; }
-      .index-builder { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(180px, 1.5fr) auto auto; gap: 10px; align-items: end; margin: 12px 0 18px; padding: 12px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-      .column-builder { display: grid; grid-template-columns: repeat(3, minmax(140px, 1fr)); gap: 10px; align-items: end; margin: 12px 0 18px; padding: 12px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-      .index-builder select[multiple] { min-height: 74px; }
-      .index-builder .check-label { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; }
-      .index-builder .check-label input { margin: 0; }
-      .column-builder .check-label { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; }
-      .column-builder .check-label input { margin: 0; }
-      .danger-action { color: var(--vscode-errorForeground); }
-      #previewDropIndex { color: var(--vscode-errorForeground); background: transparent; border-color: transparent; }
-      .manage-tab textarea { height: 180px; padding-right: 8px; }
-      button, input, select, textarea { font: inherit; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 5px; padding: 6px 9px; }
-      button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; color: var(--vscode-button-foreground); background: var(--vscode-button-background); border-color: var(--vscode-button-border); }
-      button:hover { background: var(--vscode-button-hoverBackground, var(--vscode-button-background)); }
-      button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
-      .data-actions > button, .export-actions > button, #clearLogs, #exportLogs { color: var(--vscode-foreground); background: transparent; border-color: transparent; }
-      .data-actions > button:hover, .export-actions > button:hover, #clearLogs:hover, #exportLogs:hover { background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground)); }
-      .primary-action, #saveEdits, #applySchema { color: var(--vscode-button-foreground); background: var(--vscode-button-background); border-color: var(--vscode-button-border); font-weight: 600; }
-      .primary-action:hover, #saveEdits:hover, #applySchema:hover { background: var(--vscode-button-hoverBackground, var(--vscode-button-background)); }
-      #saveEdits.has-pending { box-shadow: 0 0 0 1px var(--vscode-focusBorder); }
-      #deleteRows:not(:disabled), #previewDropObject { color: var(--vscode-errorForeground); }
-      .ui-icon { display: inline-block; width: 15px; height: 15px; flex: 0 0 auto; }
-      .object-type-icon .ui-icon { width: 14px; height: 14px; }
-      .icon-button { width: 32px; height: 32px; display: inline-grid; place-items: center; padding: 0; }
-      .icon-button, .secondary-action { color: var(--vscode-foreground); background: transparent; border-color: transparent; }
-      .primary-action { padding: 7px 12px; }
-      textarea { width: 100%; height: 76px; min-height: 64px; resize: vertical; box-sizing: border-box; font-family: var(--vscode-editor-font-family); line-height: 1.45; padding-right: 82px; }
-      .sql-editor textarea { height: 240px; min-height: 150px; }
-      .sql-editor { padding: 12px 0 16px; border-bottom: 1px solid var(--vscode-panel-border); }
-      .editor-shell { position: relative; }
-      .editor-buttons { display: flex; justify-content: flex-end; gap: 7px; margin-bottom: 8px; }
-      .preview, .toolbar { padding: 12px 0; }
-      .summary { color: var(--vscode-descriptionForeground); margin-bottom: 8px; min-height: 20px; }
-      .resultbar { display: flex; justify-content: space-between; gap: 12px; align-items: center; margin-bottom: 8px; }
-      .resultbar .summary { margin-bottom: 0; }
-      .export-actions { flex-shrink: 0; }
-      .result-tabs { display: flex; gap: 4px; overflow-x: auto; margin-bottom: 8px; }
-      .result-tab { flex: 0 0 auto; display: inline-flex; align-items: center; max-width: 220px; border: 1px solid var(--vscode-panel-border); border-bottom-color: transparent; border-radius: 4px 4px 0 0; background: var(--vscode-tab-inactiveBackground); }
-      .result-tab.active { background: var(--vscode-tab-activeBackground); color: var(--vscode-tab-activeForeground); }
-      .result-tab button { border: 0; border-radius: 0; color: inherit; background: transparent; }
-      .result-tab .tab-main { min-width: 0; max-width: 178px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .result-tab .tab-close { width: 26px; padding: 4px; opacity: 0.78; }
-      .result-tab .tab-close:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground); }
-      .table-wrap { overflow: auto; max-height: calc(100vh - 210px); border: 1px solid var(--vscode-panel-border); border-radius: 5px; }
-      td.null-value { color: var(--vscode-descriptionForeground); font-style: italic; background: color-mix(in srgb, var(--vscode-editor-background) 88%, var(--vscode-descriptionForeground)); }
-      .cell-value-menu { position: fixed; z-index: 1000; display: grid; gap: 6px; min-width: 220px; padding: 10px; background: var(--vscode-menu-background); color: var(--vscode-menu-foreground); border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border)); border-radius: 5px; box-shadow: 0 4px 16px #0006; }
-      .cell-value-menu label { display: grid; gap: 4px; font-size: 12px; }
-      .cell-value-menu input { width: 100%; box-sizing: border-box; }
-      table { border-collapse: separate; border-spacing: 0; width: 100%; min-width: max-content; font-size: 12px; }
-      th, td { border-bottom: 1px solid var(--vscode-panel-border); border-right: 1px solid var(--vscode-panel-border); padding: 7px 9px; text-align: left; vertical-align: top; white-space: nowrap; }
-      th { position: sticky; top: 0; background: var(--vscode-editorWidget-background); z-index: 1; font-weight: 600; }
-      tbody tr:hover { background: var(--vscode-list-hoverBackground); }
-      tbody tr.staged-delete td:not(:first-child) { color: var(--vscode-descriptionForeground); text-decoration: line-through; opacity: .7; }
-      tbody tr:nth-child(even) { background: color-mix(in srgb, var(--vscode-editor-foreground) 3%, transparent); }
-      tbody tr:nth-child(even):hover { background: var(--vscode-list-hoverBackground); }
-      .draft-row { background: var(--vscode-editorWidget-background); }
-      .draft-row input { min-width: 90px; width: 100%; box-sizing: border-box; }
-      .auto-value { color: var(--vscode-descriptionForeground); font-style: italic; }
-      .sort-button { padding: 2px 4px; border: 0; border-radius: 2px; background: transparent; color: inherit; font-weight: inherit; }
-      .sort-button:hover { background: var(--vscode-toolbar-hoverBackground); }
-      tbody tr:last-child td { border-bottom: 0; }
-      td { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
-      td[contenteditable="true"] { cursor: text; outline-offset: -2px; }
-      td[contenteditable="true"]:focus { outline: 1px solid var(--vscode-focusBorder); background: var(--vscode-input-background); }
-      pre { margin: 12px; background: var(--vscode-textCodeBlock-background); padding: 10px; overflow: auto; border-radius: 4px; }
-      .empty { padding: 12px; color: var(--vscode-descriptionForeground); }
-      .error { color: var(--vscode-errorForeground); }
-      @media (max-width: 900px) { .new-table-column { grid-template-columns: repeat(2, minmax(120px, 1fr)); } }
-      @media (max-width: 760px) { .workbench { grid-template-columns: 190px minmax(0, 1fr); } .main-tab { padding: 12px; } .main-tabs { padding: 0 10px; } .main-tabs button { padding-left: 8px; padding-right: 8px; } .resultbar { align-items: flex-start; flex-direction: column; } .index-builder, .column-builder { grid-template-columns: 1fr 1fr; } }
+      ${require('./ui').workbench}
     </style>
   </head>
   <body>${body}</body>

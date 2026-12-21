@@ -75,14 +75,14 @@ pre.cq-sql{background:var(--vscode-textCodeBlock-background);padding:8px;border-
 function pageHtml(title, result, nonce) {
   const exports = result.columns && result.columns.length
     ? Object.entries(render.FORMATS).map(([k, f]) => `<button class="cq-tab" data-export="${k}">⬇ ${f.label}</button>`).join('') : '';
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>${render.STYLES}${EXTRA_STYLES}</style></head><body>
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>${render.STYLES}${EXTRA_STYLES}${require('./ui').base}</style></head><body>
 <h3>${render.escapeHtml(title)}</h3><div>${render.escapeHtml(result.durationMs != null ? `${result.durationMs} ms` : '')} ${(result.rows || []).length ? `· ${result.rows.length} row(s)` : ''}</div>
 <pre class="cq-sql">${render.escapeHtml(result.sql || '')}</pre>${exports ? `<div class="cq-tabs">${exports}</div>` : ''}
 <div class="cq-scroll">${resultHtml(result)}</div><script nonce="${nonce}">${TAB_SCRIPT}</script></body></html>`;
 }
 
 function modelHtml(model, nonce) {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><style>${render.STYLES}${EXTRA_STYLES}</style></head><body><h3>Sambandha model</h3>${render.renderKinds(model)}${model.adopted && model.adopted.length ? `<p>Adopted tables: ${model.adopted.map(render.escapeHtml).join(', ')}</p>` : ''}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><style>${render.STYLES}${EXTRA_STYLES}${require('./ui').base}</style></head><body><h3>Sambandha model</h3>${render.renderKinds(model)}${model.adopted && model.adopted.length ? `<p>Adopted tables: ${model.adopted.map(render.escapeHtml).join(', ')}</p>` : ''}</body></html>`;
 }
 
 function register(vscode, ctx, deps) {

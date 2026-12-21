@@ -88,36 +88,18 @@ function createController(deps) {
   return { handle, lastResult: () => last };
 }
 
-const STYLE = `
-body{margin:0;font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background);display:grid;grid-template-columns:240px 1fr;height:100vh}
-aside{border-right:1px solid var(--vscode-panel-border);overflow:auto;padding:8px;font-size:12px}
-main{display:flex;flex-direction:column;min-width:0;height:100vh}
-h4{margin:10px 0 4px;font-size:11px;text-transform:uppercase;color:var(--vscode-descriptionForeground)}
-.kind{cursor:pointer;padding:2px 4px;border-radius:3px}.kind:hover,.hist:hover{background:var(--vscode-list-hoverBackground)}
-.kind small{color:var(--vscode-descriptionForeground)}
-.hist{cursor:pointer;padding:2px 4px;border-radius:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.hist.bad{color:var(--vscode-errorForeground)}
-#top{padding:8px;border-bottom:1px solid var(--vscode-panel-border)}
-textarea{width:100%;box-sizing:border-box;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,var(--vscode-panel-border));font-family:var(--vscode-editor-font-family,monospace);font-size:13px;padding:6px;resize:vertical}
-#editor{height:140px}#params{height:46px;margin-top:6px}
-.bar{display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap}
-button{background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground);border:0;padding:4px 10px;border-radius:3px;cursor:pointer}
-button.primary{background:var(--vscode-button-background);color:var(--vscode-button-foreground)}
-#status{margin-left:auto;color:var(--vscode-descriptionForeground);font-size:12px}#status.err{color:var(--vscode-errorForeground)}
-#out{flex:1;overflow:auto;padding:8px}
-#detail{border-top:1px solid var(--vscode-panel-border);max-height:30vh;overflow:auto;padding:8px}
-#detail[hidden]{display:none}
-`;
+const STYLE = require('./ui').sambandha;
 
 function html(nonce) {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>${render.STYLES}${STYLE}</style></head><body>
-<aside><h4>Things &amp; relations</h4><div id="kinds"></div><h4>Adopted tables</h4><div id="adopted"></div><h4>History <a href="#" id="clearHist">clear</a></h4><div id="hist"></div></aside>
-<main><div id="top">
-<textarea id="editor" spellcheck="false" placeholder="thing Customer { email: text NATURAL KEY }&#10;INSERT INTO Customer { email: :email }&#10;SELECT * FROM Customer"></textarea>
-<textarea id="params" spellcheck="false" placeholder='Parameters as JSON, for :name placeholders: {"email": "ada@x.com"}'></textarea>
-<div class="bar"><button class="primary" id="run">▶ Run</button><button id="explain">Explain</button>
-<label><input type="checkbox" id="atomic"> atomic (all or nothing)</label>
-<button id="model">Model</button><button id="verify">Verify log</button><button id="stats">Stats</button><span id="status"></span></div></div>
-<div id="out"><div class="cq-empty">Run a statement. Cmd/Ctrl+Enter runs.</div></div><div id="detail" hidden></div></main>
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>${render.STYLES}${STYLE}</style></head><body>
+<aside><div class="panel-brand"><span class="eyebrow">cQlite workspace</span><strong>Sambandha</strong></div><h4>Things &amp; relations</h4><div id="kinds"></div><h4>Adopted tables</h4><div id="adopted"></div><h4>History <a href="#" id="clearHist">clear</a></h4><div id="hist"></div></aside>
+<main><div id="top"><div class="section-heading"><div><span class="eyebrow">QUERY WORKSPACE</span><h1>Explore your model</h1></div><kbd>⌘ / Ctrl + Enter</kbd></div><label class="field-label" for="editor">Statement</label>
+<textarea aria-label="Sambandha statement" id="editor" spellcheck="false" placeholder="thing Customer { email: text NATURAL KEY }&#10;INSERT INTO Customer { email: :email }&#10;SELECT * FROM Customer"></textarea>
+<label class="field-label" for="params">Parameters <span>Optional · JSON</span></label><textarea id="params" spellcheck="false" placeholder='Parameters as JSON, for :name placeholders: {"email": "ada@x.com"}'></textarea>
+<div class="bar"><button class="primary" id="run">Run statement</button><button id="explain">Explain</button>
+<label><input type="checkbox" id="atomic"> Atomic transaction</label>
+<button id="model">Model</button><button id="verify">Verify log</button><button id="stats">Stats</button><span id="status" role="status"></span></div></div>
+<div id="out"><div class="cq-empty welcome-empty"><span class="eyebrow">RESULTS</span><h2>A place for your next discovery</h2><p>Write a statement above to explore your things, relations, and data.</p><span>Run with <kbd>⌘ / Ctrl + Enter</kbd></span></div></div><div id="detail" hidden></div></main>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const $ = id => document.getElementById(id);
@@ -146,7 +128,7 @@ $('out').addEventListener('click', e => {
 function setHistory(list) {
   const h = $('hist'); h.textContent = '';
   (list || []).forEach(item => {
-    const d = document.createElement('div'); d.className = 'hist' + (item.ok ? '' : ' bad');
+    const d = document.createElement('button'); d.type = 'button'; d.className = 'hist' + (item.ok ? '' : ' bad');
     d.textContent = item.text.replace(/\\s+/g, ' '); d.title = item.text;
     d.onclick = () => { $('editor').value = item.text; $('editor').focus(); };
     h.appendChild(d);
@@ -163,7 +145,7 @@ window.addEventListener('message', ({ data: m }) => {
     case 'model': {
       if (m.error) { $('kinds').textContent = m.error; break; }
       $('kinds').textContent = ''; $('adopted').textContent = m.adopted.join(', ') || 'none';
-      m.kinds.forEach(k => { const d = document.createElement('div'); d.className = 'kind'; d.title = k.fields.join(', ');
+      m.kinds.forEach(k => { const d = document.createElement('button'); d.type = 'button'; d.className = 'kind'; d.title = k.fields.join(', ');
         d.textContent = k.name + ' '; const s = document.createElement('small'); s.textContent = k.relation ? 'relation' : 'thing'; d.appendChild(s);
         d.onclick = () => insert('SELECT * FROM ' + k.name); $('kinds').appendChild(d); });
       if (!m.kinds.length) $('kinds').textContent = 'none declared';

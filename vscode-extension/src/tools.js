@@ -194,32 +194,7 @@ function toolsHtml(db, schema) {
   const data = JSON.stringify({ db, name: path.basename(db), objects: schemaForWebview(schema) }).replace(/</g, '\\u003c');
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cQlite Tools</title><style>
-:root { --gap: 14px; --radius: 8px; --ok: var(--vscode-testing-iconPassed, #4caf79); --bad: var(--vscode-errorForeground, #e05b5b); --muted: var(--vscode-descriptionForeground); --line: var(--vscode-panel-border, #8883); --card: var(--vscode-editorWidget-background, var(--vscode-sideBar-background)); --accent: var(--vscode-button-background); }
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-body { margin: 0; padding: 0 0 40px; color: var(--vscode-foreground); background: var(--vscode-editor-background); font: 13px var(--vscode-font-family); }
-header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
-header h1 { font-size: 15px; margin: 0; font-weight: 600; } header small { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.badge { margin-left: auto; padding: 2px 9px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); color: var(--muted); }
-.badge.ok { color: var(--ok); border-color: var(--ok); } .badge.bad { color: var(--bad); border-color: var(--bad); }
-main { padding: 18px 20px; display: grid; gap: var(--gap); max-width: 1100px; }
-section { border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); padding: 14px 16px; }
-section h2 { margin: 0 0 4px; font-size: 13px; font-weight: 600; } section > p { margin: 0 0 12px; color: var(--muted); }
-.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
-.tile { padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--vscode-editor-background); }
-.tile b { display: block; font-size: 18px; font-weight: 600; margin-top: 2px; } .tile span { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
-.bars { margin-top: 14px; display: grid; gap: 6px; } .bar { display: grid; grid-template-columns: 170px 1fr 80px; gap: 10px; align-items: center; }
-.bar .track { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; } .bar .fill { height: 100%; background: var(--accent); }
-.bar .n { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; } .bar .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-button { cursor: pointer; padding: 5px 12px; border-radius: 4px; border: 1px solid var(--line); color: var(--vscode-button-secondaryForeground, var(--vscode-foreground)); background: var(--vscode-button-secondaryBackground, transparent); font: inherit; }
-button.primary { color: var(--vscode-button-foreground); background: var(--accent); border-color: transparent; } button:hover:not(:disabled) { filter: brightness(1.12); } button:disabled { opacity: .5; cursor: progress; }
-label { display: grid; gap: 3px; font-size: 11px; color: var(--muted); } select, input { padding: 4px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--vscode-input-foreground); background: var(--vscode-input-background); font: inherit; min-width: 130px; }
-.form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-bottom: 10px; }
-.msg { margin-top: 10px; padding: 8px 10px; border-radius: 6px; border-left: 3px solid var(--ok); background: var(--vscode-editor-background); white-space: pre-wrap; } .msg.bad { border-left-color: var(--bad); } .msg:empty { display: none; }
-.grid { margin-top: 10px; overflow: auto; max-height: 320px; border: 1px solid var(--line); border-radius: 6px; } .grid:empty { display: none; }
-table { border-collapse: collapse; width: 100%; } th, td { text-align: left; padding: 4px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; } th { position: sticky; top: 0; background: var(--card); }
-.hint { color: var(--muted); font-size: 11px; margin-top: 6px; }
+${require('./ui').tools}
 </style></head><body>
 <header><h1>Database Tools</h1><small id="dbpath"></small><span id="health" class="badge">health: unchecked</span></header>
 <main>
