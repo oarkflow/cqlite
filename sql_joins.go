@@ -50,11 +50,45 @@ func nullExtend(row rowContext, tables []*catalog.Table, sample []rowContext) ro
 	return rowContext{Values: vals}
 }
 
+// addAliasNulls sets NULL for alias.column of every table in ref. A sample row
+// supplies those keys when the other side has rows; when it is empty nothing
+// does, and without them o.id would fall back to a bare "id" of the preserved
+// side.
+func addAliasNulls(vals map[string]any, ref ast.TableRef, tables []*catalog.Table) {
+	switch x := ref.(type) {
+	case *ast.SimpleTable:
+		name := catalog.Normalize(qname(x.Name))
+		alias := name
+		if x.Alias != nil {
+			alias = catalog.Normalize(x.Alias.Unquoted)
+		}
+		for _, t := range tables {
+			if t.Name != name && catalog.Normalize(t.Name) != name {
+				continue
+			}
+			for _, c := range t.Columns {
+				if _, ok := vals[alias+"."+c.Name]; !ok {
+					vals[alias+"."+c.Name] = nil
+				}
+			}
+			for _, rid := range []string{"rowid", "_rowid_", "oid"} {
+				if _, ok := vals[alias+"."+rid]; !ok {
+					vals[alias+"."+rid] = nil
+				}
+			}
+		}
+	case *ast.JoinTable:
+		addAliasNulls(vals, x.Left, tables)
+		addAliasNulls(vals, x.Right, tables)
+	}
+}
+
 func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []rowContext, error) {
 	lt, lr, err := buildRefRows(s, r.Left)
 	if err != nil {
 		return nil, nil, err
 	}
+	narrowRightByKeys(s, r, lr, lt)
 	rt, rr, err := buildRefRows(s, r.Right)
 	if err != nil {
 		return nil, nil, err
@@ -155,6 +189,7 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 		}
 		if !matched && (kind == ast.LeftJoin || kind == ast.FullJoin) {
 			row := nullExtend(l, rt, rr)
+			addAliasNulls(row.Values, r.Right, rt)
 			for _, c := range eqCols {
 				row.Values[c] = l.Values[c]
 			}
@@ -165,6 +200,7 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 		for i, right := range rr {
 			if !rightMatched[i] {
 				row := nullExtend(right, lt, lr)
+				addAliasNulls(row.Values, r.Left, lt)
 				// Right values win for unqualified names.
 				for k, v := range right.Values {
 					row.Values[k] = v

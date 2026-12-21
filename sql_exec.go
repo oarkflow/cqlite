@@ -1046,6 +1046,7 @@ func execSimpleSelectPlan(s *persistedState, query string, args []any) (*Rows, b
 		}
 		return nil, true, fmt.Errorf("table does not exist: %s", plan.table)
 	}
+	plan = coerceSimplePlan(t, plan, args)
 	data := s.Tables[catalog.Normalize(plan.table)]
 	if data == nil {
 		return isql.NewRows(plan.cols, nil), true, nil
@@ -1063,7 +1064,7 @@ func execSimpleSelectPlan(s *persistedState, query string, args []any) (*Rows, b
 	if plan.order.col != "" && columnCollation(t, plan.order.col) != "BINARY" {
 		return nil, false, nil
 	}
-	if plan.order.col != "" && len(plan.conds) > 0 && !simpleSelectOrderCompatible(plan, args) {
+	if plan.order.col != "" && len(plan.conds) > 0 && !simpleSelectOrderCompatible(s, t, data, plan, args) {
 		return nil, false, nil
 	}
 	width := len(projectors)
@@ -1094,7 +1095,7 @@ func execSimpleSelectPlan(s *persistedState, query string, args []any) (*Rows, b
 	emit := func(row rowVersion) {
 		out = appendSimpleSelectProjection(out, row, projectors, plan.cols)
 	}
-	postFilter := !simpleSelectAccessCoversConditions(plan, args)
+	postFilter := !simpleSelectAccessCoversConditions(t, plan, args)
 	if plan.order.col == "" {
 		if used := simpleSelectEachCandidatePosition(s, plan, data, args, func(pos int) bool {
 			if pos < 0 || pos >= len(data.Rows) {
@@ -1182,7 +1183,7 @@ func canQueryDeferredSimplePoint(s *persistedState, query string, args []any) bo
 	if plan.order.col != "" && columnCollation(table, plan.order.col) != "BINARY" {
 		return false
 	}
-	if plan.order.col != "" && !simpleSelectOrderCompatible(plan, args) {
+	if plan.order.col != "" && !simpleSelectOrderCompatible(s, table, data, plan, args) {
 		return false
 	}
 	return true
@@ -1218,7 +1219,11 @@ func simpleSelectLazyPointRow(t *catalog.Table, data *tableData, plan simpleSele
 	return row, true, err
 }
 
-func simpleSelectAccessCoversConditions(plan simpleSelectPlan, args []any) bool {
+// simpleSelectAccessCoversConditions reports whether the chosen access path
+// already guarantees every condition, so rows need no recheck. Only exact
+// lookups qualify: an integer primary-key range with integer bounds. Index
+// ranges return a superset (see indexRangeSegments).
+func simpleSelectAccessCoversConditions(t *catalog.Table, plan simpleSelectPlan, args []any) bool {
 	if len(plan.conds) == 0 {
 		return false
 	}
@@ -1227,7 +1232,7 @@ func simpleSelectAccessCoversConditions(plan simpleSelectPlan, args []any) bool 
 		return ok
 	}
 	rangeCol, _, _, ok := simpleSelectRange(plan.conds, args)
-	if !ok {
+	if !ok || !isPrimaryKeyColumn(t, rangeCol) {
 		return false
 	}
 	for _, cond := range plan.conds {
@@ -1236,7 +1241,13 @@ func simpleSelectAccessCoversConditions(plan simpleSelectPlan, args []any) bool 
 			if cond.col != rangeCol {
 				return false
 			}
-			if _, ok := simpleSelectCondValue(cond, args); !ok {
+			v, ok := simpleSelectCondValue(cond, args)
+			if !ok {
+				return false
+			}
+			switch v.(type) {
+			case int, int64:
+			default:
 				return false
 			}
 		default:
@@ -1578,10 +1589,11 @@ func simpleSelectEachCandidatePosition(s *persistedState, plan simpleSelectPlan,
 
 func eachRangeCandidatePosition(s *persistedState, table string, data *tableData, col string, start, end *rangeBound, fn func(int) bool) bool {
 	t, _ := s.Catalog.Table(table)
-	if pk := integerPrimaryKeyColumn(t); pk == col || col == "rowid" || col == "_rowid_" || col == "oid" {
-		lo, hi, ok := rowidRangeBounds(start, end)
+	start, end = coerceBound(t, col, start), coerceBound(t, col, end)
+	if isPrimaryKeyColumn(t, col) {
+		lo, hi, ok := rowidRangeBoundsSuperset(start, end)
 		if !ok {
-			return true
+			return false
 		}
 		return data.eachRangeRowID(lo, hi, fn)
 	}
@@ -1589,8 +1601,11 @@ func eachRangeCandidatePosition(s *persistedState, table string, data *tableData
 	if idxName == "" {
 		return false
 	}
-	startKey, endKey := indexRangeKeys(start, end)
-	return data.eachRangeIndexPosition(idxName, startKey, endKey, fn)
+	segs, ok := indexRangeSegments(start, end, columnCollation(t, col))
+	if !ok {
+		return false
+	}
+	return data.eachRangeSegmentPosition(idxName, segs, fn)
 }
 
 func simpleSelectOrderPositions(s *persistedState, plan simpleSelectPlan, data *tableData) []int {
@@ -1599,24 +1614,31 @@ func simpleSelectOrderPositions(s *persistedState, plan simpleSelectPlan, data *
 	}
 	t, _ := s.Catalog.Table(plan.table)
 	col := plan.order.col
-	if pk := integerPrimaryKeyColumn(t); pk == col || col == "rowid" || col == "_rowid_" || col == "oid" {
+	if isPrimaryKeyColumn(t, col) {
 		return data.rangeRowIDs(nil, nil)
 	}
 	idxName := usableIndexForColumn(s, plan.table, col)
-	if idxName == "" {
+	if idxName == "" || !data.indexOrderTrusted(idxName) {
 		return nil
 	}
-	return data.rangeIndexPositions(idxName, nil, nil)
+	return data.orderedIndexPositions(idxName)
 }
 
-func simpleSelectOrderCompatible(plan simpleSelectPlan, args []any) bool {
+func simpleSelectOrderCompatible(s *persistedState, t *catalog.Table, data *tableData, plan simpleSelectPlan, args []any) bool {
 	for _, cond := range plan.conds {
 		if cond.col == plan.order.col && cond.op == "=" {
 			return true
 		}
 	}
 	col, _, _, ok := simpleSelectRange(plan.conds, args)
-	return ok && col == plan.order.col
+	if !ok || col != plan.order.col {
+		return false
+	}
+	if isPrimaryKeyColumn(t, col) {
+		return true
+	}
+	idx := usableIndexForColumn(s, plan.table, col)
+	return idx != "" && data.indexOrderTrusted(idx)
 }
 
 func lookupSimpleSelectEquality(s *persistedState, table string, data *tableData, col string, val any) ([]int, bool) {
@@ -1639,14 +1661,10 @@ func lookupSimpleSelectEquality(s *persistedState, table string, data *tableData
 	if idxName == "" {
 		return nil, false
 	}
-	var idx catalog.Index
-	for _, candidate := range t.Indexes {
-		if candidate.Name == idxName {
-			idx = candidate
-			break
-		}
+	if val == nil {
+		return []int{}, true // col = NULL is never true
 	}
-	return data.lookupIndexPositions(idxName, runtimeIndexLookupKey(idx, val)), true
+	return data.lookupEqual(t, col, idxName, val), true
 }
 
 func eachSimpleSelectEquality(s *persistedState, table string, data *tableData, col string, val any, fn func(int) bool) bool {
@@ -1665,17 +1683,19 @@ func eachSimpleSelectEquality(s *persistedState, table string, data *tableData, 
 	if idxName == "" {
 		return false
 	}
-	var idx catalog.Index
-	for _, candidate := range t.Indexes {
-		if candidate.Name == idxName {
-			idx = candidate
-			break
+	if val == nil {
+		return true // col = NULL is never true
+	}
+	if c, _, found := t.Column(col); found && c.Type == catalog.Integer {
+		switch v := val.(type) {
+		case int64, int:
+			// The common point lookup: an integer on an INTEGER column.
+			data.eachIndexPositionBytes(idxName, runtimeIndexLookupKeyBytes(catalog.Index{Columns: []string{col}}, v), fn)
+			return true
 		}
 	}
-	key := runtimeIndexLookupKeyBytes(idx, val)
-	used := true
-	data.eachIndexPositionBytes(idxName, key, fn)
-	return used
+	data.eachEqual(t, col, idxName, val, fn)
+	return true
 }
 
 func simpleSelectRange(conds []simpleSelectCond, args []any) (string, *rangeBound, *rangeBound, bool) {
@@ -1718,7 +1738,7 @@ func simpleSelectMatches(t *catalog.Table, plan simpleSelectPlan, row rowVersion
 		} else {
 			left = row.value(t, cond.col)
 		}
-		c, ok := compareValues(left, right, columnCollation(t, cond.col))
+		c, ok := compareSQLite(left, right, columnCollation(t, cond.col))
 		if !ok {
 			return false
 		}
@@ -2285,11 +2305,13 @@ func selectSQLFromCreateView(rawSQL string) string {
 }
 
 func execDropTable(s *persistedState, st *ast.DropTableStmt, rawSQL string) (Result, error) {
+	droppedVirtual := map[string]bool{}
 	for _, t := range st.Tables {
 		if _, ok := hasVirtualTables(s, qname(t)); ok {
 			if err := execDropVirtualTable(s, qname(t)); err != nil {
 				return Result{}, err
 			}
+			droppedVirtual[catalog.Normalize(qname(t))] = true
 		}
 	}
 	if isDropViewSQL(rawSQL) {
@@ -2303,6 +2325,9 @@ func execDropTable(s *persistedState, st *ast.DropTableStmt, rawSQL string) (Res
 	}
 	for _, table := range st.Tables {
 		name := catalog.Normalize(qname(table))
+		if droppedVirtual[name] {
+			continue // a virtual table is gone with its shadow tables
+		}
 		if err := s.Catalog.DropTable(name, st.IfExists); err != nil {
 			return Result{}, err
 		}
@@ -2973,7 +2998,7 @@ func execInsert(s *persistedState, st *ast.InsertStmt, args []any) (Result, erro
 	}
 	name := qname(st.Table)
 	if vt, ok := hasVirtualTables(s, name); ok {
-		return execVTabInsert(s, st, vt)
+		return execVTabInsert(s, st, vt, args)
 	}
 	insteadOf := insteadOfTrigger(s, name, "insert")
 	t, data, err := tableForWrite(s, name)
@@ -4034,7 +4059,12 @@ func execSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error
 			// scores, so those go through the virtual-table path. Anything else
 			// (aggregates, plain scans) uses the generic executor, which reads
 			// the virtual table through buildVirtualRows.
-			if usesFTSFeatures(st) {
+			if vt.Module == "columnar" {
+				// No relevance scores here: a column called rank or score is just a column.
+				if rows, handled, err := columnarSelect(s, st, vt, simple, args); handled || err != nil {
+					return rows, err
+				}
+			} else if usesFTSFeatures(st) {
 				return execVTabSelect(s, st, vt, simple, args)
 			}
 		}
@@ -4377,7 +4407,9 @@ func fastSingleTableSelect(s *persistedState, st *ast.SelectStmt, args []any) (*
 				continue
 			}
 			row := data.Rows[pos]
-			if row.Deleted != 0 {
+			// Candidates are a superset (an index range, one conjunct of an AND):
+			// the whole predicate decides.
+			if row.Deleted != 0 || !predicate(row) {
 				continue
 			}
 			for _, p := range projectors {
@@ -4983,6 +5015,7 @@ func candidatePositions(s *persistedState, table string, data *tableData, where 
 		return nil
 	}
 	t, _ := s.Catalog.Table(table)
+	val = coerceForColumn(t, col, val)
 	if pk := integerPrimaryKeyColumn(t); pk == col || col == "rowid" || col == "_rowid_" || col == "oid" {
 		id, ok := asInt(val)
 		if !ok {
@@ -4998,8 +5031,10 @@ func candidatePositions(s *persistedState, table string, data *tableData, where 
 	if idxName == "" {
 		return nil
 	}
-	idx := catalog.Index{Name: idxName, Columns: []string{col}}
-	return data.lookupIndexPositions(idxName, runtimeIndexLookupKey(idx, val))
+	if val == nil {
+		return []int{}
+	}
+	return data.lookupEqual(t, col, idxName, val)
 }
 
 type rangeBound struct {
@@ -5009,10 +5044,11 @@ type rangeBound struct {
 
 func rangeCandidatePositions(s *persistedState, table string, data *tableData, col string, start, end *rangeBound) []int {
 	t, _ := s.Catalog.Table(table)
-	if pk := integerPrimaryKeyColumn(t); pk == col || col == "rowid" || col == "_rowid_" || col == "oid" {
-		lo, hi, ok := rowidRangeBounds(start, end)
+	start, end = coerceBound(t, col, start), coerceBound(t, col, end)
+	if isPrimaryKeyColumn(t, col) {
+		lo, hi, ok := rowidRangeBoundsSuperset(start, end)
 		if !ok {
-			return []int{}
+			return nil
 		}
 		return data.rangeRowIDs(lo, hi)
 	}
@@ -5020,48 +5056,11 @@ func rangeCandidatePositions(s *persistedState, table string, data *tableData, c
 	if idxName == "" {
 		return nil
 	}
-	startKey, endKey := indexRangeKeys(start, end)
-	return data.rangeIndexPositions(idxName, startKey, endKey)
-}
-
-func rowidRangeBounds(start, end *rangeBound) (*int64, *int64, bool) {
-	var lo, hi *int64
-	if start != nil {
-		v, ok := asInt(start.value)
-		if !ok {
-			return nil, nil, false
-		}
-		if !start.inclusive {
-			v++
-		}
-		lo = &v
+	segs, ok := indexRangeSegments(start, end, columnCollation(t, col))
+	if !ok {
+		return nil
 	}
-	if end != nil {
-		v, ok := asInt(end.value)
-		if !ok {
-			return nil, nil, false
-		}
-		if end.inclusive {
-			v++
-		}
-		hi = &v
-	}
-	return lo, hi, true
-}
-
-func indexRangeKeys(start, end *rangeBound) ([]byte, []byte) {
-	var startKey, endKey []byte
-	if start != nil {
-		startKey = []byte(runtimeValueKey(start.value))
-	}
-	if end != nil {
-		if end.inclusive {
-			endKey = append([]byte(runtimeValueKey(end.value)), 0xff)
-		} else {
-			endKey = []byte(runtimeValueKey(end.value))
-		}
-	}
-	return startKey, endKey
+	return data.rangeSegmentPositions(idxName, segs)
 }
 
 func runtimeIndexLookupKey(idx catalog.Index, val any) string {
@@ -5697,6 +5696,10 @@ func buildRowSetWhere(s *persistedState, refs []ast.TableRef, where ast.Expr) ([
 }
 
 func buildRowSetForSelect(s *persistedState, refs []ast.TableRef, where ast.Expr, args []any) ([]*catalog.Table, []rowContext, error) {
+	if len(refs) > 1 || (len(refs) == 1 && isJoinRef(refs[0])) {
+		computeLeafFilters(s, refs, where, args)
+		defer func() { s.leafKeep = nil }()
+	}
 	if len(refs) == 1 && len(s.outerRows) == 0 {
 		if simple, ok := refs[0].(*ast.SimpleTable); ok {
 			name := qname(simple.Name)
@@ -5704,25 +5707,41 @@ func buildRowSetForSelect(s *persistedState, refs []ast.TableRef, where ast.Expr
 			if n := catalog.Normalize(name); n == "sqlite_schema" || n == "sqlite_master" {
 				isCTE = true // synthetic catalog table: no index pushdown
 			}
-			if col, val, ok, err := indexedEqualityPredicate(where, args); err != nil {
-				return nil, nil, err
-			} else if ok && !isCTE {
-				if rows, used, err := buildIndexedRows(s, simple, col, val); used || err != nil {
-					if err != nil {
-						return nil, nil, err
-					}
-					t, _ := s.Catalog.Table(name)
-					return []*catalog.Table{t}, rows, nil
+			if !isCTE {
+				// The whole WHERE still runs on the rows returned, so any one
+				// indexed conjunct may narrow them: `src = ? AND type IN (...)`.
+				conj := splitConjuncts(where)
+				if len(conj) == 0 {
+					conj = []ast.Expr{where}
 				}
-			} else if col, start, end, ok, err := indexedRangePredicate(where, args); err != nil {
-				return nil, nil, err
-			} else if ok && !isCTE {
-				if rows, used, err := buildRangeRows(s, simple, col, start, end); used || err != nil {
-					if err != nil {
-						return nil, nil, err
+				try := func(e ast.Expr) (*catalog.Table, []rowContext, bool, error) {
+					if col, val, ok, err := indexedEqualityPredicate(e, args); err != nil {
+						return nil, nil, false, err
+					} else if ok {
+						if rows, used, err := buildIndexedRows(s, simple, col, val); used || err != nil {
+							t, _ := s.Catalog.Table(name)
+							return t, rows, true, err
+						}
+					} else if col, start, end, ok, err := indexedRangePredicate(e, args); err != nil {
+						return nil, nil, false, err
+					} else if ok {
+						if rows, used, err := buildRangeRows(s, simple, col, start, end); used || err != nil {
+							t, _ := s.Catalog.Table(name)
+							return t, rows, true, err
+						}
 					}
-					t, _ := s.Catalog.Table(name)
-					return []*catalog.Table{t}, rows, nil
+					return nil, nil, false, nil
+				}
+				// The whole expression first (a range on one column spans two conjuncts), then each part.
+				for _, e := range append([]ast.Expr{where}, conj...) {
+					if e == nil {
+						continue
+					}
+					if t, rows, used, err := try(e); err != nil {
+						return nil, nil, err
+					} else if used {
+						return []*catalog.Table{t}, rows, nil
+					}
 				}
 			}
 		}
@@ -5785,6 +5804,7 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 	if data == nil {
 		return nil, false, nil
 	}
+	val = coerceForColumn(t, col, val)
 	if pk := integerPrimaryKeyColumn(t); pk == col || col == "rowid" || col == "_rowid_" || col == "oid" {
 		id, ok := asInt(val)
 		if !ok {
@@ -5801,9 +5821,11 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 	if idxName == "" {
 		return nil, false, nil
 	}
-	idx := catalog.Index{Name: idxName, Columns: []string{col}}
 	rows := make([]rowContext, 0, 4)
-	data.eachIndexPosition(idxName, runtimeIndexLookupKey(idx, val), func(pos int) bool {
+	if val == nil {
+		return rows, true, nil // col = NULL is never true
+	}
+	data.eachEqual(t, col, idxName, val, func(pos int) bool {
 		if pos < 0 || pos >= len(data.Rows) || data.Rows[pos].Deleted != 0 {
 			return true
 		}
@@ -6019,18 +6041,60 @@ func countParams(expr ast.Expr) int {
 	}
 }
 
+// comparisonCollation picks the collation of `left op right` the way SQLite
+// does: an explicit COLLATE wins; otherwise the left operand's column collation
+// (BINARY included) if the left operand is a column; otherwise the right's.
+func comparisonCollation(tables []*catalog.Table, left, right ast.Expr) string {
+	if c, ok := left.(*ast.CollateExpr); ok {
+		return strings.ToUpper(c.Collation)
+	}
+	if c, ok := right.(*ast.CollateExpr); ok {
+		return strings.ToUpper(c.Collation)
+	}
+	for _, e := range []ast.Expr{left, right} {
+		if c, ok := lookupColumn(tables, e); ok {
+			if c.Collation == "" {
+				return "BINARY"
+			}
+			return strings.ToUpper(c.Collation)
+		}
+	}
+	return "BINARY"
+}
+
+// lookupColumn finds the column an expression names among the FROM tables,
+// honouring a table qualifier that matches a table name (aliases are not
+// tracked, so a qualifier that matches none falls back to the first table with
+// that column name).
+func lookupColumn(tables []*catalog.Table, expr ast.Expr) (catalog.Column, bool) {
+	col := exprColumnName(expr)
+	if col == "" {
+		return catalog.Column{}, false
+	}
+	if q, ok := expr.(*ast.QualifiedIdent); ok && len(q.Parts) >= 2 {
+		qual := catalog.Normalize(q.Parts[len(q.Parts)-2].Unquoted)
+		for _, t := range tables {
+			if catalog.Normalize(t.Name) == qual {
+				if c, _, ok := t.Column(col); ok {
+					return c, true
+				}
+			}
+		}
+	}
+	for _, t := range tables {
+		if c, _, ok := t.Column(col); ok {
+			return c, true
+		}
+	}
+	return catalog.Column{}, false
+}
+
 func collationForExpr(tables []*catalog.Table, expr ast.Expr) string {
 	if c, ok := expr.(*ast.CollateExpr); ok {
 		return strings.ToUpper(c.Collation)
 	}
-	col := exprColumnName(expr)
-	if col == "" {
-		return "BINARY"
-	}
-	for _, t := range tables {
-		if c, _, ok := t.Column(col); ok && c.Collation != "" {
-			return strings.ToUpper(c.Collation)
-		}
+	if c, ok := lookupColumn(tables, expr); ok && c.Collation != "" {
+		return strings.ToUpper(c.Collation)
 	}
 	return "BINARY"
 }
@@ -6088,6 +6152,9 @@ func usableAccessForColumn(s *persistedState, table, col string) (string, bool) 
 func buildRefRows(s *persistedState, ref ast.TableRef) ([]*catalog.Table, []rowContext, error) {
 	switch r := ref.(type) {
 	case *ast.SimpleTable:
+		if f := s.leafKeep[r]; f != nil {
+			return buildFilteredRows(s, r, f)
+		}
 		return buildSimpleRows(s, r, nil)
 	case *ast.JoinTable:
 		return buildJoinRows(s, r)
@@ -8018,11 +8085,7 @@ func evalExprState(s *persistedState, expr ast.Expr, row map[string]any, b *bind
 		}
 		collate := collationOf(e.Left, e.Right)
 		if collate == "BINARY" && s != nil && len(s.currentTables) > 0 {
-			if c := collationForExpr(s.currentTables, e.Left); c != "BINARY" {
-				collate = c
-			} else {
-				collate = collationForExpr(s.currentTables, e.Right)
-			}
+			collate = comparisonCollation(s.currentTables, e.Left, e.Right)
 		}
 		if s != nil && len(s.currentTables) > 0 {
 			left, right = applyComparisonAffinity(s.currentTables, e.Left, left, e.Right, right)
@@ -9030,4 +9093,51 @@ func collectReturning(s *persistedState, t *catalog.Table, cols []ast.SelectColu
 		s.returning.cols = outCols
 	}
 	s.returning.rows = append(s.returning.rows, out)
+}
+
+// buildFilteredRows reads a table through a pushed-down filter.
+func buildFilteredRows(s *persistedState, r *ast.SimpleTable, f *leafFilter) ([]*catalog.Table, []rowContext, error) {
+	name := qname(r.Name)
+	t, _ := s.Catalog.Table(name)
+	data := s.Tables[catalog.Normalize(name)]
+	var rows []rowContext
+	emit := func(row rowVersion) {
+		if row.Deleted == 0 && (f.keep == nil || f.keep(row)) {
+			rows = append(rows, rowToContext(name, r, t, row))
+		}
+	}
+	if f.hasPositions {
+		for _, p := range f.positions {
+			if p >= 0 && p < len(data.Rows) {
+				emit(data.Rows[p])
+			}
+		}
+	} else {
+		for _, row := range data.Rows {
+			emit(row)
+		}
+	}
+	return []*catalog.Table{t}, rows, nil
+}
+
+// ExpandInsertRows turns the payload of `INSERT ... VALUES :rows` (a map or
+// struct for one row, or a slice of them) into value rows in the order of
+// columns. It is what the engine itself does, exposed for layers that must
+// look at the rows before they are inserted (the shard router routes by key).
+func ExpandInsertRows(value any, columns []string) ([][]any, error) {
+	cols := make([]catalog.Column, len(columns))
+	for i, c := range columns {
+		cols[i] = catalog.Column{Name: catalog.Normalize(c)}
+	}
+	rows, ok, err := insertObjectRows(value, cols)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		if len(cols) == 1 {
+			return [][]any{{value}}, nil
+		}
+		return nil, errors.New("insert row source must be a map, a struct or a slice of them")
+	}
+	return rows, nil
 }

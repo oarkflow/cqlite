@@ -347,3 +347,109 @@ has no latency; over real links add one round trip to the slowest quorum
 member. Most of the 0.4 ms is applying the statement in a transaction that also
 records the applied index. A linearizable read costs one heartbeat round
 (confirming leadership with a quorum) and no log entry.
+
+## Sharding (`shard`)
+
+Four in-process shards (no network) against one database holding the same rows
+(`make bench-shard`; 4,000 customers, 20,000 orders unless noted). The router
+runs shard queries in parallel, so the scatter gains come from using several
+cores; over a network each shard adds a round trip.
+
+| Benchmark | Router | One database | |
+|---|---:|---:|---|
+| Point read by shard key | 5.3 µs | 2.5 µs | router adds ~2.8 µs (parse and plan) |
+| `ORDER BY ... LIMIT 20` over all shards | 15.7 ms | 52 ms | 3.3× |
+| `GROUP BY` with count, sum, avg | 8.0 ms | 20 ms | 2.5× |
+| Co-located join + `GROUP BY` | 37 ms | 97 ms | 2.6× |
+| Subquery (gathered to the router) | 536 ms | 425 ms | the fallback moves the data |
+| Point `UPDATE` on an unindexed column | 0.69 ms | 2.4 ms | each shard scans a quarter of the rows |
+
+Scan scaling (one aggregate over 100,000 rows, 10 cores): 1 shard 135 ms,
+2 shards 82 ms, 4 shards 43 ms, 8 shards 36 ms.
+
+Writes: a transaction on one shard takes 1.3 ms; the same statements spread over
+two shards take 3.0 ms (two-phase commit adds a validating run, a decision
+record and a commit on each shard). Bulk inserts of 100 rows per statement run at
+19,000 rows/s on one shard and 18,000 rows/s over four shards: the spread
+inserts are atomic (two-phase) and the per-statement work is dominated by the
+engine's insert path, so sharding does not speed up this particular load.
+
+Joins and filters (engine, `make bench` core set): `CoreJoinPointFilter`
+(`c JOIN o ON o.cid = c.id WHERE c.id = ?`, 4,000 x 20,000 rows, index on
+`o.cid`) went from 17 ms to 29 µs. Two changes: WHERE conjuncts on one table
+(`=`, ranges, `IN`, `BETWEEN`) are applied while that table is read, using the
+primary key or an index for equalities; and when the left side has at most 64
+rows, the right table is read through its index on the ON column instead of
+being materialised. Without an index on the join column the right side is still
+read in full: the router benchmark above (`orders.customer_id` has no index)
+takes 16.9 ms on one database and 3.9 ms on a shard, down from 96 ms and 22 ms
+(the filter on `customers` is pushed, the orders scan is not).
+
+## Graph (`graph`)
+
+5,000 nodes, 25,000 edges, in-memory (`go test ./graph -bench Match`).
+
+| Query | Time |
+|---|---:|
+| `(a)-[:KNOWS]->(b) WHERE id(a) = $id` | 0.12 ms |
+| two hops from one node, `count(DISTINCT c)` | 0.55 ms |
+| reachable in 1..3 hops from one node | 74 ms |
+| `(a:Person)-[:KNOWS]->(b) WHERE b.age > 70`, count (all edges) | 332 ms |
+| `ShortestPath` between two nodes (BFS over indexed edge lookups) | 12 ms |
+
+What the first numbers needed: `WHERE` conjuncts that mention only the start node
+of a variable-length path are pushed into the recursive CTE's seed (reach 1..3
+was 29.7 s, a walk from every node), and a single-table SELECT now narrows by
+any indexed conjunct of its WHERE, not only a top-level equality (`src = ? AND
+type IN (...)` scanned the edge table: shortest path 12.7 s, now 12 ms). The
+property filter row is the cost of `json_extract` on every row (about 13 µs);
+properties you filter on constantly belong in a column or an expression index.
+
+## LSM store (`lsm`)
+
+One goroutine, default options (4 MiB memtable, WAL without fsync per write),
+32-byte values (`make bench` style: `go test ./lsm -bench .`).
+
+| Benchmark | Result |
+|---|---|
+| sequential `Put` | 3.0 µs (330,000/s) |
+| random `Put` | 3.8 µs |
+| `Write` of 1,000-put batches | 1.1 million puts/s |
+| `Get`, present (300,000 keys, several files) | 6.2 µs (one 4 KB block read and decoded; there is no block cache) |
+| `Get`, absent | 0.27 µs (key-range and bloom filter checks) |
+| scan of 1,000 keys | 151 µs |
+
+## Column store (`columnar`)
+
+500,000 rows (int, int, float, text, bool, text) in the column store and in a
+cqlite row table; 11 bytes/row encoded against ~40 raw. Same SQL on both
+(`go test ./columnar -bench Analytics`).
+
+| Query | Column store | Row store |
+|---|---:|---:|
+| `sum(amount), count(*)` | 3.1 ms | 450 ms |
+| filter two columns, `sum` | 0.76 ms | 672 ms |
+| `GROUP BY region` with count, avg | 1.6 ms | 549 ms |
+| `GROUP BY cat, region`, sum | 13.7 ms | 648 ms |
+| `id BETWEEN` a narrow range (zone maps skip 30 of 31 groups) | 0.20 ms | 559 ms |
+| append | 6.5 million rows/s | |
+
+The row store's numbers are the engine's generic scan (about 1 µs per row), so the
+ratio says how much a column layout, typed loops and pruning buy; it is not a
+claim about other databases.
+
+### The column store as a SQL table
+
+The same aggregates through SQL on `CREATE VIRTUAL TABLE ... USING columnar`
+and on a row table, 200,000 rows (`go test -bench CoreColumnarSQL`):
+
+| Query | Columnar table | Row table |
+|---|---:|---:|
+| `sum(amount), count(*)` | 3.9 ms | 159 ms |
+| `GROUP BY region` with count, avg, filter | 2.1 ms | 248 ms |
+| `count(*)` over a narrow `id BETWEEN` | 1.6 ms | 198 ms |
+
+Decoded groups are cached by the identity of their BLOB, so the first query after
+a write or a restart pays the decode (gob, about a millisecond per 16,384-row
+group) and later ones do not. The standalone `columnar.Table` is faster still
+because it keeps groups in memory and prunes before decoding.

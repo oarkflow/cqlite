@@ -65,7 +65,7 @@ clean-extension:
 	@rm -rf "$(EXTENSION_DIR)"
 	@echo "Removed $(EXTENSION_DIR)"
 
-.PHONY: test race bench bench-modern bench-compare build
+.PHONY: test race bench bench-modern bench-cluster bench-shard bench-compare build
 test:
 	go vet ./...
 	go test ./...
@@ -78,6 +78,12 @@ race:
 bench-modern:
 	go test -run '^$$' -bench 'Benchmark(Log|Events|Workflow|Jobs|Sec|Temporal|Branch|View|Sync|Live|Advisor|Cache|AutoIndex|Search|KV|UpdateVersioned|Import|Export|Change)' -benchmem -benchtime=100ms .
 	go test -run '^$$' -bench . -benchmem -benchtime=100ms ./server/httpapi ./internal/geo
+
+bench-cluster:
+	go test -run '^$$' -bench . -benchmem -benchtime=1s ./cluster
+
+bench-shard:
+	go test -run '^$$' -bench Shard -benchmem -benchtime=1s ./shard
 
 # A/B the core benchmarks against a baseline ref: make bench-compare BASE=HEAD
 bench-compare:

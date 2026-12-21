@@ -59,6 +59,27 @@ Modern additions:
 - **Replication**: `cluster.Open` replicates a database across nodes with Raft
   (`cluster/raft` is a standalone, dependency-free implementation): a node can
   crash and nothing acknowledged is lost. See `examples/cluster`.
+- **Sharding**: `shard.Open` spreads tables over several databases or
+  replicated groups behind one SQL interface: hash or range placement by a shard
+  key, reference tables copied everywhere, key lookups routed to one shard,
+  scatter-gather for ORDER BY/LIMIT/DISTINCT and aggregates, co-located joins
+  pushed down, anything else answered correctly by gathering, atomic multi-shard
+  writes (two-phase commit with a durable decision log) and online `AddShard`
+  rebalancing. Named parameters and `VALUES :rows` payloads work through the
+  router. See `examples/sharding`.
+- **Graph**: `graph.Open(ctx, db, "social")` stores nodes and edges in two
+  tables and runs Cypher `MATCH ... WHERE ... RETURN` (variable-length paths,
+  aggregates, `$params`) by compiling it to SQL. See `examples/graph`.
+- **LSM and column stores**: `lsm` is an embeddable key-value LSM tree
+  (batches, snapshots, iterators, crash recovery); `columnar` is an append-only
+  column store with zone maps and a SQL subset for analytics, 150x+ faster
+  than the row scan on aggregates. The column store is also a SQL table:
+  `CREATE VIRTUAL TABLE t USING columnar(ts INTEGER, region TEXT, ...)`, append-only,
+  queried with ordinary SELECTs. See `examples/lsm_columnar`.
+- **Multi-region**: `region.Group` places the Raft leader in a home region,
+  serves reads strong, nearest or bounded-stale from a client's region, survives
+  losing a region, and `shard.TableSpec.Lists` keeps each region's rows on that
+  region's own group. See `examples/multiregion`.
 
 - **Change log, events and workflows**: `EnableChangeLog` (durable, resumable
   consumers), declarative events with `EmitOn` (row changes become events in
@@ -196,9 +217,9 @@ wal_checkpoint`, `VACUUM`, `ANALYZE` (persisted table/index statistics),
 - `QueryEach` streams to your callback but results are materialized
   internally; there is no spill-to-disk sort/hash yet.
 - Vector/geo indexes are in-memory and rebuilt on demand, not persisted
-  SQL index types. No replication, branching, columnar/HTAP, or
-  row-level security yet — authorizer + RBAC grants + masking functions
-  are the current access-control layer.
+  SQL index types. The column store (`USING columnar`) is append-only. Replication is fixed-membership
+  Raft (`cluster`); sharding (`shard`) has no cross-shard snapshot reads, global
+  UNIQUE constraints (other than the shard key) or foreign keys.
 - PostgreSQL wire support is the simple-query subset (no extended
   protocol/prepared statements over the wire). There is no MySQL wire
   protocol; use binary/postgres/http.

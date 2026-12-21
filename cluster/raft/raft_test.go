@@ -570,3 +570,36 @@ func TestChaos(t *testing.T) {
 	})
 	t.Logf("%d writes acknowledged, %d lost, %d entries in the log", n, lost, len(ref))
 }
+
+type nullMachine struct{}
+
+func (nullMachine) Apply(Entry) any           { return nil }
+func (nullMachine) Snapshot() ([]byte, error) { return nil, nil }
+func (nullMachine) Restore([]byte) error      { return nil }
+
+// A delayed duplicate AppendEntries (older PrevLogIndex, no entries) carries a
+// LeaderCommit the follower has already passed; it must not pull the commit
+// index back.
+func TestStaleAppendDoesNotLowerCommitIndex(t *testing.T) {
+	n, err := NewNode(Config{ID: "b", Peers: []string{"a", "b", "c"}, Storage: NewMemoryStorage(), Machine: nullMachine{}, SnapshotThreshold: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []Entry
+	for i := uint64(1); i <= 5; i++ {
+		entries = append(entries, Entry{Index: i, Term: 1, Kind: KindNormal, Data: []byte("x")})
+	}
+	if r := n.HandleAppend(AppendRequest{Term: 1, Leader: "a", Entries: entries, LeaderCommit: 3}); !r.Success {
+		t.Fatalf("append rejected: %+v", r)
+	}
+	if c := n.Status().CommitIndex; c != 3 {
+		t.Fatalf("commit = %d, want 3", c)
+	}
+	// An older retransmission (prev 1, nothing new) that carries a newer commit.
+	if r := n.HandleAppend(AppendRequest{Term: 1, Leader: "a", PrevLogIndex: 1, PrevLogTerm: 1, LeaderCommit: 5}); !r.Success {
+		t.Fatalf("stale append rejected: %+v", r)
+	}
+	if c := n.Status().CommitIndex; c < 3 {
+		t.Fatalf("commit moved backwards to %d", c)
+	}
+}

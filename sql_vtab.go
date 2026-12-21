@@ -105,6 +105,16 @@ func vtabTableSchema(vt *VirtualTable, name string) *catalog.Table {
 				typ, decl = catalog.Real, "REAL"
 			}
 		}
+		if vt.Module == "columnar" {
+			if ts := strings.Split(vt.ModuleKV["types"], ","); i < len(ts) {
+				switch ts[i] {
+				case "INTEGER", "BOOLEAN":
+					typ, decl = catalog.Integer, "INTEGER"
+				case "REAL":
+					typ, decl = catalog.Real, "REAL"
+				}
+			}
+		}
 		cols = append(cols, catalog.Column{Name: catalog.Normalize(c), Type: typ, DeclType: decl})
 	}
 	return &catalog.Table{Name: name, Columns: cols}
@@ -520,7 +530,7 @@ func ftsColumnIndex(e ast.Expr, vt *VirtualTable) int {
 }
 
 // execVTabInsert applies an INSERT to a virtual table.
-func execVTabInsert(s *persistedState, st *ast.InsertStmt, vt *VirtualTable) (Result, error) {
+func execVTabInsert(s *persistedState, st *ast.InsertStmt, vt *VirtualTable, args []any) (Result, error) {
 	inst, err := openVTab(s, vt)
 	if err != nil {
 		return Result{}, err
@@ -575,7 +585,7 @@ func execVTabInsert(s *persistedState, st *ast.InsertStmt, vt *VirtualTable) (Re
 	var last int64
 	var affected int64
 	if st.Select != nil {
-		rows, err := execSelect(s, st.Select, nil)
+		rows, err := execSelect(s, st.Select, args)
 		if err != nil {
 			return Result{}, err
 		}
@@ -593,9 +603,30 @@ func execVTabInsert(s *persistedState, st *ast.InsertStmt, vt *VirtualTable) (Re
 		}
 		return Result{RowsAffected: affected, LastInsertID: last}, nil
 	}
+	if st.ValuesExpr != nil {
+		// VALUES :rows - one row object or a list of them.
+		schema := vtabTableSchema(vt, vt.Name)
+		target := make([]catalog.Column, len(cols))
+		for i, ci := range cols {
+			target[i] = schema.Columns[ci]
+		}
+		expanded, err := expandInsertValuesExpr(s, st.ValuesExpr, args, target)
+		if err != nil {
+			return Result{}, err
+		}
+		for _, values := range expanded {
+			id, err := emit(values)
+			if err != nil {
+				return Result{}, err
+			}
+			last = id
+			affected++
+		}
+		return Result{RowsAffected: affected, LastInsertID: last}, nil
+	}
 	for _, valueExprs := range st.Values {
 		values := make([]any, 0, len(valueExprs))
-		b := binder{args: nil}
+		b := binder{args: args}
 		for _, e := range valueExprs {
 			v, err := evalExpr(e, nil, &b)
 			if err != nil {
@@ -618,6 +649,9 @@ func execVTabDelete(s *persistedState, st *ast.DeleteStmt, vt *VirtualTable) (Re
 	inst, err := openVTab(s, vt)
 	if err != nil {
 		return Result{}, err
+	}
+	if _, ok := inst.(*columnarInstance); ok {
+		return Result{}, inst.Delete(0)
 	}
 	ids := inst.RowIDs()
 	var affected int64
@@ -698,6 +732,9 @@ func execVTabUpdate(s *persistedState, st *ast.UpdateStmt, vt *VirtualTable) (Re
 	inst, err := openVTab(s, vt)
 	if err != nil {
 		return Result{}, err
+	}
+	if _, ok := inst.(*columnarInstance); ok {
+		return Result{}, inst.Update(0, nil)
 	}
 	residual := stripMatchPredicate(st.Where)
 	ids := inst.RowIDs()

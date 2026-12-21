@@ -110,3 +110,19 @@ func TestExamplesAreDocumented(t *testing.T) {
 		}
 	}
 }
+
+// Named parameters (cqlite.Named, :name) are part of the API surface, so the
+// examples that show the main entry points must keep using them: a regression in
+// how a layer (the router, a server) treats them would then fail a run.
+func TestExamplesUseNamedParameters(t *testing.T) {
+	for _, name := range []string{"quickstart", "database_sql", "sharding", "multiregion", "graph", "lsm_columnar"} {
+		src, err := os.ReadFile(filepath.Join(name, "main.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(src)
+		if !strings.Contains(text, "Named(") && !strings.Contains(text, "sql.Named") {
+			t.Errorf("%s: no named parameter in use", name)
+		}
+	}
+}

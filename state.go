@@ -91,6 +91,8 @@ type persistedState struct {
 	// spanning multiple attached databases. It disables single-database fast
 	// plans and makes table lookup honor schema-qualified names.
 	compositeRead bool
+	// leafKeep holds filters pushed into join inputs for the SELECT being built.
+	leafKeep map[*ast.SimpleTable]*leafFilter
 
 	// outerRows is the correlated-subquery scope stack: each entry is the
 	// outer query row visible inside a subquery. Never serialized.

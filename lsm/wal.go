@@ -1,0 +1,101 @@
+package lsm
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"hash/crc32"
+	"io"
+	"os"
+)
+
+type wal struct {
+	f    *os.File
+	w    *bufio.Writer
+	sync bool
+}
+
+func openWAL(path string, sync bool) (*wal, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return &wal{f: f, w: bufio.NewWriterSize(f, 1<<16), sync: sync}, nil
+}
+
+func encodeBatch(firstSeq uint64, ops []batchOp) []byte {
+	var b bytes.Buffer
+	var tmp [binary.MaxVarintLen64]byte
+	binary.LittleEndian.PutUint64(tmp[:8], firstSeq)
+	b.Write(tmp[:8])
+	n := binary.PutUvarint(tmp[:], uint64(len(ops)))
+	b.Write(tmp[:n])
+	for _, o := range ops {
+		b.WriteByte(byte(o.kind))
+		n = binary.PutUvarint(tmp[:], uint64(len(o.key)))
+		b.Write(tmp[:n])
+		n = binary.PutUvarint(tmp[:], uint64(len(o.val)))
+		b.Write(tmp[:n])
+		b.Write(o.key)
+		b.Write(o.val)
+	}
+	return b.Bytes()
+}
+
+func (w *wal) append(payload []byte) error {
+	var hdr [8]byte
+	binary.LittleEndian.PutUint32(hdr[0:], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(hdr[4:], crc32.ChecksumIEEE(payload))
+	w.w.Write(hdr[:])
+	w.w.Write(payload)
+	if err := w.w.Flush(); err != nil {
+		return err
+	}
+	if w.sync {
+		return w.f.Sync()
+	}
+	return nil
+}
+
+func (w *wal) close() error {
+	w.w.Flush()
+	w.f.Sync()
+	return w.f.Close()
+}
+
+// replayWAL calls fn for every complete record; a torn or corrupt tail (a crash
+// mid-write) ends the replay without error.
+func replayWAL(path string, fn func(firstSeq uint64, ops []batchOp)) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	for {
+		var hdr [8]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return nil
+		}
+		n := binary.LittleEndian.Uint32(hdr[0:])
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(r, payload); err != nil || crc32.ChecksumIEEE(payload) != binary.LittleEndian.Uint32(hdr[4:]) {
+			return nil
+		}
+		first := binary.LittleEndian.Uint64(payload[:8])
+		br := bytes.NewReader(payload[8:])
+		cnt, _ := binary.ReadUvarint(br)
+		ops := make([]batchOp, 0, cnt)
+		for i := uint64(0); i < cnt; i++ {
+			k, _ := br.ReadByte()
+			kl, _ := binary.ReadUvarint(br)
+			vl, _ := binary.ReadUvarint(br)
+			key := make([]byte, kl)
+			val := make([]byte, vl)
+			br.Read(key)
+			br.Read(val)
+			ops = append(ops, batchOp{kind: kind(k), key: key, val: val})
+		}
+		fn(first, ops)
+	}
+}

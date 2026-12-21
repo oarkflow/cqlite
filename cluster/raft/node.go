@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -229,7 +230,11 @@ func (n *Node) tickLoop() {
 }
 
 // campaign runs a pre-vote and, if a quorum would vote for this node, a real election.
-func (n *Node) campaign() {
+func (n *Node) campaign() { n.campaignOpt(false) }
+
+// campaignOpt runs an election; force skips the pre-vote (a leadership transfer
+// the current leader asked for).
+func (n *Node) campaignOpt(force bool) {
 	n.mu.Lock()
 	if n.stopped || n.role == Leader {
 		n.mu.Unlock()
@@ -239,7 +244,7 @@ func (n *Node) campaign() {
 	lastIdx, lastTerm := n.lastIndex(), n.lastTerm()
 	n.mu.Unlock()
 
-	if len(n.cfg.Peers) > 1 && !n.gather(VoteRequest{Term: term + 1, Candidate: n.id, LastLogIndex: lastIdx, LastLogTerm: lastTerm, PreVote: true}, term) {
+	if !force && len(n.cfg.Peers) > 1 && !n.gather(VoteRequest{Term: term + 1, Candidate: n.id, LastLogIndex: lastIdx, LastLogTerm: lastTerm, PreVote: true}, term) {
 		return
 	}
 	n.mu.Lock()
@@ -608,9 +613,16 @@ func (n *Node) HandleAppend(req AppendRequest) AppendResponse {
 		break
 	}
 	if req.LeaderCommit > n.commit {
+		// Never move backwards: a delayed duplicate with an older PrevLogIndex
+		// has a smaller "last new entry" than what is already committed.
 		last := req.PrevLogIndex + uint64(len(req.Entries))
-		n.commit = min(req.LeaderCommit, last)
-		n.kickApply()
+		if c := min(req.LeaderCommit, last); c > n.commit {
+			n.commit = c
+			n.kickApply()
+		}
+	}
+	if req.TimeoutNow && n.role != Leader {
+		go n.campaignOpt(true)
 	}
 	return AppendResponse{Term: n.term, Success: true, LastIndex: n.lastIndex()}
 }
@@ -861,9 +873,82 @@ func (n *Node) Leader() string {
 	return n.leader
 }
 
+// Stopped reports whether Stop has been called.
+func (n *Node) Stopped() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.stopped
+}
+
 // IsLeader reports whether this node believes it is the leader.
 func (n *Node) IsLeader() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.role == Leader
+}
+
+// TransferLeadership hands leadership to target: the leader brings it up to
+// date, then tells it to start an election, which it wins because its log is
+// complete. It returns once target is the leader, or with an error if the
+// transfer did not happen (the caller stays leader or a new election decides).
+func (n *Node) TransferLeadership(ctx context.Context, target string) error {
+	n.mu.Lock()
+	if n.role != Leader {
+		leader := n.leader
+		n.mu.Unlock()
+		return &NotLeaderError{Leader: leader}
+	}
+	if target == n.id {
+		n.mu.Unlock()
+		return nil
+	}
+	if _, ok := n.kick[target]; !ok {
+		n.mu.Unlock()
+		return fmt.Errorf("raft: unknown node %q", target)
+	}
+	term := n.term
+	n.mu.Unlock()
+	for {
+		n.mu.Lock()
+		if n.role != Leader || n.term != term {
+			n.mu.Unlock()
+			break
+		}
+		caught := n.match[target] >= n.lastIndex()
+		var req AppendRequest
+		if caught {
+			req = AppendRequest{Term: term, Leader: n.id, PrevLogIndex: n.lastIndex(), PrevLogTerm: n.lastTerm(), LeaderCommit: n.commit, TimeoutNow: true}
+		}
+		n.mu.Unlock()
+		if caught {
+			rctx, cancel := context.WithTimeout(ctx, 2*n.cfg.ElectionTimeout)
+			_, err := n.cfg.Transport.AppendEntries(rctx, target, req)
+			cancel()
+			if err != nil {
+				return err
+			}
+			break
+		}
+		n.kickPeers()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+	// Wait for the target to take over.
+	for {
+		n.mu.Lock()
+		l := n.leader
+		role := n.role
+		n.mu.Unlock()
+		if role != Leader && l == target {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
 }

@@ -352,3 +352,22 @@ func TestOverHTTP(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestEncodeArgsCoversGoNumericTypes(t *testing.T) {
+	in := []any{int8(-3), int16(300), int32(7), uint8(200), uint16(60000), uint32(4000000000), uint(5), uint64(6), float32(1.5), nil, "s", []byte{1}, true}
+	enc, err := encodeArgs(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := decodeArgs(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []any{int64(-3), int64(300), int64(7), int64(200), int64(60000), int64(4000000000), int64(5), int64(6), 1.5, nil, "s", []byte{1}, int64(1)}
+	if fmt.Sprint(out) != fmt.Sprint(want) {
+		t.Fatalf("got %v want %v", out, want)
+	}
+	if _, err := encodeArgs([]any{uint64(1) << 63}); err == nil {
+		t.Fatal("a uint64 above MaxInt64 must be rejected, not wrapped negative")
+	}
+}

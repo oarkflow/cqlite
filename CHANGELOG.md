@@ -3,6 +3,130 @@
 ## Unreleased
 
 ### Added
+
+**Column store as a SQL table.** `CREATE VIRTUAL TABLE readings USING
+columnar(ts INTEGER, region TEXT, temp REAL, ok BOOLEAN, rowgroup=16384)`.
+Rows are appended with any INSERT form (VALUES, `?` and `:name` parameters,
+`VALUES :rows` payloads, INSERT ... SELECT, column lists, string-to-number
+affinity); they wait in a row-oriented tail table and are sealed into encoded
+column groups (one BLOB row each, with zone maps) as the tail fills. Both are
+ordinary shadow tables, so transactions, rollback, the WAL, checkpoints,
+replication, backup and `ExportSQL`/`ImportSQL` cover them. A SELECT over one
+columnar table runs in the column engine when it fits (filters, `count/sum/avg/
+min/max`, `GROUP BY`, `ORDER BY`, `LIMIT`); anything else (joins, subqueries,
+`HAVING`, expressions, functions, `count(DISTINCT)`, OR) reads the table through the
+generic executor, so every statement works. UPDATE and DELETE are refused: it is
+append-only. 40x to 120x faster than the same query on a row table at 200,000 rows
+(`CoreColumnarSQL`). Tests compare every query shape with an identical row
+table, including the fallback ones, and check rollback, reopen and export/import.
+Along the way: `DROP TABLE` on any virtual table failed with "table does not
+exist" after dropping it; a virtual table's column named `rank` or `score` was
+read as an FTS relevance score outside FTS5; and INSERT into a virtual table
+ignored `?` parameters and `VALUES :rows` payloads.
+
+**Graph (`graph`): Cypher `MATCH` over node and edge tables.** A property graph in
+two ordinary tables, queried with a Cypher subset compiled to SQL: patterns with
+labels, property maps, `->` `<-` `-`, `[:A|B]`, `*min..max` variable length
+(recursive CTE, paths never revisit a node), several patterns sharing variables,
+named paths with `length(p)`, WHERE with `AND/OR/NOT`, comparisons, `IN` (list or
+`$list`), `STARTS WITH/ENDS WITH/CONTAINS`, `IS [NOT] NULL`, RETURN with
+`DISTINCT`, aggregates (`count/sum/avg/min/max/collect`), `ORDER BY`, `SKIP`,
+`LIMIT`; `$name` parameters; `AddNode/AddEdge/DeleteNode`, `ShortestPath`,
+`Compile` (shows the SQL). Tests compare results with hand-checked answers and
+with a Go depth-first oracle over random graphs. Example: `examples/graph`.
+
+**LSM store (`lsm`).** An embeddable log-structured merge tree: WAL, skip-list
+memtable, SSTables with block index and bloom filter, levelled background
+compaction (versions and tombstones dropped only when no snapshot or deeper
+level needs them), atomic batches, snapshots, ordered iterators, manifest, crash
+recovery (a torn WAL tail is ignored). Verified against a map under random
+operations with a tiny memtable, snapshot isolation across compaction,
+reopen and crash copies, and concurrent readers/writers under the race detector.
+
+**Column store (`columnar`).** An append-only analytics table: row groups with
+per-column encodings (bit-packed integers, dictionary text, raw floats, bit
+booleans, NULL bitmaps) and zone maps; a parallel, vectorised scan with
+filters, `count/sum/avg/min/max`, `GROUP BY`, `ORDER BY`, `LIMIT/OFFSET` through
+a SQL subset (named and positional parameters); one file per group when it has a
+directory; `Import` from a cqlite query. Verified against the SQL row store on
+random data and queries. 150 to 2,800 times faster than the row store's scan on
+500,000 rows. Example: `examples/lsm_columnar`.
+
+The LSM store is a separate engine with no SQL layer. The column store is also a
+SQL table type (below).
+
+**Planner.** A single-table SELECT narrows rows by any indexed conjunct of its
+WHERE (`a = ? AND b IN (...)` used to scan).
+
+**Joins read less.** WHERE conjuncts that compare one table's column with
+constants (`=`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`) are applied while that
+table is read (index or primary-key lookup for equalities), valid for inner and
+outer joins because such a conjunct rejects NULL. A left side of at most 64 rows
+narrows the right table through an index on the ON column (inner and left
+joins). A selective join over an indexed column: 17 ms to 29 µs. The sqlite3
+differential test now includes outer joins with filters and key narrowing.
+
+**Multi-region (`region`).**
+- `raft.Node.TransferLeadership` (`cluster.Node.TransferLeadership`): the leader
+  brings the target up to date and tells it to elect itself, no pre-vote.
+  `raft.Network.SetLinkDelay` models inter-region distance.
+- `region.Group`: replicas in regions, `EnsureHome` keeps the leader in the home
+  region, leader selection by highest term when a cut-off member still claims
+  leadership. `region.View` (a `shard.Backend`) binds a group to a client
+  region with read modes `Strong` (leader, linearizable), `Nearest` (closest
+  replica, may trail) and `Bounded` (closest replica within N log entries of the
+  leader, else the leader); `Topology.Simulate` adds the round-trip latency.
+- `shard`: geo-partitioned tables (`TableSpec.Lists` maps key values such as a
+  region name to a shard), `Config.ShardRegions` / `LocalRegion` so reads any
+  shard can answer (reference tables) stay in the local region. A lost region
+  takes only its own rows with it; a statement needing it fails instead of
+  returning partial results.
+- Tests: write and read latency by region, a region cut off and regained
+  (nothing acknowledged lost, leader returns home), a geo-partitioned users
+  table through a region outage. Example: `examples/multiregion`.
+
+**Named parameters and row payloads everywhere.** `shard.Router` accepts
+`:name`, `@name`, `$1` and mixed parameters (rewritten to positional so key
+routing works), and `INSERT ... VALUES :rows` / `:row` with a slice of maps or
+structs, one object, or a positional payload: the rows are expanded, routed by
+shard key and sent as values, atomically across shards, with `ON CONFLICT` tails.
+`cluster` replicates `cqlite.Named` arguments and row payloads (as JSON).
+`cqlite.ExpandInsertRows` exposes the engine's expansion. The example tests
+now require named parameters in `quickstart`, `database_sql`, `sharding` and
+`multiregion`.
+
+**Sharding (`shard`).** One SQL interface over several databases or replicated
+groups (`shard.Backend`: `cluster.Local`, or `shard.NewReplicated` for Raft groups).
+
+- Placement: hash buckets on a shard key (co-located across tables), integer
+  range bounds, and reference tables copied to every shard. Registry, bucket map
+  and transaction log live in a metadata shard.
+- Reads: a statement that pins the key goes to the shards that can hold the rows
+  (any SQL shape); scatter-gather merges `ORDER BY`, `LIMIT/OFFSET` and
+  `DISTINCT`; `count/sum/total/min/max/avg` with `GROUP BY` merge at the router;
+  joins on the shard keys and joins with reference tables run on each shard;
+  everything else (subqueries, CTEs, set operations, windows, joins on other
+  columns, `HAVING`, non-default collations) is gathered into a scratch database
+  and run there, so the answer is always right. `Router.Explain` shows which.
+- Writes: rows are routed by key (multi-row `INSERT` is split); `UPDATE`/`DELETE`
+  go to the pinned shards or all; `INSERT ... SELECT` runs through the router.
+  A write that touches several shards, and `Router.Atomic`, use two-phase commit:
+  participants lock the tables, validate and store the statements durably;
+  the decision is logged by compare-and-set in the metadata shard so a
+  recovering router cannot undo a commit; `Recover` finishes in-doubt
+  transactions after a crash.
+- `AddShard` adds a shard and moves its share of buckets online, crash-safe
+  (copy, flip the layout, remove originals; an interrupted move is rolled back or
+  finished on the next `Open`).
+- `cluster`: `Node.Batch` (atomic multi-statement entry) and the participant side
+  of two-phase commit (`Prepare`, `Commit`, `Abort`, `Prepared`) as replicated
+  commands, so a prepared transaction and its table locks survive a leader
+  change; `cluster.Local` provides the same for a stand-alone database.
+- Tests: a differential test runs random workloads through a router and a single
+  database and compares every result (120 seeds under the race detector),
+  failure injection for prepare/commit, rebalancing under traffic, replicated
+  shards through a leader crash, and lock contention between concurrent
+  multi-shard transactions. Example: `examples/sharding`.
 - **New examples**, each a self-checking scenario with a header explaining what it
   shows: `upsert_import` (idempotent supplier feed), `job_queue` (durable queue
   with crashes, retries, dead letters and delayed jobs), `metrics_retention`
@@ -145,6 +269,30 @@
   index work for Fiji, Chukotka and similar shapes.
 
 ### Fixed
+
+**Wrong results found by differential testing against sqlite3** (`differential_test.go`: random
+joins, subqueries, aggregates and DML over indexed tables, compared with the reference binary;
+`CQ_DIFF_SEEDS=1000 go test -run Differential` soaks it). Most of these predate the modern layer:
+
+- Index range scans (`a > 1`, `BETWEEN`) treated exclusive bounds as inclusive, never excluded NULL,
+  ordered REAL keys as text (`price > 9.6` returned nothing) and missed REAL values in an INTEGER
+  column. Range scans now return a superset (whole key classes where byte order is not value order)
+  and the rows are always rechecked.
+- `ORDER BY` through an index returned REAL columns in text order and put NULLs in the middle. The
+  index order is used only when the index holds no REAL keys, with NULLs first.
+- Equality on an index missed across INTEGER/REAL (`r = 10` against 10.0, `n = 2.0`), ignored column
+  affinity (`n = '7'`), and `col = NULL` matched NULL rows.
+- Integer-primary-key ranges with fractional or text bounds (`id < 2.5`, `id < 'x'`) dropped rows.
+- The single-table fast path compared values without SQLite's storage-class ordering, so an integer
+  was never less than text.
+- A comparison of two columns used the right operand's collation when the left was BINARY; SQLite
+  uses the left operand's. Column lookup also ignored table qualifiers.
+- A LEFT/RIGHT/FULL join against an empty table returned the preserved side's
+  `id` for `o.id` (aliased columns of the missing side were not NULLed), so
+  `count(o.id)` counted rows that matched nothing. Found by the sharding
+  differential test, where an empty shard exposed it.
+- Raft: a delayed AppendEntries could move a follower's commit index backwards.
+- `cluster.Exec` rejected `int8/16`, `uint*` and `float32` arguments.
 - **Trigger `OLD`/`NEW` could read as NULL after a garbage collection.** Names the
   parser lowercased (`OLD`, `NEW`, capitalised identifiers) were heap strings
   referenced only from the parser's arena, memory the collector does not scan, so

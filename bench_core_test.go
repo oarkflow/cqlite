@@ -316,3 +316,71 @@ func BenchmarkCoreFileCommit(b *testing.B) { // durable single-row commit on dis
 		d.Exec(ctx, `INSERT INTO t VALUES (?, ?)`, int64(i+1), int64(i))
 	}
 }
+
+func BenchmarkCoreJoinPointFilter(b *testing.B) { // WHERE on one side of a 4k x 20k join
+	d, err := Open(":memory:", Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+	d.Exec(ctx, "CREATE TABLE c (id INTEGER PRIMARY KEY, name TEXT)")
+	d.Exec(ctx, "CREATE TABLE o (id INTEGER PRIMARY KEY, cid INTEGER, amount INTEGER)")
+	d.Exec(ctx, "CREATE INDEX o_cid ON o(cid)")
+	tx, _ := d.Begin(ctx, TxOptions{})
+	for i := 1; i <= 4000; i++ {
+		tx.Exec(ctx, "INSERT INTO c VALUES (?, 'n')", i)
+		for k := 0; k < 5; k++ {
+			tx.Exec(ctx, "INSERT INTO o VALUES (?, ?, 7)", i*5+k, i)
+		}
+	}
+	tx.Commit()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rows, err := d.Query(ctx, "SELECT c.name, o.amount FROM c JOIN o ON o.cid = c.id WHERE c.id = ?", int64(1+i%4000))
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, ok := rows.Next(); ok; _, ok = rows.Next() {
+		}
+	}
+}
+
+// A columnar SQL table against a row table: the same aggregate over 200,000 rows.
+func BenchmarkCoreColumnarSQL(b *testing.B) {
+	d, err := Open(":memory:", Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+	d.Exec(ctx, "CREATE VIRTUAL TABLE cf USING columnar(id INTEGER, cat INTEGER, amount REAL, region TEXT)")
+	d.Exec(ctx, "CREATE TABLE rf (id INTEGER, cat INTEGER, amount REAL, region TEXT)")
+	regions := []string{"eu", "us", "ap", "sa"}
+	tx, _ := d.Begin(ctx, TxOptions{})
+	for i := 0; i < 200000; i++ {
+		for _, t := range []string{"cf", "rf"} {
+			tx.Exec(ctx, "INSERT INTO "+t+" VALUES (?, ?, ?, ?)", i, i%10, float64(i%1000)/10, regions[i%4])
+		}
+	}
+	tx.Commit()
+	for _, q := range []struct{ name, sql string }{
+		{"sum", "SELECT sum(amount), count(*) FROM %s"},
+		{"group-by", "SELECT region, count(*), avg(amount) FROM %s WHERE cat < 5 GROUP BY region"},
+		{"range", "SELECT count(*) FROM %s WHERE id BETWEEN 100000 AND 100500"},
+	} {
+		for _, t := range []string{"cf", "rf"} {
+			b.Run(q.name+"/"+t, func(b *testing.B) {
+				sql := fmt.Sprintf(q.sql, t)
+				for i := 0; i < b.N; i++ {
+					rows, err := d.Query(ctx, sql)
+					if err != nil {
+						b.Fatal(err)
+					}
+					for _, ok := rows.Next(); ok; _, ok = rows.Next() {
+					}
+				}
+			})
+		}
+	}
+}

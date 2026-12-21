@@ -74,11 +74,12 @@ type Network struct {
 	down     map[string]bool
 	drop     float64
 	delay    time.Duration
+	links    map[[2]string]time.Duration
 	rng      *rand.Rand
 }
 
 func NewNetwork() *Network {
-	return &Network{handlers: map[string]Handler{}, blocked: map[[2]string]bool{}, down: map[string]bool{}, rng: rand.New(rand.NewSource(1))}
+	return &Network{handlers: map[string]Handler{}, blocked: map[[2]string]bool{}, down: map[string]bool{}, links: map[[2]string]time.Duration{}, rng: rand.New(rand.NewSource(1))}
 }
 
 // Join registers a node's handler and returns its transport.
@@ -135,6 +136,15 @@ func (n *Network) SetLoss(p float64) { n.mu.Lock(); n.drop = p; n.mu.Unlock() }
 // SetDelay delays each message by up to d.
 func (n *Network) SetDelay(d time.Duration) { n.mu.Lock(); n.delay = d; n.mu.Unlock() }
 
+// SetLinkDelay sets a fixed one-way delay between two nodes (both directions),
+// to model the distance between regions.
+func (n *Network) SetLinkDelay(a, b string, d time.Duration) {
+	n.mu.Lock()
+	n.links[[2]string{a, b}] = d
+	n.links[[2]string{b, a}] = d
+	n.mu.Unlock()
+}
+
 var errUnreachable = errors.New("raft: unreachable")
 
 func (n *Network) route(from, to string) (Handler, time.Duration, error) {
@@ -144,9 +154,9 @@ func (n *Network) route(from, to string) (Handler, time.Duration, error) {
 	if !ok || n.down[from] || n.down[to] || n.blocked[[2]string{from, to}] || (n.drop > 0 && n.rng.Float64() < n.drop) {
 		return nil, 0, errUnreachable
 	}
-	var d time.Duration
+	d := n.links[[2]string{from, to}]
 	if n.delay > 0 {
-		d = time.Duration(n.rng.Int63n(int64(n.delay)))
+		d += time.Duration(n.rng.Int63n(int64(n.delay)))
 	}
 	return h, d, nil
 }
@@ -173,8 +183,16 @@ func (t *netTransport) call(ctx context.Context, to string, fn func(Handler)) er
 	}
 	fn(h)
 	// The reply travels back through the same network.
-	if _, _, err := t.n.route(to, t.from); err != nil {
+	_, back, err := t.n.route(to, t.from)
+	if err != nil {
 		return err
+	}
+	if back > 0 {
+		select {
+		case <-time.After(back):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }

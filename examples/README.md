@@ -34,6 +34,10 @@ time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 | work with time (history, metrics, retention) | `temporal`, `metrics_retention`, `views_jobs` |
 | try changes safely before they go live | `branching`, `branch_environments` |
 | sync devices or replicate | `sync`, `cluster` |
+| spread data over several databases | `sharding` |
+| run across regions | `multiregion` |
+| graph queries (Cypher MATCH) | `graph` |
+| write-heavy key-value or analytics storage | `lsm_columnar` |
 | run it as a server | `servers`, `http_modern` |
 | secure, back up and recover | `security`, `durability`, `modern` |
 | move off SQLite | `migration` |
@@ -136,6 +140,17 @@ time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 - **cluster** (`go run ./examples/cluster`): three nodes replicate through Raft.
   Writes are acknowledged by a majority, the leader is killed, a new one takes
   over and nothing acknowledged is lost.
+- **sharding** (`go run ./examples/sharding`): customers and orders spread over
+  three shards by key, routed and merged queries, an atomic two-shard transfer,
+  and a fourth shard added online.
+- **multiregion** (`go run ./examples/multiregion`): a group with one replica per
+  region (simulated latency): leader placement, strong/nearest/bounded reads, a
+  region cut off and regained, and users partitioned by region.
+- **graph** (`go run ./examples/graph`): people, firms and who knows whom,
+  queried with Cypher MATCH (paths, variable length, aggregation) compiled to SQL.
+- **lsm_columnar** (`go run ./examples/lsm_columnar`): an LSM store absorbing
+  overwrites (snapshots, recovery, compaction) and a column store answering
+  analytics with zone-map pruning, checked against the SQL database.
 
 ### Search
 

@@ -105,6 +105,9 @@ type AppendRequest struct {
 	PrevLogTerm  uint64
 	Entries      []Entry
 	LeaderCommit uint64
+	// TimeoutNow tells the receiver to start an election at once (leadership
+	// transfer): the leader has made sure its log is complete.
+	TimeoutNow bool
 }
 
 type AppendResponse struct {
