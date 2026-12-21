@@ -8,7 +8,7 @@ h4{margin:10px 0 4px;font-size:11px;text-transform:uppercase;color:var(--vscode-
 .hist{cursor:pointer;padding:2px 4px;border-radius:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.hist.bad{color:var(--vscode-errorForeground)}
 #top{padding:8px;border-bottom:1px solid var(--vscode-panel-border)}
 textarea{width:100%;box-sizing:border-box;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,var(--vscode-panel-border));font-family:var(--vscode-editor-font-family,monospace);font-size:13px;padding:6px;resize:vertical}
-#editor{height:140px}#params{height:46px;margin-top:6px}
+#params{height:46px;margin-top:6px}
 .bar{display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap}
 button{background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground);border:0;padding:4px 10px;border-radius:3px;cursor:pointer}
 button.primary{background:var(--vscode-button-background);color:var(--vscode-button-foreground)}
@@ -17,21 +17,20 @@ button.primary{background:var(--vscode-button-background);color:var(--vscode-but
 #detail{border-top:1px solid var(--vscode-panel-border);max-height:30vh;overflow:auto;padding:8px}
 #detail[hidden]{display:none}
 body { grid-template-columns: 224px minmax(0, 1fr); }
-aside { padding: 24px 14px; background: var(--vscode-sideBar-background); }
-.panel-brand { display: grid; gap: 6px; padding: 0 6px 24px; border-bottom: 1px solid var(--vscode-panel-border); margin-bottom: 24px; }
-.panel-brand strong { font-size: 20px; font-weight: 600; letter-spacing: -.03em; }
-h4 { margin: 24px 6px 10px; font-size: 10px; letter-spacing: .08em; }
+aside { padding: 10px 8px; background: var(--vscode-sideBar-background); }
+.panel-brand { display: flex; align-items: center; gap: 8px; padding: 0 6px 8px; border-bottom: 1px solid var(--vscode-panel-border); margin-bottom: 8px; }
+.panel-brand strong { font-size: 13px; font-weight: 600; letter-spacing: -.03em; }
+h4 { margin: 12px 6px 4px; font-size: 10px; letter-spacing: .08em; }
 h4 a { float: right; text-transform: none; letter-spacing: 0; font-weight: 400; }
-button.kind, button.hist { display: block; width: 100%; min-height: 36px; padding: 8px; border: 0; text-align: left; background: transparent; font-size: 12px; }
+button.kind, button.hist { display: block; width: 100%; min-height: 26px; padding: 3px 8px; border: 0; text-align: left; background: transparent; font-size: 12px; }
 .kind small { float: right; font-size: 10px; }
 #adopted { color: var(--vscode-descriptionForeground); padding: 0 8px; }
-#top { padding: 24px; }
-#editor, #params { padding: 12px; font-family: var(--vscode-editor-font-family, monospace); line-height: 1.6; }
-#editor { height: 190px; min-height: 100px; }
-#params { height: 66px; margin: 0; min-height: 48px; }
-.bar { margin-top: 16px; gap: 8px; }
+#top { padding: 10px 12px; }
+#params { padding: 6px 10px; font-family: var(--vscode-editor-font-family, monospace); line-height: 1.5; height: 44px; margin: 0; min-height: 36px; }
+.cq-ed textarea { height: 150px; }
+.bar { margin-top: 8px; gap: 6px; }
 .bar label { display: flex; align-items: center; gap: 5px; color: var(--vscode-descriptionForeground); font-size: 12px; }
-#out { padding: 24px; }
+#out { padding: 10px 12px; }
 #detail { padding: 20px 24px; background: var(--vscode-sideBar-background); }
 @media (max-width: 760px) {
   body { grid-template-columns: 170px minmax(0, 1fr); }

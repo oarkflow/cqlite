@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const sambandha = require('./sambandha');
 const examples = require('./examples');
+const editorUi = require('./ui/editor');
 const tools = require('./tools');
 
 let extensionContext;
@@ -196,10 +197,11 @@ async function handleDatabaseMessage(explorer, webviewPanel, dbPath, message) {
       webviewPanel.webview.postMessage({ type: 'sqlResult', result: { error: 'Enter a SQL statement to run.' } });
       return;
     }
-    const statements = Array.isArray(message.statements) && message.statements.length ? message.statements : [sql];
+    const language = message.language === 'sambandha' ? 'sambandha' : 'sql';
+    const statements = language === 'sambandha' ? sambandha.splitStatements(sql) : (Array.isArray(message.statements) && message.statements.length ? message.statements : [sql]);
     const results = [];
     for (const statement of statements) {
-      const result = await runSQLForDatabase(dbPath, statement, 'editor').catch(async err => {
+      const result = await (language === 'sambandha' ? runSambandhaForDatabase(dbPath, statement, 'editor') : runSQLForDatabase(dbPath, statement, 'editor')).catch(async err => {
         const failed = { error: err.message, sql: statement };
         await appendQueryLog(dbPath, failed, 'editor');
         return failed;
@@ -595,6 +597,16 @@ async function runSQLForDatabase(db, sql, source = '') {
   return result;
 }
 
+// runSambandhaForDatabase runs one Sambandha statement and returns it in the shape the grid
+// already renders (columns and rows), so one editor and one results view serve both languages.
+async function runSambandhaForDatabase(db, statement, source = '') {
+  const result = await bridge(['sambandha', '-payload', JSON.stringify({ statement })], { db });
+  result.sql = statement;
+  result.latencyMs = typeof result.durationMs === 'number' ? result.durationMs : 0;
+  if (source) await appendQueryLog(db, result, source);
+  return result;
+}
+
 async function applyStatements(db, command, statements, previewSql, source) {
   const started = Date.now();
   const payload = JSON.stringify({ statements, previewSql });
@@ -720,6 +732,7 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
   const objects = schemaObjects(schema);
   const tables = objects.filter(obj => (obj.type || 'table') === 'table');
   const views = objects.filter(obj => obj.type === 'view');
+  const others = objects.filter(obj => (obj.type || 'table') !== 'table' && obj.type !== 'view');
   const objectRows = list => list.map(obj => {
     const columnCount = (obj.columns || []).length;
     const objectType = obj.type === 'view' ? 'view' : 'table';
@@ -745,8 +758,9 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         <aside class="explorer">
           <div class="explorer-heading"><span>COLLECTIONS</span><span class="explorer-count">${objects.length}</span></div>
           <label class="object-search"><span>${iconSvg('search')}</span><input id="objectSearch" type="search" placeholder="Filter objects" aria-label="Filter objects" /></label>
-          <div class="object-group"><div class="object-group-heading"><span>TABLES</span><span id="tableCount">${tables.length}</span></div><div id="tableList" class="object-list">${objectRows(tables) || '<p class="empty-list">No tables</p>'}</div></div>
-          <div class="object-group"><div class="object-group-heading"><span>VIEWS</span><span id="viewCount">${views.length}</span></div><div id="viewList" class="object-list">${objectRows(views) || '<p class="empty-list">No views</p>'}</div></div>
+          <details class="object-group" data-group="tables" open><summary class="object-group-heading"><span>TABLES</span><span id="tableCount">${tables.length}</span></summary><div id="tableList" class="object-list">${objectRows(tables) || '<p class="empty-list">No tables</p>'}</div></details>
+          <details class="object-group" data-group="views" open><summary class="object-group-heading"><span>VIEWS</span><span id="viewCount">${views.length}</span></summary><div id="viewList" class="object-list">${objectRows(views) || '<p class="empty-list">No views</p>'}</div></details>
+          <details class="object-group" data-group="other" id="otherGroup"${others.length ? '' : ' hidden'}><summary class="object-group-heading"><span>OTHER</span><span id="otherCount">${others.length}</span></summary><div id="otherList" class="object-list">${objectRows(others)}</div></details>
           <p id="emptyObjects" class="empty">No tables or views found. Check the database connection, then refresh.</p>
           <input id="object" type="hidden" value="${escAttr(selected)}" />
         </aside>
@@ -764,11 +778,8 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         <div class="data-canvas">
         <details class="query-dock" open><summary><span>${iconSvg("query")} Query dock</span><span class="dock-toggle" aria-hidden="true">↗</span></summary>
         <section class="inline-sql-editor">
-          <div class="inline-sql-heading"><span class="eyebrow">01 / COMPOSE</span><kbd>⌘ / Ctrl + Enter</kbd></div>
-          <div class="sql-editor-surface">
-            <pre id="sqlHighlight" aria-hidden="true"><code></code></pre>
-            <textarea id="inlineSql" spellcheck="false" wrap="off" aria-label="SQL editor">${esc(defaultObjectSQL(selected))}</textarea>
-          </div>
+          <div class="inline-sql-heading"><label class="language-pick"><span class="eyebrow">LANGUAGE</span><select id="editorLanguage" aria-label="Query language"><option value="sql">SQL</option><option value="sambandha">Sambandha</option></select></label><kbd>⌘ / Ctrl + Enter</kbd></div>
+          <div class="sql-editor-surface">${editorUi.markup('inlineSql', { label: 'Query editor', value: defaultObjectSQL(selected) }).replace('id="inlineSqlHighlight"', 'id="sqlHighlight"')}</div>
           <div class="inline-sql-footer"><span id="sqlStatus" role="status">Ready</span><button id="runInlineSql" class="primary-action">${iconSvg('play')}<span>Run query</span></button></div>
         </section>
         <section id="inlineSqlResults" class="inline-sql-results" hidden></section><div class="dock-note"><span>SQL → DATA</span><p>Run a query to bring its results into the canvas.</p></div></details>
@@ -816,61 +827,71 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         <div id="logsView"></div>
       </section>
       <section id="tab-manage" class="main-tab manage-tab" hidden>
-        <h2>Manage database</h2>
-        <p class="manage-intro">Create objects, change table structure, and apply reviewed SQL.</p>
-        <details class="manage-panel" open>
-        <summary>Create table</summary>
-        <section class="new-table-builder">
-          <div class="builder-heading"><span>Set columns and constraints, then review the SQL before applying.</span></div>
-          <label>Table name<input id="newTableName" type="text" value="new_table" placeholder="table_name" /></label>
-          <div id="newTableColumns" class="new-table-columns"></div>
-          <div class="actions"><button id="addNewTableColumn">${iconSvg('plus')}<span>Add column</span></button><button id="previewCreateTable" class="primary-action">${iconSvg('table')}<span>Build SQL preview</span></button></div>
-        </section>
-        </details>
-        <details class="manage-panel">
-        <summary>Columns</summary>
-        <section class="column-builder">
-          <label>New column<input id="newColumnName" type="text" placeholder="column_name" /></label>
-          <label>Type<input id="newColumnType" type="text" value="TEXT" placeholder="TEXT" /></label>
-          <label>Default expression<input id="newColumnDefault" type="text" placeholder="optional, e.g. 0 or CURRENT_TIMESTAMP" /></label>
-          <label class="check-label"><input id="newColumnNotNull" type="checkbox" /> Not null</label>
-          <button id="previewAddColumn">${iconSvg('plus')}<span>Add column SQL</span></button>
-          <label>Rename column<select id="renameColumnSelect"></select></label>
-          <label>New name<input id="renameColumnName" type="text" placeholder="new_column_name" /></label>
-          <button id="previewRenameColumn">${iconSvg('edit')}<span>Rename SQL</span></button>
-          <label>Drop column<select id="dropColumnSelect"></select></label>
-          <button id="previewDropColumn" class="danger-action">${iconSvg('trash')}<span>Drop SQL</span></button>
-        </section>
-        </details>
-        <details class="manage-panel">
-        <summary>Indexes</summary>
-        <section class="index-builder">
-          <label>Index name<input id="indexName" type="text" placeholder="idx_table_column" /></label>
-          <label>Columns<select id="indexColumns" multiple size="3" aria-label="Index columns"></select></label>
-          <label class="check-label"><input id="indexUnique" type="checkbox" /> Unique</label>
-          <button id="previewCreateIndex" title="Build a CREATE INDEX statement">${iconSvg('index')}<span>Create index SQL</span></button>
-          <label>Existing index<select id="dropIndexSelect"></select></label>
-          <button id="previewDropIndex" title="Build a DROP INDEX statement">${iconSvg('trash')}<span>Drop index SQL</span></button>
-        </section>
-        </details>
-        <section class="manage-sql-panel">
-        <div class="manage-sql-heading"><strong>SQL preview</strong><span>Review generated SQL or enter your own changes.</span></div>
-        <textarea id="manageSql" spellcheck="false" aria-label="SQL preview and schema changes" placeholder="CREATE INDEX ...; DROP TABLE ...;"></textarea>
-        <div class="manage-actions">
-          <button id="previewCreateView">${iconSvg('view')}<span>New view template</span></button>
-          <button id="previewDropObject">${iconSvg('trash')}<span>Drop object template</span></button>
-          <span class="action-spacer"></span>
-          <button id="applySchema" class="primary-action">${iconSvg('play')}<span>Apply SQL</span></button>
+        <div class="manage-layout">
+          <div class="manage-forms">
+            <nav class="manage-nav" aria-label="Manage"><button type="button" data-manage-pane="table" class="active">${iconSvg('table')}<span>Table</span></button><button type="button" data-manage-pane="columns">${iconSvg('columns')}<span>Columns</span></button><button type="button" data-manage-pane="indexes">${iconSvg('index')}<span>Indexes</span></button></nav>
+            <section class="manage-pane" data-pane="table">
+              <p class="manage-hint">Name the table and its columns. The SQL is built on the right for you to review before it runs.</p>
+              <label class="mf">Table name<input id="newTableName" type="text" value="new_table" placeholder="table_name" /></label>
+              <div id="newTableColumns" class="new-table-columns"></div>
+              <div class="manage-row"><button id="addNewTableColumn">${iconSvg('plus')}<span>Add column</span></button><button id="previewCreateTable" class="primary-action">${iconSvg('table')}<span>Build SQL</span></button></div>
+            </section>
+            <section class="manage-pane" data-pane="columns" hidden>
+              <fieldset class="manage-group"><legend>Add a column</legend>
+                <div class="mg-grid">
+                  <label class="mf">Name<input id="newColumnName" type="text" placeholder="column_name" /></label>
+                  <label class="mf">Type<input id="newColumnType" type="text" value="TEXT" placeholder="TEXT" /></label>
+                  <label class="mf mf-wide">Default<input id="newColumnDefault" type="text" placeholder="optional, e.g. 0 or CURRENT_TIMESTAMP" /></label>
+                </div>
+                <div class="manage-row"><label class="check-label"><input id="newColumnNotNull" type="checkbox" /> Not null</label><button id="previewAddColumn">${iconSvg('plus')}<span>Add column SQL</span></button></div>
+              </fieldset>
+              <fieldset class="manage-group"><legend>Rename a column</legend>
+                <div class="mg-grid">
+                  <label class="mf">Column<select id="renameColumnSelect"></select></label>
+                  <label class="mf">New name<input id="renameColumnName" type="text" placeholder="new_column_name" /></label>
+                </div>
+                <div class="manage-row"><button id="previewRenameColumn">${iconSvg('edit')}<span>Rename SQL</span></button></div>
+              </fieldset>
+              <fieldset class="manage-group"><legend>Drop a column</legend>
+                <div class="mg-grid"><label class="mf">Column<select id="dropColumnSelect"></select></label></div>
+                <div class="manage-row"><button id="previewDropColumn" class="danger-action">${iconSvg('trash')}<span>Drop SQL</span></button></div>
+              </fieldset>
+            </section>
+            <section class="manage-pane" data-pane="indexes" hidden>
+              <fieldset class="manage-group"><legend>Create an index</legend>
+                <div class="mg-grid">
+                  <label class="mf">Name<input id="indexName" type="text" placeholder="idx_table_column" /></label>
+                  <label class="mf">Columns<select id="indexColumns" multiple size="3" aria-label="Index columns"></select></label>
+                </div>
+                <div class="manage-row"><label class="check-label"><input id="indexUnique" type="checkbox" /> Unique</label><button id="previewCreateIndex" title="Build a CREATE INDEX statement">${iconSvg('index')}<span>Create index SQL</span></button></div>
+              </fieldset>
+              <fieldset class="manage-group"><legend>Drop an index</legend>
+                <div class="mg-grid"><label class="mf">Index<select id="dropIndexSelect"></select></label></div>
+                <div class="manage-row"><button id="previewDropIndex" title="Build a DROP INDEX statement">${iconSvg('trash')}<span>Drop index SQL</span></button></div>
+              </fieldset>
+            </section>
+          </div>
+          <section class="manage-sql-panel">
+            <div class="manage-sql-heading"><strong>SQL preview</strong><span>Review generated SQL, or write your own.</span></div>
+            ${editorUi.markup('manageSql', { label: 'SQL preview and schema changes', placeholder: 'CREATE INDEX ...; DROP TABLE ...;', rows: 10 })}
+            <div class="manage-actions">
+              <button id="previewCreateView">${iconSvg('view')}<span>View template</span></button>
+              <button id="previewDropObject">${iconSvg('trash')}<span>Drop template</span></button>
+              <span class="action-spacer"></span>
+              <button id="applySchema" class="primary-action">${iconSvg('play')}<span>Apply SQL</span></button>
+            </div>
+          </section>
         </div>
-        </section>
       </section>
         </main>
       </div>
     </section>
     <script>
+      const cqEditor = ${editorUi.script};
       const vscode = acquireVsCodeApi();
       const object = document.getElementById('object');
       const objectSearch = document.getElementById('objectSearch');
+      const editorLanguage = document.getElementById('editorLanguage');
       const tableList = document.getElementById('tableList');
       const viewList = document.getElementById('viewList');
       const dataSummary = document.getElementById('dataSummary');
@@ -900,6 +921,13 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
       const logsView = document.getElementById('logsView');
       const logFilter = document.getElementById('logFilter');
       const manageSql = document.getElementById('manageSql');
+      cqEditor.attach(manageSql, document.getElementById('manageSqlHighlight'), () => 'sql');
+      for (const tab of document.querySelectorAll('[data-manage-pane]')) {
+        tab.addEventListener('click', () => {
+          for (const other of document.querySelectorAll('[data-manage-pane]')) other.classList.toggle('active', other === tab);
+          for (const pane of document.querySelectorAll('.manage-pane')) pane.hidden = pane.dataset.pane !== tab.dataset.managePane;
+        });
+      }
       const newTableNameInput = document.getElementById('newTableName');
       const newTableColumns = document.getElementById('newTableColumns');
       const indexNameInput = document.getElementById('indexName');
@@ -969,6 +997,13 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         }
       });
       inlineSql.addEventListener('input', renderSqlHighlight);
+      editorLanguage.addEventListener('change', () => {
+        renderSqlHighlight();
+        const sambandhaMode = editorLanguage.value === 'sambandha';
+        document.getElementById('runInlineSql').querySelector('span').textContent = sambandhaMode ? 'Run statement' : 'Run query';
+        inlineSql.placeholder = sambandhaMode ? 'thing Customer { email: text NATURAL KEY }  ·  SELECT id, email FROM Customer' : '';
+        if (sambandhaMode && /^SELECT \\* FROM/i.test(inlineSql.value.trim())) inlineSql.value = '';
+      });
       inlineSql.addEventListener('scroll', syncSqlHighlightScroll);
       document.getElementById('open').addEventListener('click', () => object && vscode.postMessage({ type: 'open', name: object.value }));
       document.getElementById('dataExportCsv').addEventListener('click', () => exportRows('csv', tableData));
@@ -1155,12 +1190,36 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         const requestId = ++selectionRequest;
         vscode.postMessage({ type: 'select', name, requestId });
       }
+      // Collections can be many: each group is an accordion whose state is remembered. While
+      // filtering, groups with matches open and groups without any are hidden.
+      const groupDefaults = { tables: true, views: true, other: false };
+      function savedGroups() { const state = vscode.getState() || {}; return state.groups || {}; }
+      function groupOpen(name, count) {
+        const saved = savedGroups();
+        if (name in saved) return saved[name];
+        return name === 'tables' ? true : name === 'views' ? count <= 15 : groupDefaults[name];
+      }
       function filterObjects() {
         const needle = objectSearch.value.trim().toLowerCase();
         for (const button of document.querySelectorAll('.object-row[data-name]')) {
           const visible = !needle || button.dataset.name.toLowerCase().includes(needle);
           button.hidden = !visible;
         }
+        for (const group of document.querySelectorAll('details.object-group')) {
+          const rows = Array.from(group.querySelectorAll('.object-row[data-name]'));
+          const total = rows.length;
+          const matches = rows.filter(row => !row.hidden).length;
+          group.hidden = group.dataset.group === 'other' && total === 0 || (!!needle && matches === 0);
+          group.querySelector('.object-group-heading span:last-child').textContent = needle ? matches + ' / ' + total : total;
+          group.open = needle ? matches > 0 : groupOpen(group.dataset.group, total);
+        }
+      }
+      for (const group of document.querySelectorAll('details.object-group')) {
+        group.addEventListener('toggle', () => {
+          if (objectSearch.value.trim()) return;
+          const state = vscode.getState() || {};
+          vscode.setState({ ...state, groups: { ...(state.groups || {}), [group.dataset.group]: group.open } });
+        });
       }
       function renderObjectList() {
         const tables = schemaState.objects.filter(item => (item.type || 'table') === 'table');
@@ -1170,11 +1229,14 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
           const objectType = item.type === 'view' ? 'view' : 'table';
           return '<button type="button" class="object-row' + (item.name === currentObject ? ' active' : '') + '" data-name="' + escapeAttr(item.name) + '" title="' + escapeAttr(item.name + ' · ' + columnCount + ' columns') + '" aria-label="' + escapeAttr(objectType + ' ' + item.name + ', ' + columnCount + ' columns') + '"><span class="object-type-icon">' + (item.type === 'view' ? '${iconSvg('view')}' : '${iconSvg('table')}') + '</span><span class="object-row-name">' + escapeHtml(item.name) + '</span><span class="object-row-count">' + columnCount + ' cols</span></button>';
         };
+        const others = schemaState.objects.filter(item => (item.type || 'table') !== 'table' && item.type !== 'view');
         tableList.innerHTML = tables.map(row).join('') || '<p class="empty-list">No tables</p>';
         viewList.innerHTML = views.map(row).join('') || '<p class="empty-list">No views</p>';
+        document.getElementById('otherList').innerHTML = others.map(row).join('');
         document.querySelector('.explorer-count').textContent = schemaState.objects.length;
         document.getElementById('tableCount').textContent = tables.length;
         document.getElementById('viewCount').textContent = views.length;
+        document.getElementById('otherCount').textContent = others.length;
         document.getElementById('emptyObjects').hidden = schemaState.objects.length > 0;
         filterObjects();
       }
@@ -1419,60 +1481,12 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         renderData(tableData);
         document.getElementById('sqlStatus').textContent = 'Running…';
         inlineSqlResults.hidden = true;
-        vscode.postMessage({ type: 'runSql', name: currentObject, sql, statements: splitStatements(sql), requestId });
+        vscode.postMessage({ type: 'runSql', name: currentObject, sql, language: editorLanguage.value, statements: splitStatements(sql), requestId });
       }
       function renderSqlHighlight() {
         const code = document.querySelector('#sqlHighlight code');
         if (!code) return;
-        const text = inlineSql.value;
-        const keywords = new Set(('ABORT ACTION ADD AFTER ALL ALTER ANALYZE AND AS ASC ATTACH AUTOINCREMENT BEFORE BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE COLUMN COMMIT CONFLICT CONSTRAINT CREATE CROSS CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE DEFAULT DEFERRABLE DEFERRED DELETE DESC DETACH DISTINCT DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE EXCLUSIVE EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM FULL GLOB GROUP GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED INITIALLY INNER INSERT INSTEAD INTERSECT INTO IS ISNULL JOIN KEY LAST LEFT LIKE LIMIT MATCH MATERIALIZED NATURAL NO NOT NOTHING NOTNULL NULL NULLS OF OFFSET ON OR ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING PRIMARY QUERY RAISE RANGE RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT RETURNING RIGHT ROLLBACK ROW ROWS SAVEPOINT SELECT SET STRICT TABLE TEMP TEMPORARY THEN TIES TO TRANSACTION TRIGGER UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT').split(' '));
-        const functions = new Set(('AVG COUNT GROUP_CONCAT MAX MIN SUM ABS CHANGES COALESCE GLOB IFNULL INSTR LENGTH LIKE LIKELY LOWER LTRIM NULLIF PRINTF QUOTE REPLACE ROUND RTRIM SIGN SOUNDEX SUBSTR TRIM TYPEOF UNICODE UNLIKELY UPPER ZEROBLOB DATE TIME DATETIME JULIANDAY STRFTIME NOW JSON JSON_ARRAY JSON_OBJECT JSON_EXTRACT').split(' '));
-        let html = '';
-        let index = 0;
-        while (index < text.length) {
-          const start = index;
-          let kind = '';
-          const char = text[index];
-          const next = text[index + 1];
-          if (char === '-' && next === '-') {
-            kind = 'comment';
-            index += 2;
-            while (index < text.length && text[index] !== '\\n') index += 1;
-          } else if (char === '/' && next === '*') {
-            kind = 'comment';
-            index += 2;
-            while (index < text.length && !(text[index] === '*' && text[index + 1] === '/')) index += 1;
-            index = Math.min(text.length, index + 2);
-          } else if (char === "'") {
-            kind = 'string';
-            index += 1;
-            while (index < text.length) {
-              if (text[index] === "'" && text[index + 1] === "'") { index += 2; continue; }
-              if (text[index++] === "'") break;
-            }
-          } else if (char === '"' || char === String.fromCharCode(96) || char === '[') {
-            kind = 'identifier';
-            const closer = char === '[' ? ']' : char;
-            index += 1;
-            while (index < text.length && text[index] !== closer) index += 1;
-            if (index < text.length) index += 1;
-          } else if (/[0-9]/.test(char)) {
-            kind = 'number';
-            index += 1;
-            while (index < text.length && /[0-9A-Fa-f_xX.eE+-]/.test(text[index])) index += 1;
-          } else if (/[A-Za-z_]/.test(char)) {
-            index += 1;
-            while (index < text.length && /[A-Za-z0-9_$]/.test(text[index])) index += 1;
-            const word = text.slice(start, index).toUpperCase();
-            if (keywords.has(word)) kind = 'keyword';
-            else if (functions.has(word)) kind = 'function';
-          } else {
-            index += 1;
-          }
-          const value = escapeHtml(text.slice(start, index));
-          html += kind ? '<span class="sql-token-' + kind + '">' + value + '</span>' : value;
-        }
-        code.innerHTML = html + (text.endsWith('\\n') ? ' ' : '');
+        code.innerHTML = cqEditor.highlight(inlineSql.value, editorLanguage.value);
         syncSqlHighlightScroll();
       }
       function syncSqlHighlightScroll() {

@@ -263,7 +263,7 @@ async function main() {
     }
   };
   await customProvider.resolveCustomEditor({ uri: { fsPath: databasePath } }, panel);
-  assert(panel.webview.html.includes('<summary>Columns</summary>') && panel.webview.html.includes('<summary>Indexes</summary>'), 'Manage view is missing grouped column and index controls');
+  assert(panel.webview.html.includes('data-manage-pane="columns"') && panel.webview.html.includes('data-manage-pane="indexes"') && panel.webview.html.includes('<legend>Rename a column</legend>'), 'Manage view is missing grouped column and index controls');
   assert(panel.webview.html.includes('class="manage-sql-panel"'), 'Manage view is missing its dedicated SQL preview area');
   assert(panel.webview.html.includes('6 cols</span>') && panel.webview.html.includes('6 columns'), 'object list does not explain its table/view column counts');
   const scripts = Array.from(panel.webview.html.matchAll(/<script>([\s\S]*?)<\/script>/g), match => match[1]);

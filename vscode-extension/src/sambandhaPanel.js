@@ -4,6 +4,7 @@
 // it, a history that survives restarts, and results as Grid / Chart / Map / JSON with export.
 // The controller holds no VS Code objects, so tests drive it with a stub bridge.
 const render = require('./render');
+const editorUi = require('./ui/editor');
 const { splitStatements, resultHtml } = require('./sambandha');
 
 const HISTORY_KEY = 'cQlite.sambandhaHistory';
@@ -93,16 +94,17 @@ const STYLE = require('./ui').sambandha;
 function html(nonce) {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>${render.STYLES}${STYLE}</style></head><body class="cq-studio-model">
 <aside><div class="panel-brand"><span class="studio-logotype">cq<span>•</span></span><span class="eyebrow">MODEL STUDIO</span><strong>Sambandha</strong></div><h4>Things &amp; relations</h4><div id="kinds"></div><h4>Adopted tables</h4><div id="adopted"></div><h4>History <a href="#" id="clearHist">clear</a></h4><div id="hist"></div></aside>
-<main><div id="top"><div class="section-heading"><div><span class="eyebrow">01 / COMPOSE</span><h1>Think in<br>relationships.</h1></div><kbd>⌘ / Ctrl + Enter</kbd></div><label class="field-label" for="editor">Statement</label>
-<textarea aria-label="Sambandha statement" id="editor" spellcheck="false" placeholder="thing Customer { email: text NATURAL KEY }&#10;INSERT INTO Customer { email: :email }&#10;SELECT * FROM Customer"></textarea>
+<main><div id="top"><div class="section-heading"><div><span class="eyebrow">01 / COMPOSE</span><h1>Statement</h1></div><kbd>⌘ / Ctrl + Enter</kbd></div>${editorUi.markup('editor', { label: 'Sambandha statement', placeholder: 'thing Customer { email: text NATURAL KEY }\nINSERT INTO Customer { email: :email }\nSELECT id, email FROM Customer', rows: 7 })}
 <label class="field-label" for="params">Parameters <span>Optional · JSON</span></label><textarea id="params" spellcheck="false" placeholder='Parameters as JSON, for :name placeholders: {"email": "ada@x.com"}'></textarea>
 <div class="bar"><button class="primary" id="run">Run statement</button><button id="explain">Explain</button>
 <label><input type="checkbox" id="atomic"> Atomic transaction</label>
 <button id="model">Model</button><button id="verify">Verify log</button><button id="stats">Stats</button><span id="status" role="status"></span></div></div>
 <div id="out"><div class="cq-empty welcome-empty"><span class="eyebrow">02 / DISCOVER</span><div class="relation-glyph" aria-hidden="true"><i></i><span>↔</span><i></i><span>↔</span><i></i></div><h2>Connect the dots.</h2><p>Your things, relations, and query results come together here. Select a kind or write your first statement.</p><span>Run with <kbd>⌘ / Ctrl + Enter</kbd></span></div></div><div id="detail" hidden></div></main>
 <script nonce="${nonce}">
+const cqEditor = ${editorUi.script};
 const vscode = acquireVsCodeApi();
 const $ = id => document.getElementById(id);
+cqEditor.attach($('editor'), $('editorHighlight'), () => 'sambandha');
 const send = (type, extra) => vscode.postMessage({ type, ...extra });
 const body = () => ({ text: $('editor').value, params: $('params').value, atomic: $('atomic').checked });
 const status = (t, err) => { $('status').textContent = t || ''; $('status').className = err ? 'err' : ''; };
