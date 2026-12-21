@@ -536,8 +536,8 @@ cumulative Go allocations during load.
 | cQlite | 100k, positional indexed rows and argument arena | 0.33 s | 35.4 MB | 190.9 MB | 208.2 MB | 1.49M |
 | SQLite | 1M | 6.81 s | 0.8 MB | 0.8 MB | 501.0 MB | 14.60M |
 | Sambandha | 1M, before history sharing | 13.37 s | 2,615.1 MB | 2,615.9 MB | 8,723.2 MB | 158.36M |
-| Sambandha | 1M, parser arena and hashed unique index | 11.36 s | 1,713.8 MB | 1,714.6 MB | 6,480.8 MB | 105.16M |
-| cQlite | 1M, positional indexed rows and argument arena | 3.48 s | 336.5 MB | 1,858.6 MB | 4,069.2 MB | 25.55M |
+| Sambandha | 1M, parser arena and hashed unique index | 11.28 s | 1,713.9 MB | 1,714.7 MB | 6,481.0 MB | 105.16M |
+| cQlite | 1M, positional indexed rows and chunked argument/position arenas | 3.01 s | 311.6 MB | 1,833.8 MB | 4,044.4 MB | 25.52M |
 
 Recent cQlite query results (single execution, after aggregate fast paths):
 
@@ -587,12 +587,12 @@ readiness.
 
 Reran the complete load and seven-query correctness gate at 2M rows after the
 current cQlite and Sambandha changes. All comparisons against SQLite passed.
-SQLite loaded in 13.77 s, Sambandha in 21.42 s (3,514.5 MB live Go heap,
-13.47 GB allocated, 210.30M allocations), and cQlite in 5.81 s (672.8 MB heap
-increase, 3,717.3 MB cumulative process live heap, 8.04 GB allocated,
-51.19M allocations). cQlite's joined lookup took 540 ms and allocated 234 MB
-across 3.97M allocations; multi-hop took 832 ms and allocated 118.7 MB across
-908.6k allocations; grouped COUNT with HAVING took 127 ms and allocated 33.0 MB
+SQLite loaded in 13.57 s, Sambandha in 22.75 s (3,514.4 MB live Go heap,
+13.47 GB allocated, 210.30M allocations), and cQlite in 5.69 s (623.0 MB heap
+increase, 3,667.4 MB cumulative process live heap, 7.99 GB allocated,
+51.13M allocations). cQlite's joined lookup took 469 ms and allocated 234 MB
+across 3.97M allocations; multi-hop took 496 ms and allocated 118.7 MB across
+908.6k allocations; grouped COUNT with HAVING took 179 ms and allocated 33.0 MB
 across 4.74k allocations. The run completed without an out-of-memory failure. This
 confirms scaling through 2M only; it does not establish billion-row capacity.
 
@@ -636,6 +636,12 @@ retain only positional values, including rows with non-unique indexes. The
 1M cQlite heap contribution measured about 119 MB. Checkpoint/reopen and
 indexed-lookup tests pass. Validation still creates a temporary input map, so
 cumulative cQlite load allocations did not change.
+
+The position arena starts with a small chunk for one-row transactions and uses
+larger chunks after that on bulk workloads. At 1M rows it reduced cQlite's live
+heap increase from 336.5 MB to 311.6 MB; at 2M rows, from 672.8 MB to 623.0 MB.
+Load object counts changed only slightly, so this is a retained-memory
+improvement, not a solution to the per-row allocation rate.
 
 Sambandha history entries share field/link maps with live nodes until a later
 mutation, which detaches the live maps. Its 1M load retained 836 MB less heap
