@@ -143,10 +143,18 @@ func main() {
 	fmt.Printf("write from eu (leader's region): %v   from ap: %v\n", wEU, wAP)
 	check(wAP > wEU+15*time.Millisecond, "distance did not show: eu %v ap %v", wEU, wAP)
 
+	// the fastest of several reads: the simulated distance is a floor every read pays, and
+	// a pause from the scheduler or the garbage collector (the machine is busy) only ever adds
 	read := func(v *region.View) time.Duration {
-		t0 := time.Now()
-		scalar(ctx, v, `SELECT count(*) FROM events`)
-		return time.Since(t0).Round(time.Millisecond)
+		best := time.Hour
+		for i := 0; i < 7; i++ {
+			t0 := time.Now()
+			scalar(ctx, v, `SELECT count(*) FROM events`)
+			if d := time.Since(t0); d < best {
+				best = d
+			}
+		}
+		return best.Round(time.Millisecond)
 	}
 	strong, nearest := read(ap), read(g.View("ap", region.Nearest, 0))
 	fmt.Printf("read from ap: strong %v, nearest replica %v\n", strong, nearest)
