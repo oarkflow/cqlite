@@ -11,6 +11,7 @@ import (
 	"time"
 
 	cqlite "github.com/oarkflow/cqlite"
+	"github.com/oarkflow/cqlite/sambandha"
 )
 
 type pgMsg struct {
@@ -228,5 +229,148 @@ func TestPostgresPasswordAuth(t *testing.T) {
 	m = bad.readMsg(t)
 	if m.typ != 'E' || !strings.Contains(string(m.payload), "28P01") {
 		t.Fatalf("expected 28P01 error, got %c %s", m.typ, m.payload)
+	}
+}
+
+func startPGWithSambandha(t *testing.T, withSambandha bool) string {
+	t.Helper()
+	db, err := cqlite.Open(t.TempDir(), cqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	var samb *sambandha.DB
+	if withSambandha {
+		samb, err = sambandha.Open(":memory:", sambandha.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		samb.AttachSource(db)
+		t.Cleanup(func() { samb.Close() })
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go (&Server{DB: db, Sambandha: samb}).Serve(ctx, ln)
+	return ln.Addr().String()
+}
+
+// dataRows returns each DataRow's text fields.
+func dataRows(msgs []pgMsg) [][]string {
+	var out [][]string
+	for _, m := range msgs {
+		if m.typ != 'D' {
+			continue
+		}
+		n := int(binary.BigEndian.Uint16(m.payload[:2]))
+		p := m.payload[2:]
+		var row []string
+		for i := 0; i < n; i++ {
+			l := int(int32(binary.BigEndian.Uint32(p[:4])))
+			p = p[4:]
+			if l < 0 {
+				row = append(row, "NULL")
+				continue
+			}
+			row = append(row, string(p[:l]))
+			p = p[l:]
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func columnNames(rd pgMsg) []string {
+	n := int(binary.BigEndian.Uint16(rd.payload[:2]))
+	p := rd.payload[2:]
+	var cols []string
+	for i := 0; i < n; i++ {
+		end := strings.IndexByte(string(p), 0)
+		cols = append(cols, string(p[:end]))
+		p = p[end+1+18:] // table oid(4) attr(2) type oid(4) len(2) mod(4) format(2)
+	}
+	return cols
+}
+
+func tag(msgs []pgMsg) string {
+	cc, _ := findMsg(msgs, 'C')
+	return strings.TrimRight(string(cc.payload), "\x00")
+}
+
+func TestPostgresSambandhaLanguageSwitch(t *testing.T) {
+	c := dialPG(t, startPGWithSambandha(t, true), "")
+	defer c.conn.Close()
+
+	if got := dataRows(c.query(t, `SHOW cqlite.language`)); len(got) != 1 || got[0][0] != "sql" {
+		t.Fatalf("default language: %v", got)
+	}
+	msgs := c.query(t, `SET cqlite.language = 'sambandha'`)
+	if tag(msgs) != "SET" {
+		t.Fatalf("SET tag %q", tag(msgs))
+	}
+	if got := dataRows(c.query(t, `SHOW cqlite.language`)); got[0][0] != "sambandha" {
+		t.Fatalf("language after SET: %v", got)
+	}
+
+	// a declaration announces itself as a NOTICE
+	msgs = c.query(t, `thing Customer { email: text NATURAL KEY, name: text }
+relation Purchase { customer: Customer REFERENCED RESTRICT, amount: decimal > 0 }`)
+	if _, ok := findMsg(msgs, 'E'); ok {
+		t.Fatalf("declaration failed: %q", msgs)
+	}
+	if n, ok := findMsg(msgs, 'N'); !ok || !strings.Contains(string(n.payload), "declared Purchase") {
+		t.Fatalf("no NOTICE for the declaration in %v", msgs)
+	}
+	c.query(t, `INSERT INTO Customer { email: 'ada@x.com', name: 'Ada' }
+INSERT INTO Purchase { customer: 'ada@x.com', amount: 10.50 }
+INSERT INTO Purchase { customer: 'ada@x.com', amount: 4.50 }`)
+
+	msgs = c.query(t, `WITH spend AS (
+  SELECT customer.email AS email, SUM(amount) AS total FROM Purchase GROUP BY customer.email)
+SELECT email, total FROM spend WHERE total > 10`)
+	rd, ok := findMsg(msgs, 'T')
+	if !ok {
+		t.Fatalf("no RowDescription in %v", msgs)
+	}
+	if cols := columnNames(rd); strings.Join(cols, ",") != "email,total" {
+		t.Fatalf("columns %v (select-list order)", cols)
+	}
+	if rows := dataRows(msgs); len(rows) != 1 || rows[0][0] != "ada@x.com" || rows[0][1] != "15" {
+		t.Fatalf("rows %v", rows)
+	}
+	if tag(msgs) != "SELECT 1" {
+		t.Fatalf("tag %q", tag(msgs))
+	}
+
+	// errors are ordinary ErrorResponses, and a connection has no Sambandha transaction
+	for _, bad := range []string{`INSERT INTO Purchase { customer: 'nobody@x.com', amount: 5 }`, `BEGIN`} {
+		if _, ok := findMsg(c.query(t, bad), 'E'); !ok {
+			t.Fatalf("%q should fail", bad)
+		}
+	}
+	// back to SQL on the same connection
+	c.query(t, `RESET cqlite.language`)
+	if got := dataRows(c.query(t, `SELECT 1 + 1`)); len(got) != 1 || got[0][0] != "2" {
+		t.Fatalf("SQL after RESET: %v", got)
+	}
+	if _, ok := findMsg(c.query(t, `SET cqlite.language = 'klingon'`), 'E'); !ok {
+		t.Fatal("an unknown language was accepted")
+	}
+	c.send('X', nil)
+}
+
+func TestPostgresWithoutSambandhaRefusesTheSwitch(t *testing.T) {
+	c := dialPG(t, startPGWithSambandha(t, false), "")
+	defer c.conn.Close()
+	msgs := c.query(t, `SET cqlite.language = 'sambandha'`)
+	e, ok := findMsg(msgs, 'E')
+	if !ok || !strings.Contains(string(e.payload), "Sambandha") {
+		t.Fatalf("got %v", msgs)
+	}
+	if got := dataRows(c.query(t, `SELECT 1`)); len(got) != 1 {
+		t.Fatal("SQL unusable after a refused switch")
 	}
 }

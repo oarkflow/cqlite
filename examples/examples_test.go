@@ -111,9 +111,9 @@ func TestExamplesAreDocumented(t *testing.T) {
 	}
 }
 
-// Named parameters (cqlite.Named, :name) are part of the API surface, so the
-// examples that show the main entry points must keep using them: a regression in
-// how a layer (the router, a server) treats them would then fail a run.
+// Named parameters (:name bound from a map or a struct) are part of the API surface, so
+// the examples that show the main entry points must keep using them: a regression in how
+// a layer (the router, a server) treats them would then fail a run.
 func TestExamplesUseNamedParameters(t *testing.T) {
 	for _, name := range []string{"quickstart", "database_sql", "sharding", "multiregion", "graph", "lsm_columnar"} {
 		src, err := os.ReadFile(filepath.Join(name, "main.go"))
@@ -121,8 +121,31 @@ func TestExamplesUseNamedParameters(t *testing.T) {
 			t.Fatal(err)
 		}
 		text := string(src)
-		if !strings.Contains(text, "Named(") && !strings.Contains(text, "sql.Named") {
-			t.Errorf("%s: no named parameter in use", name)
+		if !strings.Contains(text, "map[string]any{") && !strings.Contains(text, "sql.Named") {
+			t.Errorf("%s: no named parameter bound from a map or struct", name)
+		}
+	}
+}
+
+// Examples bind :name from plain maps and structs. A cqlite.Named wrapper is never needed and
+// never shown: it only adds noise to what the API does by itself.
+func TestExamplesNeverWrapNamedParameters(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(e.Name(), "main.go"))
+		if err != nil {
+			continue
+		}
+		for _, banned := range []string{"cqlite.Named(", "db.Named("} {
+			if strings.Contains(string(src), banned) {
+				t.Errorf("%s: uses %s; bind a map or a struct instead", e.Name(), banned)
+			}
 		}
 	}
 }

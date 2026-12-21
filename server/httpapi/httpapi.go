@@ -2,6 +2,9 @@
 //
 //	POST /query  {"sql":"SELECT ...","args":[1,"x"]}  -> {"columns":[...],"rows":[[...]]}
 //	POST /exec   {"sql":"INSERT ...","args":[...]}    -> {"rows_affected":1,"last_insert_id":1}
+//	POST /sambandha {"statement":"SELECT ...","params":{"n":1},"args":[...],"atomic":false}
+//	                                                   -> {"rows":[{...}],"columns":[...],"plan":"","affected":0}
+//	                 (needs a Sambandha database; {"command":"verify|stats|kinds|adopted"} too)
 //	POST /subscribe {"sql":"SELECT ...","args":[...],"key":["id"]}
 //	                                                   -> text/event-stream of live-query events
 //	Modern layer (see modern.go): /events/*, /log, /sync/*, /asof, /history,
@@ -11,6 +14,7 @@
 //
 // Errors use {"error":{"code":"...","message":"..."}}. When Token is set,
 // all endpoints except /health require "Authorization: Bearer <token>".
+// A named parameter is an argument {"$named":"name","value":...} (it binds :name).
 // Blob arguments can be passed as {"$blob":"<base64>"}; blob results are
 // returned as base64 strings (encoding/json's []byte encoding).
 package httpapi
@@ -31,6 +35,7 @@ import (
 	"time"
 
 	cqlite "github.com/oarkflow/cqlite"
+	"github.com/oarkflow/cqlite/sambandha"
 )
 
 const DefaultMaxBodyBytes = 1 << 20
@@ -51,6 +56,10 @@ type Server struct {
 	// It must derive the session from authenticated facts, never from fields
 	// the client controls.
 	SessionResolver func(r *http.Request) (*cqlite.SessionConfig, error)
+	// Sambandha, when set, serves POST /sambandha (see sambandha.go). It should be
+	// opened with AttachSource(DB). Sambandha has no row policies, so when
+	// SessionResolver restricts requests, only a request carrying AdminToken may use it.
+	Sambandha *sambandha.DB
 }
 
 func (s *Server) maxBody() int64 {
@@ -69,6 +78,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/query", s.authAny(s.handleQuery))
 	mux.HandleFunc("/exec", s.authAny(s.handleExec))
 	mux.HandleFunc("/subscribe", s.authAny(s.handleSubscribe))
+	mux.HandleFunc("/sambandha", s.authAny(s.handleSambandha))
 	s.registerModern(mux)
 	return mux
 }
@@ -245,7 +255,15 @@ func convertArg(a any) (any, error) {
 			}
 			return base64.StdEncoding.DecodeString(s)
 		}
-		return nil, errors.New("object arguments are not supported (use {\"$blob\":\"...\"} for blobs)")
+		if name, ok := x["$named"].(string); ok && len(x) == 2 {
+			// {"$named":"age","value":36} binds :age
+			v, err := convertArg(x["value"])
+			if err != nil {
+				return nil, err
+			}
+			return cqlite.Named(name, v), nil
+		}
+		return nil, errors.New("object arguments are not supported (use {\"$blob\":\"...\"} for blobs, {\"$named\":\"name\",\"value\":...} for a named parameter)")
 	default:
 		return nil, fmt.Errorf("unsupported argument type %T", a)
 	}

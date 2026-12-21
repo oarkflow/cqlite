@@ -59,7 +59,7 @@ func main() {
 
 	// A struct binds as a row of named columns.
 	_, err = db.Exec(ctx, `INSERT INTO devices (serial, firmware, online) VALUES :device`,
-		cqlite.Named("device", Device{Serial: "T-1000", Firmware: "2.4.1", Online: true}))
+		map[string]any{"device": Device{Serial: "T-1000", Firmware: "2.4.1", Online: true}})
 	must(err)
 
 	meta, err := json.Marshal(map[string]any{"room": "server-3", "calibrated": true})

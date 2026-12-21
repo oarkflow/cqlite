@@ -2,6 +2,97 @@
 
 ## Unreleased
 
+- **Sambandha over the Postgres protocol**: with `cqlited -sambandha`, a Postgres session runs
+  Sambandha after `SET cqlite.language = 'sambandha'` (`SHOW` and `RESET` too); rows come back as
+  ordinary result rows in select-list order and messages as notices.
+- **TLS for the CLI**: `-tls-ca`, `-tls-cert` / `-tls-key`, `-tls-server-name`, `-tls-insecure` for
+  `tcps://` and `https://`; refused for plaintext addresses rather than ignored.
+- `binaryproto.Server.Serve` now applies `TLSConfig` to the listener it is given (it used to do so
+  only through `ListenAndServe`, so a caller's own listener was silently plaintext).
+
+- **Remote client**: the new `client` package dials `tcp://`, `tcps://`, `http://` or
+  `https://` and runs SQL (`Query`, `Exec`, named and positional parameters on both
+  transports) and Sambandha (`Sambandha(ctx, sambandha.Request{...})`) through one `Conn`.
+  `cqlited -sambandha <file>` serves Sambandha over the binary protocol (`MsgSambandha`) and
+  HTTP (`POST /sambandha`); named SQL parameters travel as a `tagNamed` value (binary) and
+  `{"$named":...,"value":...}` (HTTP). `cqlite -connect <addr> -token <t>` is the shell on a
+  server; `.dump`, `.backup`, `.integrity` and `.sambandha open` report that they need the
+  file. A connection has no transaction of its own: BEGIN/COMMIT/ROLLBACK are refused and
+  `Request.Atomic` runs a script as one transaction (`DB.ExecAtomic`). `DB.Do`, `DB.ExecAuto`,
+  `FromJSON`, `ResultFromJSON` are the transport-neutral pieces.
+- A trailing `ORDER BY` / `LIMIT` / `OFFSET` after `UNION` / `INTERSECT` / `EXCEPT` now
+  orders and limits the whole result (it used to bind to the last select).
+- New examples: `sambandha_privacy` (PURGE, proved on the log file), `sambandha_legacy_sql`
+  (ADOPT TABLE + ExecSQL over existing tables), `sambandha_remote` (both transports).
+
+- **cqlite CLI**: runs Sambandha as well as SQL (`-lang sambandha`, `.lang`, `.sambandha
+  open|verify|stats|compact`, `-sambandha <file>`), with the cQlite database attached so
+  `ADOPT TABLE` and plain SQL writes to adopted tables go through contracts. Multi-line
+  statements end at a `;` outside strings, quoted names, comments, brackets and trigger
+  `BEGIN ... END` bodies (shared splitter `internal/stmtsplit`); in Sambandha mode `;` is
+  optional. `-cmd` and the last statement of a script need no `;`. Statements with
+  `RETURNING`, `WITH` or `VALUES` print their rows; several statements on one line run
+  one by one. Named parameters: `.param set|unset|clear|list`, `-param name=value`.
+  `.read`, `-f`, `-mode table`, `.timer`, `-noheader`, `-bail`. Non-interactive runs exit 1
+  when a statement failed. The shell prompts only on a terminal.
+- **Sambandha queries**: `WITH` / `WITH RECURSIVE` (with `:round`), `UNION [ALL]` /
+  `INTERSECT` / `EXCEPT`, `IN (SELECT ...)`, `NOT IN`, scalar subqueries, computed and
+  constant columns, multi-key `ORDER BY` (and `ORDER BY` an aggregate), `IN` with a bound
+  slice, `Result.Columns` (select-list order), `DB.Kinds`, `DB.AdoptedTables`.
+- **Sambandha binding**: structs (embedded too), pointers, string-keyed maps of any value
+  type, `cqlite.Named` / `sql.Named`, scalars and slices work everywhere; `ExecBatch` and
+  `QueryBatch` accept a slice, an array or a single record of any of those, scalar records
+  and positional lists. `ExecSQL` resolves its own parameters for the source database.
+- **Sambandha fixes**: writes lost after the first commit, in transactions and by batch;
+  history aliased by later updates; `PURGE` now deferred to commit and reaches cascades
+  and owned data (statement text of purged records is redacted); `RELEASE` persists;
+  values keep their types across reopen; the adopted-table guard cannot be bypassed;
+  `ExecSQL` refuses unparsed SQL and logs before it mirrors; the fact log verifies its
+  hashes; update enforces natural keys and `unique`; exact decimal arithmetic in `SET`;
+  `LIMIT ?`; `INSERT ... KEY ... RETURNING` replay; positional `?` across statements.
+- **Sambandha speed**: columnar and ungrouped aggregates read contiguous ids (about 40x
+  SQLite at 1M rows on the benchmark), overflow and missing values fall back to the exact
+  path, insert cost no longer grows with table size, global decimal cache (a data race)
+  removed. See `benchmark/scale_compare_test.go`.
+
+## 2.5.0 — Sambandha columnar execution + rightmost result keys
+
+- Result keys use the rightmost path segment (`patient.name` displays
+  as `name`); colliding rightmost names widen only as needed
+  (`patient.name` + `doctor.name` stay qualified). Aliases unchanged.
+- Columnar materialization (kind.field value slices, kind.role target
+  slices, scaled-decimal columns by node ID), columnar group-by,
+  set-at-a-time DISTINCT path traversal with visited stamps and
+  name-keyed reverse adjacency, WHERE candidate coverage skipping
+  per-root recheck, lexer cache.
+- Sambandha now beats SQLite traditional JOIN on path query,
+  aggregate and insert, ties multi-hop (median of 3, shared VM;
+  see BENCHMARKS.md).
+
+## 2.4.0 — Sambandha limits fixed + traditional-join benchmarks
+
+- Delta fact log (changed facts only), sorted adjacency/field/unique
+  indexes with candidate intersection, binary CSR mmap segment,
+  exact decimal aggregates, ExecSQL contract translation for adopted
+  tables with bypass refusal, statement-atomicity without whole-state
+  cloning (insert relationship 1.6ms -> 52us on benchmark dataset).
+- Benchmarks vs traditional FK+JOIN in SQLite (mattn) and in cQlite
+  SQL: `benchmark/sambandha_compare_test.go`,
+  `sambandha/bench_compare_test.go`, results in BENCHMARKS.md.
+
+## 2.3.0 — Sambandha relationship-first engine
+
+### Added
+- `sambandha` package: things + n-ary relations declared with contracts
+  (OWNED/OWNED-BY/SHARED/REFERENCED RESTRICT/CASCADE, NATURAL KEY,
+  REQUIRED AUTO), nested/MERGE/reference insert, path SELECT with no
+  JOINs (reverse, multi-hop, aggregates, NOT EXISTS, nested shape,
+  AS OF, WHY), contract-driven UPDATE/DELETE with EXPLAIN dry-run,
+  hash-chained encrypted fact log, Verify/Compact segments, ADOPT
+  existing cQlite tables, strict mode, idempotency keys.
+- `cmd/sambandha` CLI and `examples/sambandha_complete` complete example.
+- `SAMBANDHA.md` complete architecture document.
+
 ### Added
 
 **Column store as a SQL table.** `CREATE VIRTUAL TABLE readings USING

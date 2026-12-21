@@ -16,7 +16,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -28,6 +30,7 @@ import (
 	"time"
 
 	cqlite "github.com/oarkflow/cqlite"
+	"github.com/oarkflow/cqlite/sambandha"
 )
 
 const (
@@ -48,6 +51,11 @@ const (
 	MsgError  MsgType = 6
 	MsgRows   MsgType = 7
 	MsgAck    MsgType = 8
+	// MsgSambandha carries a JSON sambandha.Request; the reply is MsgSambandhaResult
+	// (a JSON sambandha.Result) or MsgError. Servers without a Sambandha database
+	// answer with an error.
+	MsgSambandha       MsgType = 9
+	MsgSambandhaResult MsgType = 10
 )
 
 var ErrClosed = errors.New("binaryproto: connection closed")
@@ -116,6 +124,7 @@ const (
 	tagText
 	tagBlob
 	tagBool
+	tagNamed // a named argument: name, then its value
 )
 
 func appendUvarint(b []byte, v uint64) []byte {
@@ -172,6 +181,10 @@ func appendValue(b []byte, v any) ([]byte, error) {
 		return append(b, x...), nil
 	case time.Time:
 		return appendString(append(b, tagText), x.Format(time.RFC3339Nano)), nil
+	case cqlite.NamedArg:
+		return appendValue(appendString(append(b, tagNamed), x.Name), x.Value)
+	case sql.NamedArg:
+		return appendValue(appendString(append(b, tagNamed), x.Name), x.Value)
 	default:
 		return nil, fmt.Errorf("binaryproto: unsupported value type %T", v)
 	}
@@ -270,6 +283,9 @@ func (d *decoder) value() any {
 		return d.str()
 	case tagBlob:
 		return append([]byte(nil), d.bytes()...)
+	case tagNamed:
+		name := d.str()
+		return cqlite.NamedArg{Name: name, Value: d.value()}
 	default:
 		d.err = fmt.Errorf("binaryproto: unknown value tag %d", tag)
 		return nil
@@ -341,6 +357,9 @@ type Server struct {
 	Token        string // if set, clients must authenticate with this token
 	TLSConfig    *tls.Config
 	MaxFrameSize int // 0 = DefaultMaxFrame
+	// Sambandha, when set, answers MsgSambandha requests. It should be opened with
+	// AttachSource(DB) so ADOPT TABLE and plain SQL on adopted tables work.
+	Sambandha *sambandha.DB
 }
 
 func (s *Server) maxFrame() int {
@@ -359,13 +378,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if addr == "" {
 		addr = "127.0.0.1:7432"
 	}
-	var ln net.Listener
-	var err error
-	if s.TLSConfig != nil {
-		ln, err = tls.Listen("tcp", addr, s.TLSConfig)
-	} else {
-		ln, err = net.Listen("tcp", addr)
-	}
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
@@ -373,8 +386,13 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 }
 
 // Serve serves on ln until ctx is cancelled, then closes the listener and
-// all live connections and waits for their handlers to finish.
+// all live connections and waits for their handlers to finish. When TLSConfig
+// is set, ln is wrapped in TLS here, so both ListenAndServe and a caller's own
+// listener are encrypted (pass a plain listener, not an already-TLS one).
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	if s.TLSConfig != nil {
+		ln = tls.NewListener(ln, s.TLSConfig)
+	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	conns := map[net.Conn]struct{}{}
@@ -462,6 +480,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				continue
 			}
 			send(frame{typ: MsgAck, id: f.id})
+		case MsgSambandha:
+			if !authed.Load() {
+				sendErr(f.id, errors.New("not authenticated"))
+				continue
+			}
+			reqWG.Add(1)
+			go func(f frame) {
+				defer reqWG.Done()
+				s.handleSambandha(f, send, sendErr)
+			}(f)
 		case MsgQuery, MsgExec:
 			if !authed.Load() {
 				sendErr(f.id, errors.New("not authenticated"))
@@ -476,6 +504,29 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			sendErr(f.id, fmt.Errorf("unknown message type %d", f.typ))
 		}
 	}
+}
+
+func (s *Server) handleSambandha(f frame, send func(frame), sendErr func(uint32, error)) {
+	if s.Sambandha == nil {
+		sendErr(f.id, errors.New("this server has no Sambandha database (start it with one)"))
+		return
+	}
+	var req sambandha.Request
+	if err := sambandha.DecodeJSON(f.payload, &req); err != nil {
+		sendErr(f.id, fmt.Errorf("bad Sambandha request: %w", err))
+		return
+	}
+	res, err := s.Sambandha.Do(req)
+	if err != nil {
+		sendErr(f.id, err)
+		return
+	}
+	out, err := json.Marshal(res)
+	if err != nil {
+		sendErr(f.id, err)
+		return
+	}
+	send(frame{typ: MsgSambandhaResult, id: f.id, payload: out})
 }
 
 func (s *Server) handleRequest(ctx context.Context, f frame, send func(frame), sendErr func(uint32, error)) {
@@ -744,6 +795,32 @@ func (c *Client) Exec(ctx context.Context, sql string, args ...any) (ExecResult,
 		return ExecResult{RowsAffected: ra, LastInsertID: li}, err
 	case <-ctx.Done():
 		return ExecResult{}, ctx.Err()
+	}
+}
+
+// Sambandha runs a Sambandha request on the server and returns its result. Whole
+// numbers come back as int64, other numbers and all decimals as exact values.
+func (c *Client) Sambandha(ctx context.Context, req sambandha.Request) (*sambandha.Result, error) {
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	ch, id, err := c.call(ctx, MsgSambandha, payload)
+	if err != nil {
+		return nil, err
+	}
+	defer c.unregister(id)
+	select {
+	case f, ok := <-ch:
+		if !ok {
+			return nil, ErrClosed
+		}
+		if f.typ == MsgError {
+			return nil, errors.New(decodeError(f.payload))
+		}
+		return sambandha.ResultFromJSON(f.payload)
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 

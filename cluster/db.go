@@ -17,6 +17,7 @@ import (
 	cqlite "github.com/oarkflow/cqlite"
 	"github.com/oarkflow/cqlite/cluster/raft"
 	"github.com/oarkflow/cqlite/internal/sqlparser/lexer"
+	"github.com/oarkflow/cqlite/internal/stmtsplit"
 )
 
 // Config configures a replicated database node.
@@ -135,7 +136,7 @@ type command struct {
 func encodeStmts(stmts []Stmt) ([]wireStmt, error) {
 	out := make([]wireStmt, len(stmts))
 	for i, st := range stmts {
-		wa, err := encodeArgs(st.Args)
+		wa, err := encodeArgs(namedFor(st.SQL, st.Args))
 		if err != nil {
 			return nil, err
 		}
@@ -154,6 +155,15 @@ func decodeStmts(in []wireStmt) ([]Stmt, error) {
 		out[i] = Stmt{SQL: st.SQL, Args: args}
 	}
 	return out, nil
+}
+
+// namedFor expands a map or struct argument into named values when the statement has
+// :name placeholders; otherwise it is a positional value and stays as it is.
+func namedFor(sql string, args []any) []any {
+	if len(args) == 0 || !stmtsplit.HasNamedPlaceholder(sql) {
+		return args
+	}
+	return cqlite.ExpandNamedSources(args)
 }
 
 func encodeArgs(args []any) ([]wireArg, error) {
@@ -514,7 +524,7 @@ func (n *Node) Exec(ctx context.Context, sql string, args ...any) (cqlite.Result
 	if err := Check(sql); err != nil {
 		return cqlite.Result{}, err
 	}
-	wa, err := encodeArgs(args)
+	wa, err := encodeArgs(namedFor(sql, args))
 	if err != nil {
 		return cqlite.Result{}, err
 	}

@@ -548,3 +548,40 @@ func TestInsertWithRowPayloads(t *testing.T) {
 		})
 	}
 }
+
+// A map or a struct binds :name through the router exactly as it does on one database,
+// including for the shard key the router reads to choose where a statement goes.
+func TestRouterBindsNamedParametersFromMapsAndStructs(t *testing.T) {
+	ctx := context.Background()
+	r := newRouter(t, newLocals(t, 3))
+	type customer struct {
+		ID     int    `db:"id"`
+		Name   string `db:"name"`
+		Region string `db:"region"`
+	}
+	for _, c := range []customer{{1, "Ann", "eu"}, {2, "Bob", "ap"}, {3, "Cy", "eu"}} {
+		if _, err := r.Exec(ctx, `INSERT INTO customers VALUES (:id, :name, :region)`, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Exec(ctx, `INSERT INTO customers VALUES (:id, :name, :region)`, map[string]any{"id": 4, "name": "Di", "region": "ap"}); err != nil {
+		t.Fatal(err)
+	}
+	// a point lookup by the shard key, bound from a map, goes to one shard
+	rows, err := r.Query(ctx, `SELECT name FROM customers WHERE id = :id`, map[string]any{"id": 2})
+	got := rowsOf(t, rows, err)
+	if len(got) != 1 || got[0][0] != "Bob" {
+		t.Fatalf("%v", got)
+	}
+	// a struct pointer, mixed with a positional value
+	rows, err = r.Query(ctx, `SELECT name FROM customers WHERE region = :region AND id > ? ORDER BY id`, &customer{Region: "eu"}, 1)
+	got = rowsOf(t, rows, err)
+	if len(got) != 1 || got[0][0] != "Cy" {
+		t.Fatalf("%v", got)
+	}
+	// a named argument still works
+	rows, err = r.Query(ctx, `SELECT COUNT(*) FROM customers WHERE region = :region`, cqlite.Named("region", "ap"))
+	if got := rowsOf(t, rows, err); got[0][0] != int64(2) {
+		t.Fatalf("%v", got)
+	}
+}

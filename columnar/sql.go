@@ -55,6 +55,53 @@ func namedArg(a any) (string, any, bool) {
 	return n.String(), v.Interface(), true
 }
 
+// namedSource looks a :name up in a string-keyed map or a struct (or a pointer to
+// one), the other ways a caller supplies named parameters. Struct fields match by
+// db, sql or json tag, then by field name, ignoring case.
+func namedSource(a any, name string) (any, bool) {
+	rv := reflect.ValueOf(a)
+	for rv.IsValid() && rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil, false
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return nil, false
+	}
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.Type().Key().Kind() != reflect.String {
+			return nil, false
+		}
+		iter := rv.MapRange()
+		for iter.Next() {
+			if strings.EqualFold(iter.Key().String(), name) {
+				return iter.Value().Interface(), true
+			}
+		}
+	case reflect.Struct:
+		t := rv.Type()
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if f.PkgPath != "" {
+				continue
+			}
+			bound := f.Name
+			for _, tag := range []string{"db", "sql", "json"} {
+				if v := strings.Split(f.Tag.Get(tag), ",")[0]; v != "" {
+					bound = v
+					break
+				}
+			}
+			if bound != "-" && strings.EqualFold(bound, name) {
+				return rv.Field(i).Interface(), true
+			}
+		}
+	}
+	return nil, false
+}
+
 func constant(e ast.Expr, args []any) (any, bool) {
 	switch x := e.(type) {
 	case *ast.Literal:
@@ -78,9 +125,16 @@ func constant(e ast.Expr, args []any) (any, bool) {
 		if x.Index > 0 && int(x.Index) <= len(args) {
 			return normArg(args[x.Index-1]), true
 		}
-		for _, a := range args {
-			if name, val, ok := namedArg(a); ok && len(x.Raw) > 1 && strings.EqualFold(name, string(x.Raw[1:])) {
-				return normArg(val), true
+		if len(x.Raw) > 1 {
+			want := string(x.Raw[1:])
+			for _, a := range args {
+				if name, val, ok := namedArg(a); ok {
+					if strings.EqualFold(name, want) {
+						return normArg(val), true
+					}
+				} else if val, ok := namedSource(a, want); ok {
+					return normArg(val), true
+				}
 			}
 		}
 	case *ast.UnaryExpr:

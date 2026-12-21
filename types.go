@@ -1,15 +1,18 @@
 package cqlite
 
 import (
+	"database/sql"
+	"sort"
 	"time"
 
+	"github.com/oarkflow/cqlite/internal/catalog"
 	isql "github.com/oarkflow/cqlite/internal/sql"
 	"github.com/oarkflow/cqlite/internal/txn"
 )
 
 // Version is the cQlite release version. It is the single source of truth;
 // the CLI, server and backup manifest all report it.
-const Version = "2.2.0"
+const Version = "2.5.0"
 
 type SyncPolicy string
 
@@ -140,4 +143,38 @@ type Stats struct {
 	Encrypted bool
 	// ReadOnly reports whether the handle rejects writes.
 	ReadOnly bool
+}
+
+// ExpandNamedSources replaces each named source in args (a string-keyed map, a
+// struct, or a pointer to one) by one NamedArg per key or field, using the same
+// rules the engine applies when it binds :name from that source locally (db/sql/
+// json tags, then the field name). Other arguments, including NamedArg values and
+// positional scalars, are left as they are and keep their order. A client uses it
+// to send what the local API would accept: the wire carries only positional values
+// and named arguments.
+func ExpandNamedSources(args []any) []any {
+	out := make([]any, 0, len(args))
+	for _, a := range args {
+		if sn, ok := a.(sql.NamedArg); ok { // database/sql's own named argument
+			out = append(out, NamedArg{Name: sn.Name, Value: sn.Value})
+			continue
+		}
+		if _, ok := namedArg(a); ok || !isNamedSource(a) {
+			out = append(out, a)
+			continue
+		}
+		values := map[string]any{}
+		addNamedSource(values, a)
+		names := make([]string, 0, len(values))
+		for k := range values {
+			if k == catalog.Normalize(k) { // each value is stored under its name and its normalized name
+				names = append(names, k)
+			}
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			out = append(out, NamedArg{Name: k, Value: values[k]})
+		}
+	}
+	return out
 }

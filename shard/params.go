@@ -22,8 +22,10 @@ func normalizeParams(sql string, args []any) (string, []any, error) {
 		}
 	}
 	if !has {
-		return sql, args, nil
+		return sql, args, nil // a map or struct here is a positional value (VALUES ?), not a source of names
 	}
+	// a map or struct binds :name exactly as it does on a single database
+	args = cqlite.ExpandNamedSources(args)
 	named := map[string]any{}
 	var positional []any
 	for _, a := range args {

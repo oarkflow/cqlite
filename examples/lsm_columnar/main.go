@@ -122,7 +122,7 @@ func main() {
 	fmt.Printf("\ncolumn store: %d rows in %d groups, %.1f bytes/row encoded (a row is ~%d bytes raw)\n", s.Rows, s.Groups, float64(s.EncodedBytes)/float64(s.Rows), 8+8+16+8)
 
 	res := must(facts.QueryResult(`SELECT region, count(*) AS n, avg(temp) AS mean FROM readings WHERE ts >= :from AND ts < :to GROUP BY region ORDER BY region`,
-		db.Named("from", 150000), db.Named("to", 160000)))
+		map[string]any{"from": 150000, "to": 160000}))
 	fmt.Println("per-region mean temperature for ts 150000..159999:")
 	for _, r := range res.Rows {
 		fmt.Printf("  %-6s n=%d mean=%.3f\n", r[0], r[1], r[2])
@@ -145,7 +145,7 @@ func main() {
 	loaded := must(sql.Exec(ctx, `INSERT INTO readings_c SELECT ts, device, region, temp FROM readings`))
 	check(loaded.RowsAffected == 200000, "loaded %d rows", loaded.RowsAffected)
 	asSQL := must(sql.Query(ctx, `SELECT region, count(*), avg(temp) FROM readings_c WHERE ts >= :from AND ts < :to GROUP BY region ORDER BY region`,
-		db.Named("from", 150000), db.Named("to", 160000)))
+		map[string]any{"from": 150000, "to": 160000}))
 	j := 0
 	for r, ok := asSQL.Next(); ok; r, ok = asSQL.Next() {
 		check(r[0] == res.Rows[j][0] && r[1] == res.Rows[j][1] && abs(r[2].(float64)-res.Rows[j][2].(float64)) < 1e-9, "SQL columnar table row %d differs: %v", j, r)
@@ -161,7 +161,7 @@ func main() {
 	check(again.Stats().Rows == 200000, "reopened %d rows", again.Stats().Rows)
 	copyOf := must(columnar.New(cols, columnar.Options{}))
 	cnt := must(copyOf.Import(must(sql.Query(ctx, `SELECT ts, device, region, temp FROM readings WHERE region = 'north'`))))
-	hot := must(copyOf.Query(`SELECT count(*) FROM readings WHERE temp > :t`, db.Named("t", 24.0)))
+	hot := must(copyOf.Query(`SELECT count(*) FROM readings WHERE temp > :t`, map[string]any{"t": 24.0}))
 	r, _ := hot.Next()
 	fmt.Printf("imported %d north readings from SQL; %v of them above 24.0\n", cnt, r[0])
 	fmt.Println("\nok")

@@ -18,18 +18,22 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"os"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	cqlite "github.com/oarkflow/cqlite"
+	"github.com/oarkflow/cqlite/sambandha"
 )
 
 // PostgreSQL type OIDs used in RowDescription.
@@ -56,6 +60,18 @@ type Server struct {
 	TLSConfig *tls.Config
 	// ServerVersion reported in ParameterStatus. Default "15.0 (cqlite)".
 	ServerVersion string
+	// Sambandha, when set, lets a session switch language:
+	//
+	//	SET cqlite.language = 'sambandha';   -- statements now run in Sambandha
+	//	SHOW cqlite.language;                -- 'sql' or 'sambandha'
+	//	RESET cqlite.language;               -- back to SQL
+	//
+	// Results come back as ordinary rows (columns in select-list order; a plan or
+	// "declared X" message arrives as a NOTICE). The simple query protocol has no
+	// bound parameters, so values are written in the statement (or substituted
+	// by the client, e.g. psql's :'name'). A session has no Sambandha transaction
+	// of its own: BEGIN/COMMIT are refused, as on every connection.
+	Sambandha *sambandha.DB
 }
 
 func (s *Server) ListenAndServe(ctx context.Context) error {
@@ -124,7 +140,8 @@ type session struct {
 	conn   net.Conn
 	r      *bufio.Reader
 	w      *bufio.Writer
-	txStat byte // 'I' idle, 'T' in transaction, 'E' failed transaction
+	txStat byte   // 'I' idle, 'T' in transaction, 'E' failed transaction
+	lang   string // "" or "sql", or "sambandha" (SET cqlite.language)
 }
 
 func (s *Server) handle(ctx context.Context, conn net.Conn) {
@@ -354,6 +371,13 @@ func (sess *session) simpleQuery(ctx context.Context, sql string) {
 		sess.writeMsg('I', nil) // EmptyQueryResponse
 		return
 	}
+	if sess.languageCommand(trimmed) {
+		return
+	}
+	if sess.lang == "sambandha" {
+		sess.sambandhaQuery(trimmed)
+		return
+	}
 	kw := firstKeyword(trimmed)
 	// In a failed transaction, only COMMIT/ROLLBACK/END are accepted.
 	if sess.txStat == 'E' && kw != "COMMIT" && kw != "ROLLBACK" && kw != "END" {
@@ -395,6 +419,110 @@ func (sess *session) simpleQuery(ctx context.Context, sql string) {
 		sess.txStat = 'I'
 	}
 	sess.commandComplete(commandTag(kw, res.RowsAffected, false))
+}
+
+var languageSetting = regexp.MustCompile(`(?is)^\s*(set|reset|show)\s+(?:session\s+)?cqlite\.language\s*(?:(?:=|to)\s*'?([a-z]+)'?)?\s*;?\s*$`)
+
+// languageCommand handles SET / RESET / SHOW cqlite.language and reports whether
+// the statement was one.
+func (sess *session) languageCommand(sql string) bool {
+	m := languageSetting.FindStringSubmatch(sql)
+	if m == nil {
+		return false
+	}
+	switch strings.ToLower(m[1]) {
+	case "show":
+		lang := sess.lang
+		if lang == "" {
+			lang = "sql"
+		}
+		sess.rowDescription([]string{"cqlite.language"}, [][]any{{lang}})
+		sess.dataRow([]any{lang})
+		sess.commandComplete("SHOW")
+	case "reset":
+		sess.lang = ""
+		sess.commandComplete("RESET")
+	case "set":
+		switch lang := strings.ToLower(m[2]); lang {
+		case "sql", "default":
+			sess.lang = ""
+		case "sambandha":
+			if sess.s.Sambandha == nil {
+				sess.errorResponse("0A000", "this server has no Sambandha database (start it with one)")
+				return true
+			}
+			sess.lang = "sambandha"
+		default:
+			sess.errorResponse("22023", fmt.Sprintf("invalid value for parameter \"cqlite.language\": %q (use sql or sambandha)", m[2]))
+			return true
+		}
+		sess.commandComplete("SET")
+	}
+	return true
+}
+
+// sambandhaQuery runs one simple query as Sambandha and sends its result.
+func (sess *session) sambandhaQuery(sql string) {
+	res, err := sess.s.Sambandha.Do(sambandha.Request{Statement: sql})
+	if err != nil {
+		sess.errorResponse("XX000", err.Error())
+		return
+	}
+	if res.Plan != "" {
+		sess.notice(res.Plan)
+	}
+	if len(res.Rows) == 0 {
+		if res.Plan != "" || res.Affected == 0 {
+			sess.commandComplete("OK")
+		} else {
+			sess.commandComplete(fmt.Sprintf("OK %d", res.Affected))
+		}
+		return
+	}
+	cols := append([]string(nil), res.Columns...)
+	seen := map[string]bool{}
+	for _, c := range cols {
+		seen[c] = true
+	}
+	var extra []string
+	for _, r := range res.Rows {
+		for k := range r {
+			if !seen[k] {
+				seen[k] = true
+				extra = append(extra, k)
+			}
+		}
+	}
+	sort.Strings(extra)
+	cols = append(cols, extra...)
+	rows := make([][]any, len(res.Rows))
+	for i, r := range res.Rows {
+		row := make([]any, len(cols))
+		for j, c := range cols {
+			row[j] = r[c]
+		}
+		rows[i] = row
+	}
+	sess.rowDescription(cols, rows)
+	for _, row := range rows {
+		sess.dataRow(row)
+	}
+	sess.commandComplete(fmt.Sprintf("SELECT %d", len(rows)))
+}
+
+// notice sends a NoticeResponse (psql prints it as "NOTICE:  ...").
+func (sess *session) notice(msg string) {
+	var b []byte
+	b = append(b, 'S')
+	b = append(b, cstr("NOTICE")...)
+	b = append(b, 'V')
+	b = append(b, cstr("NOTICE")...)
+	b = append(b, 'C')
+	b = append(b, cstr("00000")...)
+	b = append(b, 'M')
+	b = append(b, cstr(msg)...)
+	b = append(b, 0)
+	sess.writeMsg('N', b)
 }
 
 func commandTag(kw string, n int64, isSelect bool) string {
@@ -503,6 +631,11 @@ func textValue(v any) (string, bool) {
 		return strconv.FormatInt(x, 10), true
 	case uint64:
 		return strconv.FormatUint(x, 10), true
+	case map[string]any, []any, []map[string]any:
+		if b, err := json.Marshal(x); err == nil { // nested Sambandha results
+			return string(b), true
+		}
+		return fmt.Sprint(v), true
 	default:
 		return fmt.Sprint(v), true
 	}

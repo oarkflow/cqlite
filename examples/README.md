@@ -25,6 +25,7 @@ time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 | If you want to... | Read |
 |---|---|
 | open a database and run your first queries | `quickstart`, then `transactions` |
+| relationships without JOINs (Sambandha) | `sambandha_complete`, `sambandha_checkout`, `sambandha_support`, `sambandha_traceability`; every query form incl. CTEs: `sambandha_queries`; GROUP BY and analytics: `sambandha_analytics`; erase personal data for good: `sambandha_privacy`; put contracts on existing SQL tables: `sambandha_legacy_sql`; reach a server over TCP and HTTP: `sambandha_remote` |
 | use it through `database/sql`, ORMs or `sqlx` | `database_sql` |
 | understand types and parameter binding | `data_types` |
 | know what is safe under concurrency | `concurrency`, `inventory` |
@@ -68,6 +69,77 @@ time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 - **extensibility** (`go run ./examples/extensibility`): your own SQL functions,
   typed STRICT columns (UUID, DECIMAL, JSONB), generated columns, upsert with
   `RETURNING`, streaming with `QueryEach`, window functions, FTS5 and savepoints.
+
+### Sambandha: relationship-first workflows
+
+These programs use `sambandha.Open`, `Exec` and `Query` directly. Sambandha's
+contract language and result maps differ from the SQL API shown below.
+The focused examples bind `:name` parameters using maps, structs and slices of
+binding sources, without `cqlite.Named` wrappers.
+Run them from the repository root; no external services or downloads are needed.
+
+- **sambandha_complete** (`go run ./examples/sambandha_complete`): the broad API
+  tour: declarations, nested inserts, path queries, ownership, shared data,
+  history, adoption of existing cQlite tables and compaction.
+- **sambandha_checkout** (`go run ./examples/sambandha_checkout`): a tea shop
+  accepts an order and retries the same delivery with per-insert idempotency
+  keys. Checks one order and one item remain, sums an exact decimal total,
+  rejects an unknown product and verifies the failed transaction left no order.
+  This sequential example does not implement stock reservation or payment processing.
+- **sambandha_support** (`go run ./examples/sambandha_support`): a support desk
+  reassigns and resolves a ticket, checks its earlier owner and status using
+  `AS OF`, then closes and reopens a temporary file to verify current and
+  historical answers persist. Ticket lookup uses its natural-key number.
+- **sambandha_traceability** (`go run ./examples/sambandha_traceability`): trace
+  a recalled supplier lot through shipments to affected stores, deduplicate
+  the contact list, total units per store, exclude an unaffected lot and verify
+  reference contracts prevent deletion of a lot still used by shipments. Uses
+  `ExecBatch` with a slice of shipment structs and `QueryBatch` with lot filters.
+
+- **sambandha_analytics** (`go run ./examples/sambandha_analytics`): sales analytics
+  for a six-store pharmacy chain, 240 sales loaded with one `ExecBatch` from a typed
+  slice. Revenue per store, per category and per region with `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`,
+  two stores in one city grouping into one group by value, `WHERE` and `HAVING` with named
+  parameters, top-N with `ORDER BY` an aggregate and `LIMIT`/`OFFSET` parameters, exact
+  decimal totals, and `QueryBatch` with struct and scalar records. Every figure is checked
+  against a total computed independently in Go.
+- **sambandha_queries** (`go run ./examples/sambandha_queries`): a cookbook of every query
+  form on a company directory: filters (`BETWEEN`, `LIKE`, `IN` with a bound slice, `NOT IN`),
+  paths up and down links and in reverse, `DISTINCT`, `EXISTS`, nested shapes, multi-key
+  `ORDER BY`, aggregates with `GROUP BY`/`HAVING`, computed columns, `UNION`/`INTERSECT`/`EXCEPT`,
+  `IN (SELECT ...)` and scalar subqueries, `WITH` (chained, with a column list),
+  `WITH RECURSIVE` down and up a reporting chain, `AS OF`, `EXPLAIN`, `UPDATE ... RETURNING`,
+  and batches of structs, positional lists and scalars. Each answer is checked against a
+  value computed in Go from the same data.
+
+- **sambandha_privacy** (`go run ./examples/sambandha_privacy`): a shop erases two customers
+  for good. A plain `DELETE` still leaves the old values readable `AS OF` an earlier
+  transaction; `EXPLAIN PURGE` previews the effect; one `PURGE ... WHERE email IN (:emails)`
+  removes the customers, their owned addresses and their orders; the example then reads the
+  log file back from disk to prove none of their emails, names, phones, streets or order
+  numbers remain, that the statements which carried them are redacted, that `Verify` still
+  passes, that the anonymous sales ledger is untouched, and that a reopened database agrees.
+- **sambandha_legacy_sql** (`go run ./examples/sambandha_legacy_sql`): a billing database of
+  three plain SQL tables gets contracts with `ADOPT TABLE`, without moving the tables or changing
+  the old code. Path queries, `GROUP BY` and a CTE read the tables with no JOIN; legacy
+  `INSERT`/`UPDATE` go through `ExecSQL` bound from structs and maps; eight
+  bad statements (a missing customer, a restricted delete, a duplicate key, an unknown
+  column, `OR 1 = 1`, a second statement) are refused with no row changed; direct SQL against
+  the tables is refused; and `RELEASE` hands a table back.
+- **sambandha_remote** (`go run ./examples/sambandha_remote`): a warehouse server started
+  in-process (what `cqlited -sambandha ... -protocols binary,http` does) and a client
+  connected over both TCP and HTTP: SQL with named and positional parameters, a Sambandha
+  model, a `WITH` query and a `UNION ... ORDER BY ... LIMIT` over the wire, an atomic script
+  that rolls back, `BEGIN` refused on a shared connection, an adopted table written through
+  its contracts, a wrong token refused, a server without Sambandha saying so, and 40
+  concurrent calls on one connection.
+
+The focused workflows check every displayed query result and clean up
+their databases. Validate the Sambandha programs with:
+
+```sh
+go test ./examples -run 'TestExamplesRun/sambandha_|TestExamplesAreDocumented' -count=1
+```
 
 ### Correctness under concurrency
 
@@ -196,13 +268,13 @@ if err != nil { return err }
 defer db.Close()
 
 _, err = db.Exec(ctx, `INSERT INTO users(name) VALUES (:name)`,
-    cqlite.Named("name", "Ada"))
+    map[string]any{"name": "Ada"})
 if err != nil { return err }
 rows, err := db.Query(ctx, `SELECT id, name FROM users WHERE id = ?`, 1)
 ```
 
 Use `?` for positional arguments and `:name`, `@name`, or `$name` for named
-arguments. The embedded API accepts `cqlite.Named`, maps, and structs. The
+arguments. The embedded API accepts maps and structs (and `cqlite.Named` for a single value). The
 `database/sql` driver accepts the standard `sql.Named` arguments.
 
 ## Durability and file layout

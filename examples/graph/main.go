@@ -126,7 +126,7 @@ func main() {
 	// The graph is two plain tables: use SQL when it is the better tool.
 	rows := must(d.Query(ctx, `SELECT json_extract(n.props, '$.name'), count(e.id)
 		FROM social_nodes n LEFT JOIN social_edges e ON e.dst = n.id AND e.type = :t
-		WHERE n.label = 'Person' GROUP BY n.id ORDER BY 2 DESC, 1 LIMIT 2`, db.Named("t", "KNOWS")))
+		WHERE n.label = 'Person' GROUP BY n.id ORDER BY 2 DESC, 1 LIMIT 2`, map[string]any{"t": "KNOWS"}))
 	top := column(rows)
 	fmt.Println("most followed (SQL over the same tables):", top)
 	check(top == "ann 2, bob 2", "followed: %s", top)

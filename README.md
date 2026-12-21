@@ -189,16 +189,78 @@ CQLITE_TOKEN=secret go run ./cmd/cqlited -data app.cq -protocols binary,postgres
 ## CLI
 
 ```sh
-go run ./cmd/cqlite -data app.cq
-cqlite> .tables
-cqlite> .mode json
-cqlite> SELECT * FROM users;
-cqlite> .backup backup.cqb
-cqlite> .dump dump.sql
-cqlite> .import-sqlite old.db
-cqlite> .stats
-cqlite> .integrity
+go run ./cmd/cqlite -data app.cq                        # interactive shell
+go run ./cmd/cqlite -data app.cq -cmd "SELECT 1 + 1"    # one command; no ';' needed
+go run ./cmd/cqlite -data app.cq -f schema.sql          # a script (or: ... < schema.sql)
+go run ./cmd/cqlite -data app.cq -param min=10 -mode table \
+    -cmd "SELECT name FROM users WHERE age > :min"
 ```
+
+Statements may span lines; one ends at a `;` that is not inside a string, quoted name,
+comment, bracket or trigger body, so a multi-line `CREATE TRIGGER ... BEGIN ...; END;` is one
+statement. The end of the input ends the last one. Statements with `RETURNING`, `WITH` or
+`VALUES` print their rows. Scripts exit 1 if any statement failed (`-bail` stops at the first).
+
+```
+cqlite> .tables                .mode json|csv|table|list|column|tabs
+cqlite> .param set min 10      .param list        -- bind :min in any statement
+cqlite> .read script.sql       .timer on          .headers off
+cqlite> .backup backup.cqb     .dump dump.sql     .import-sqlite old.db
+cqlite> .stats                 .integrity         .help
+```
+
+The same shell runs Sambandha, the relationship-first language, against the same database
+(`ADOPT TABLE` brings existing tables under contracts):
+
+```sh
+go run ./cmd/cqlite -data app.cq -lang sambandha -sambandha app.sbd -f model.sbd
+cqlite> .lang sambandha        .sambandha open app.sbd     .sambandha verify
+sambandha> thing Customer { email: text NATURAL KEY, name: text }
+sambandha> INSERT INTO Customer { email: :email, name: :name }
+sambandha> WITH spend AS (
+   ...>   SELECT customer.email AS email, SUM(amount) AS total FROM Purchase GROUP BY customer.email)
+   ...> SELECT email, total FROM spend WHERE total > :min
+```
+
+To work on a running server instead of a file, connect to it over TCP (the binary
+protocol) or HTTP. SQL and Sambandha both run on the server; `.dump`, `.backup`,
+`.integrity` and `.sambandha open` need the file and say so:
+
+```sh
+go run ./cmd/cqlited -data app.cq -sambandha app.sbd -protocols binary,http -token $TOKEN
+go run ./cmd/cqlite -connect tcp://127.0.0.1:7466   -token $TOKEN -lang sambandha
+go run ./cmd/cqlite -connect http://127.0.0.1:8080  -token $TOKEN -cmd "SELECT COUNT(*) FROM users"
+```
+
+Encrypted servers: use `tcps://` or `https://`. The server certificate is checked against the
+system roots, or against `-tls-ca ca.pem`; `-tls-server-name` sets the name to verify,
+`-tls-cert`/`-tls-key` present a client certificate, and `-tls-insecure` skips verification
+(testing only). These options are refused for a plaintext address instead of being ignored.
+
+Postgres clients (`psql`, drivers that use the simple query protocol) reach Sambandha through a
+session setting when the server was started with `-sambandha`:
+
+```sql
+SET cqlite.language = 'sambandha';      -- statements are now Sambandha; SHOW cqlite.language to check
+thing Customer { email: text NATURAL KEY, name: text }
+INSERT INTO Customer { email: 'ada@x.com', name: 'Ada' }
+SELECT email, name FROM Customer;
+RESET cqlite.language;                  -- back to SQL
+```
+
+Results arrive as ordinary rows, and messages such as "declared Customer" as notices. The
+simple query protocol has no bound parameters, so values go in the statement (psql's
+`:'name'` substitution works).
+
+From Go, `client.Dial("tcp://host:7466", client.Options{Token: t})` (or `http(s)://`, `tcps://`)
+returns one `Conn` with `Query`, `Exec` and `Sambandha(ctx, sambandha.Request{...})`; named
+parameters (`cqlite.Named`) bind on both transports. A connection has no transaction of its
+own, so a script that must be all-or-nothing is sent with `Atomic: true`.
+
+In Sambandha mode the `;` is optional: a declaration ends at its closing brace and a line that
+starts with a statement keyword starts a new statement; in the interactive shell an empty line
+ends a statement too. `.tables` and `.schema` list the declared kinds. The standalone
+`go run ./cmd/sambandha [file] [script]` reads the same way.
 
 ## Maintenance
 
@@ -206,6 +268,35 @@ cqlite> .integrity
 wal_checkpoint`, `VACUUM`, `ANALYZE` (persisted table/index statistics),
 `REINDEX`, plus `DB.IntegrityCheck`, `DB.Vacuum`, `DB.Analyze`,
 `DB.DatabaseSize`, `DB.Stats`.
+
+## Sambandha: relationship-first queries (no JOINs)
+
+Declare things and relations with contracts, write nested objects,
+query by following paths:
+
+```sql
+thing Person { name: text, email: text NATURAL KEY }
+relation Prescription {
+  doctor: Person REFERENCED RESTRICT,
+  patient: Person REFERENCED RESTRICT,
+  drug: Drug REFERENCED RESTRICT,
+  dose_mg: decimal > 0, on: date
+}
+INSERT INTO Prescription {
+  doctor: MERGE Person { name: 'Dr. Asha', email: 'asha@hospital.np' },
+  patient: MERGE Person { name: 'Sujit', email: 'sujit@x.com' },
+  drug: MERGE Drug { name: 'Paracetamol' },
+  dose_mg: 500.0, on: DATE '2026-12-20' };
+SELECT patient.name, dose_mg FROM Prescription
+WHERE doctor.name = 'Dr. Asha' AND drug.name = 'Paracetamol';
+```
+
+Existing tables are adopted without being moved or changed (`ADOPT TABLE prescriptions AS relation
+Prescription { doctor_id -> doctor: Person REFERENCED RESTRICT, ... }`): they stay ordinary SQL
+tables, their rows are read once into Sambandha, and legacy SQL keeps working through `ExecSQL`.
+What that does and does not cover is in `SAMBANDHA.md` section 18.1.
+Run the complete example: `go run ./examples/sambandha_complete`.
+Architecture and honest v1 limits: `SAMBANDHA.md`, `sambandha/README.md`.
 
 ## Honest limits
 

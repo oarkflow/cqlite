@@ -262,7 +262,7 @@ func (e *txnEngine) prepare(txid string, stmts []Stmt, after func(*cqlite.Tx) er
 			}
 		}
 		for i, s := range stmts {
-			wa, err := encodeArgs(s.Args)
+			wa, err := encodeArgs(namedFor(s.SQL, s.Args))
 			if err != nil {
 				return nil, err
 			}

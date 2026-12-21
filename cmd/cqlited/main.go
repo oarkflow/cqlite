@@ -5,6 +5,13 @@
 // Authentication is a shared token from -token or CQLITE_TOKEN; TLS is
 // enabled with -tls-cert/-tls-key. The database passphrase, if encrypted,
 // comes from CQLITE_PASSPHRASE.
+//
+// -sambandha <file> (or :memory:) also serves a Sambandha database, attached to
+// the same data, over the binary, http and postgres protocols (postgres clients
+// switch with SET cqlite.language = 'sambandha'); the cqlite shell and the
+// client package then run Sambandha remotely. Its log is encrypted when
+// SAMBANDHA_PASSPHRASE is set. Sambandha has no row policies, so with http
+// policies in force only requests carrying -admin-token may use it.
 package main
 
 import (
@@ -19,6 +26,7 @@ import (
 	"syscall"
 
 	db "github.com/oarkflow/cqlite"
+	"github.com/oarkflow/cqlite/sambandha"
 	"github.com/oarkflow/cqlite/server/binaryproto"
 	"github.com/oarkflow/cqlite/server/httpapi"
 	"github.com/oarkflow/cqlite/server/postgres"
@@ -34,6 +42,7 @@ func main() {
 	adminToken := flag.String("admin-token", "", "enables the HTTP /admin endpoints and trusts requests that carry it (or CQLITE_ADMIN_TOKEN)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file")
 	tlsKey := flag.String("tls-key", "", "TLS key file")
+	sambPath := flag.String("sambandha", "", "serve a Sambandha database from this file (or :memory:) over the binary, http and postgres protocols")
 	version := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *version {
@@ -66,6 +75,17 @@ func main() {
 	}
 	defer database.Close()
 
+	var samb *sambandha.DB
+	if *sambPath != "" {
+		samb, err = sambandha.Open(*sambPath, sambandha.Options{Passphrase: os.Getenv("SAMBANDHA_PASSPHRASE")})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sambandha:", err)
+			os.Exit(1)
+		}
+		defer samb.Close()
+		samb.AttachSource(database)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -84,13 +104,13 @@ func main() {
 	for _, proto := range strings.Split(*protocols, ",") {
 		switch strings.TrimSpace(strings.ToLower(proto)) {
 		case "binary":
-			srv := &binaryproto.Server{DB: database, Addr: *binaryAddr, Token: *token, TLSConfig: tlsConfig}
+			srv := &binaryproto.Server{DB: database, Addr: *binaryAddr, Token: *token, TLSConfig: tlsConfig, Sambandha: samb}
 			serve("binary "+*binaryAddr, srv.ListenAndServe)
 		case "postgres", "pg":
-			srv := &postgres.Server{DB: database, Addr: *pgAddr, Token: *token, TLSConfig: tlsConfig}
+			srv := &postgres.Server{DB: database, Addr: *pgAddr, Token: *token, TLSConfig: tlsConfig, Sambandha: samb}
 			serve("postgres "+*pgAddr, srv.ListenAndServe)
 		case "http":
-			srv := &httpapi.Server{DB: database, Addr: *httpAddr, Token: *token, AdminToken: *adminToken, TLSConfig: tlsConfig}
+			srv := &httpapi.Server{DB: database, Addr: *httpAddr, Token: *token, AdminToken: *adminToken, TLSConfig: tlsConfig, Sambandha: samb}
 			serve("http "+*httpAddr, srv.ListenAndServe)
 		case "":
 		default:

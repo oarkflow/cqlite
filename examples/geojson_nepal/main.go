@@ -240,7 +240,7 @@ func main() {
 	t0 = time.Now()
 	hitsSQL := 0
 	for _, p := range sub {
-		rows, err := d.Query(ctx, narrowed, db.Named("lat", p.lat), db.Named("lon", p.lon))
+		rows, err := d.Query(ctx, narrowed, map[string]any{"lat": p.lat, "lon": p.lon})
 		check(err)
 		if _, ok := rows.Next(); ok {
 			hitsSQL++
@@ -277,7 +277,7 @@ func main() {
 	mismatch := 0
 	for _, p := range sub[:300] {
 		ids, _ := d.SearchGeoJSONContaining("adm3", p.lat, p.lon)
-		rows, err := d.Query(ctx, narrowed, db.Named("lat", p.lat), db.Named("lon", p.lon))
+		rows, err := d.Query(ctx, narrowed, map[string]any{"lat": p.lat, "lon": p.lon})
 		check(err)
 		var sqlIDs []int64
 		for r, ok := rows.Next(); ok; r, ok = rows.Next() {

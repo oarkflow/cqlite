@@ -132,7 +132,7 @@ func main() {
 		for i := 0; i < 5; i++ {
 			id++
 			t0 := time.Now()
-			must(v.Exec(ctx, `INSERT INTO events VALUES (:id, 'x')`, db.Named("id", id)))
+			must(v.Exec(ctx, `INSERT INTO events VALUES (:id, 'x')`, map[string]any{"id": id}))
 			if d := time.Since(t0); d < best {
 				best = d
 			}
@@ -208,14 +208,14 @@ func main() {
 	for _, r := range regions {
 		for i := 0; i < 4; i++ {
 			n++
-			must(router.Exec(ctx, `INSERT INTO users VALUES (:id, :region, :name)`, db.Named("id", n), db.Named("region", r), db.Named("name", fmt.Sprint(r, "-user-", i))))
+			must(router.Exec(ctx, `INSERT INTO users VALUES (:id, :region, :name)`, map[string]any{"id": n, "region": r, "name": fmt.Sprint(r, "-user-", i)}))
 		}
 	}
 	for i, r := range regions {
 		fmt.Printf("users stored in %s: %v\n", r, scalar(ctx, backends[i], `SELECT count(*) FROM users`))
 		check(scalar(ctx, backends[i], `SELECT count(*) FROM users`) == int64(4), "region %s holds the wrong rows", r)
 	}
-	plan := must(router.Explain(`SELECT name FROM users WHERE region = :r`, db.Named("r", "eu")))
+	plan := must(router.Explain(`SELECT name FROM users WHERE region = :r`, map[string]any{"r": "eu"}))
 	fmt.Println("a regional query runs on one region's group:", plan)
 	check(plan == "single shard 0", "plan %s", plan)
 	plan = must(router.Explain(`SELECT * FROM plans`))

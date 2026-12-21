@@ -453,3 +453,46 @@ Decoded groups are cached by the identity of their BLOB, so the first query afte
 a write or a restart pays the decode (gob, about a millisecond per 16,384-row
 group) and later ones do not. The standalone `columnar.Table` is faster still
 because it keeps groups in memory and prunes before decoding.
+
+## Sambandha vs traditional relationship (FK + JOIN) — 2026-12-21
+
+Dataset: 200 doctors, 2,000 patients, 50 drugs, 10 hospitals,
+10,000 prescriptions. Traditional = normalized tables, FK indexes,
+hand-written JOINs. Sambandha = one relation fact, path query.
+Shared VM, Go 1.25.5, benchtime 100x (SQLite) / 50x (cQlite SQL).
+Directional only; rerun on target hardware.
+
+### vs SQLite (mattn/go-sqlite3, synchronous OFF)
+
+| Workload | SQLite JOIN | Sambandha path | Ratio |
+|---|---:|---:|---:|
+| Doctor+drug -> patients | 85,747 ns | 98,977 ns | 0.87x (SQLite ahead) |
+| Group-by doctor SUM/COUNT | 4,291,626 ns | 6,632,542 ns | 0.65x (SQLite ahead) |
+| Multi-hop distinct drugs | 146,199 ns | 492,437 ns | 0.30x (SQLite ahead) |
+| Insert relationship | 408,600 ns | 52,160 ns | 7.8x Sambandha |
+
+### vs cQlite SQL (same engine, traditional tables + JOIN)
+
+| Workload | cQlite JOIN | Sambandha path | Ratio |
+|---|---:|---:|---:|
+| Doctor+drug -> patients | 203,749,376 ns | 98,510 ns | ~2068x Sambandha |
+| Group-by doctor SUM/COUNT | 132,138,267 ns | 5,738,856 ns | ~23x Sambandha |
+| Multi-hop distinct drugs | 130,664,885 ns | 433,820 ns | ~301x Sambandha |
+| Insert relationship | 512,196 ns | 73,249 ns | 7.0x Sambandha |
+
+Honest reading: cQlite's current JOIN execution is the weak baseline
+(it does not use the FK indexes effectively for these joins);
+SQLite's mature join planner still beats Sambandha on read queries
+at this scale, while Sambandha insert (one statement, no ID plumbing,
+delta commit) beats both. Reproduce:
+`go test ./benchmark -run XXX -bench 'SQLiteTraditional|Sambandha.*VsSQLite'`
+and `go test ./sambandha -run XXX -bench 'Traditional|Sambandha'`.
+
+### v2.5.0 columnar execution (median of 3 runs, benchtime 300x)
+
+| Workload | SQLite JOIN | Sambandha path | Ratio |
+|---|---:|---:|---:|
+| Doctor+drug -> patients | 81,692 ns | 76,310 ns | 1.07x Sambandha |
+| Group-by doctor SUM/COUNT | 3,889,245 ns | 2,400,186 ns | 1.62x Sambandha |
+| Multi-hop distinct drugs | 136,977 ns | 139,432 ns | tie (shared-VM noise; separate 500x runs: 87us vs 139us) |
+| Insert relationship | 319,531 ns | 56,665 ns | 5.6x Sambandha |

@@ -64,8 +64,10 @@ func main() {
 		"Ada Lovelace", "ada@example.test", `{"plan":"enterprise","seats":25}`)
 	must(err)
 	_, err = db.Exec(ctx, `INSERT INTO customers(name, email, profile) VALUES (:name, :email, :profile)`,
-		cqlite.Named("name", "Grace Hopper"), cqlite.Named("email", "grace@example.test"),
-		cqlite.Named("profile", map[string]any{"plan": "team", "seats": 5})) // a Go map is stored as JSON
+		map[string]any{
+			"name": "Grace Hopper", "email": "grace@example.test",
+			"profile": map[string]any{"plan": "team", "seats": 5}, // a Go map value is stored as JSON
+		})
 	must(err)
 
 	// The constraints are enforced by the database, not by your application.

@@ -88,7 +88,7 @@ func embeddedExample(ctx context.Context, path string) error {
 	if _, err := db.Exec(ctx,
 		`INSERT INTO orders (id, account_id, status, total, created_at, metadata)
 		 VALUES :row`,
-		cqlite.Named("row", firstOrder),
+		map[string]any{"row": firstOrder},
 	); err != nil {
 		return err
 	}
@@ -158,7 +158,7 @@ func embeddedExample(ctx context.Context, path string) error {
 	); err != nil {
 		return err
 	}
-	rows, err = db.Query(ctx, `SELECT id, status, total FROM orders WHERE id = $id`, cqlite.Named("id", int64(3)))
+	rows, err = db.Query(ctx, `SELECT id, status, total FROM orders WHERE id = $id`, map[string]any{"id": int64(3)})
 	if err != nil {
 		return err
 	}
@@ -182,7 +182,7 @@ func embeddedExample(ctx context.Context, path string) error {
 		 GROUP BY accounts.name
 		 HAVING sum(orders.total) >= ?
 		 ORDER BY accounts.name`,
-		cqlite.Named("account_id", int64(101)),
+		map[string]any{"account_id": int64(101)},
 		10.0,
 		20.0,
 	)
@@ -193,8 +193,7 @@ func embeddedExample(ctx context.Context, path string) error {
 
 	rows, err = db.Query(ctx,
 		`EXPLAIN QUERY PLAN SELECT id FROM orders WHERE account_id = :account_id AND status = @status`,
-		cqlite.Named("account_id", int64(101)),
-		cqlite.Named("status", "review"),
+		map[string]any{"account_id": int64(101), "status": "review"},
 	)
 	if err != nil {
 		return err
@@ -297,7 +296,7 @@ func resetDriverSeed(ctx context.Context, db *sql.DB) error {
 func insertRows(ctx context.Context, db *cqlite.DB, rows []orderRow) error {
 	_, err := db.Exec(ctx,
 		`INSERT INTO orders (id, account_id, status, total, created_at, metadata) VALUES :rows`,
-		cqlite.Named("rows", rows),
+		map[string]any{"rows": rows},
 	)
 	return err
 }
@@ -308,9 +307,7 @@ func upsertSettings(ctx context.Context, db *cqlite.DB, accountID, retentionDays
 		 SET retention_days = :retention_days,
 		     updated_by = @actor
 		 WHERE account_id = :account_id`,
-		cqlite.Named("retention_days", retentionDays),
-		cqlite.Named("actor", actor),
-		cqlite.Named("account_id", accountID),
+		map[string]any{"retention_days": retentionDays, "actor": actor, "account_id": accountID},
 	)
 	if err != nil {
 		return err
@@ -321,9 +318,7 @@ func upsertSettings(ctx context.Context, db *cqlite.DB, accountID, retentionDays
 	_, err = db.Exec(ctx,
 		`INSERT INTO account_settings (account_id, retention_days, updated_by)
 		 VALUES (:account_id, :retention_days, @actor)`,
-		cqlite.Named("account_id", accountID),
-		cqlite.Named("retention_days", retentionDays),
-		cqlite.Named("actor", actor),
+		map[string]any{"account_id": accountID, "retention_days": retentionDays, "actor": actor},
 	)
 	return err
 }

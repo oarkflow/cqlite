@@ -108,7 +108,7 @@ func main() {
 	for i := 91; i <= 100; i++ {
 		extra = append(extra, map[string]any{"id": i, "name": fmt.Sprint("customer-", i), "region": "eu"})
 	}
-	res := must(r.Exec(ctx, `INSERT INTO customers VALUES :rows`, db.Named("rows", extra)))
+	res := must(r.Exec(ctx, `INSERT INTO customers VALUES :rows`, map[string]any{"rows": extra}))
 	check(res.RowsAffected == 10, "payload insert affected %d", res.RowsAffected)
 	must(r.Exec(ctx, `DELETE FROM customers WHERE id > 90`))
 
@@ -132,10 +132,10 @@ func main() {
 	check(strings.HasPrefix(must(r.Explain(`SELECT status, count(*) FROM orders GROUP BY status`)), "aggregate over 3"), "group by is not merged")
 
 	// Named parameters work through the router like anywhere else.
-	named := must(r.Query(ctx, `SELECT name FROM customers WHERE id = :id`, db.Named("id", 42)))
+	named := must(r.Query(ctx, `SELECT name FROM customers WHERE id = :id`, map[string]any{"id": 42}))
 	nrow, _ := named.Next()
 	check(nrow != nil && nrow[0] == "customer-42", "named parameter lookup returned %v", nrow)
-	fmt.Println("named parameter lookup:", nrow[0], "->", must(r.Explain(`SELECT name FROM customers WHERE id = :id`, db.Named("id", 42))))
+	fmt.Println("named parameter lookup:", nrow[0], "->", must(r.Explain(`SELECT name FROM customers WHERE id = :id`, map[string]any{"id": 42})))
 
 	fmt.Println("\nmerged results:")
 	n := scalar(ctx, r, `SELECT count(*) FROM orders`)

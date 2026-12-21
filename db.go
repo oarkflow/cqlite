@@ -610,6 +610,13 @@ func (d *DB) acquireWriteGate(ctx context.Context) error {
 
 func (d *DB) releaseWriteGate() { d.writeGate <- struct{}{} }
 
+// SetAuthorizer installs (or clears, with nil) the statement authorizer.
+func (d *DB) SetAuthorizer(a Authorizer) { d.opts.Authorizer = a }
+
+// GetAuthorizer returns the installed statement authorizer (nil if none), so a
+// layer that adds its own authorizer can chain to the existing one.
+func (d *DB) GetAuthorizer() Authorizer { return d.opts.Authorizer }
+
 func (d *DB) Exec(ctx context.Context, query string, args ...any) (Result, error) {
 	if err := d.guardPolicies(ctx, query); err != nil {
 		return Result{}, err
