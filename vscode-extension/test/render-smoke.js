@@ -80,3 +80,28 @@ assert.ok(r.toMarkdown(c, [[1, 'a|b']]).includes('a\\|b'));
 assert.deepStrictEqual(JSON.parse(r.toJSON(c, d)), [{ a: 1, b: 'x,y' }, { a: null, b: 'say "hi"\nnow' }]);
 assert.strictEqual(r.toInsertSQL(c, [[1, "it's"]], 't'), `INSERT INTO "t" ("a", "b") VALUES (1, 'it''s');\n`);
 console.log('render smoke ok');
+
+// ---- atlas
+{
+  const atlas = {
+    kind: 'Customer', relation: false, id: 1, asOf: 4, tx: 6, exists: true, label: 'a@x', 
+    fields: [{ name: 'email', type: 'text', naturalKey: true }, { name: 'name', type: 'text' }, { name: 'addresses', type: 'Address', link: true, lifecycle: 'OWNED', array: true }],
+    values: { id: 1, email: 'a@x', name: 'A' }, live: { id: 1, email: 'a@x', name: '<B>' },
+    out: [{ field: 'addresses', kind: 'Address', lifecycle: 'OWNED', array: true, count: 1, nodes: [{ kind: 'Address', id: 2, label: '12 Lakeside' }] }],
+    in: [{ field: 'customer', kind: 'Order', lifecycle: 'REFERENCED', count: 30, nodes: [{ kind: 'Order', id: 3, label: 'ORD-1' }] }],
+    candidates: [], impact: { delete: { ok: false, text: 'cannot delete Customer#1: referenced by 1 Order as customer' }, purge: { ok: true, text: 'plan for: x\naffected: 3' } },
+  };
+  const svg = r.renderAtlas(atlas);
+  assert.ok(svg.includes('data-kind="Order" data-id="3"') && svg.includes('data-kind="Address" data-id="2"'), 'neighbours are walkable');
+  assert.ok(svg.includes('→ now: ') && svg.includes('&lt;B&gt;') && !svg.includes('<B>'), 'time travel marks what changed, escaped');
+  assert.ok(svg.includes('+ 29 more'));
+  const live = { ...atlas, asOf: 0, live: undefined };
+  const plain = r.renderAtlas(live), blast = r.renderAtlas(live, { blast: true });
+  assert.ok(!plain.includes('removed with it') && blast.includes('removed with it') && blast.includes('blocks removal'));
+  assert.ok(!r.renderAtlas(atlas, { blast: true }).includes('removed with it'), 'no blast radius in the past');
+  assert.deepStrictEqual(['out', 'in', 'in', 'out'].map((side, i) => r.fate({ lifecycle: ['OWNED', 'OWNED-BY', 'REFERENCED', 'SHARED'][i] }, side)), ['removed', 'removed', 'blocks', 'kept']);
+  const imp = r.renderImpact(atlas);
+  assert.ok(imp.includes('⛔') && imp.includes('referenced by 1 Order') && imp.includes('affected: 3') && imp.includes('✓'));
+  assert.ok(r.renderAtlas({ kind: 'Customer', id: 9, asOf: 2, exists: false }).includes('did not exist at transaction 2'));
+  console.log('atlas render ok');
+}

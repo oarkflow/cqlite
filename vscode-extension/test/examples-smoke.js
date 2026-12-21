@@ -14,7 +14,10 @@ const bin = path.join(root, '..', 'bin', 'cqlite-vscode-bridge');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cqlite-examples-'));
 
 function bridge(args, { db }) {
-  return new Promise((resolve, reject) => cp.execFile(bin, ['-db', db, ...args], { maxBuffer: 1 << 24 }, (err, out, errOut) => {
+  // like the extension: flags (with their values) first, then the command
+  const flags = [], rest = [];
+  for (let i = 0; i < args.length; i += 1) { if (args[i].startsWith('-')) { flags.push(args[i], args[i + 1]); i += 1; } else rest.push(args[i]); }
+  return new Promise((resolve, reject) => cp.execFile(bin, ['-db', db, ...flags, ...rest], { maxBuffer: 1 << 24 }, (err, out, errOut) => {
     let parsed; try { parsed = JSON.parse(out); } catch (_) { return reject(new Error(errOut || out || err.message)); }
     parsed.ok ? resolve(parsed) : reject(new Error(parsed.error));
   }));
@@ -51,7 +54,8 @@ const sql = (db, q) => bridge(['-sql', q, 'execute'], { db });
   // ---- shop model
   ({ database: db, file } = await prep('shop'));
   const shop = await run(db, fs.readFileSync(file, 'utf8'));
-  const last = n => shop[shop.length - n];
+  const answers = shop.filter(r => r.columns && r.columns.length); // the SELECTs, not the declarations or the UPDATE
+  const last = n => answers[answers.length - n];
   assert.deepStrictEqual(last(4).rows.map(r => r[0]), ['ORD-3', 'ORD-1', 'ORD-2']);
   const spent = last(3);
   assert.deepStrictEqual(spent.columns, ['customer', 'spent', 'orders']);
@@ -62,6 +66,23 @@ const sql = (db, q) => bridge(['-sql', q, 'execute'], { db });
   const kinds = (await bridge(['sambandhaKinds'], { db })).data;
   assert.deepStrictEqual(kinds.kinds.map(k => k.name), ['Address', 'Customer', 'Order']);
   assert.ok(render.renderKinds(kinds).includes('OWNED'));
+
+  // ---- the atlas over the shop: walk, travel in time, ask what a delete would do
+  const { createController } = require('../src/atlasPanel');
+  const atlas = createController({ bridge, db: () => db });
+  const [home] = await atlas.handle({ type: 'ready', kind: 'Customer' });
+  if (home.type === 'error') throw new Error(home.text);
+  assert.deepStrictEqual(home.kinds.map(k => k.name), ['Address', 'Customer', 'Order']);
+  const asha = home.candidates.find(c => c.label === 'asha@mail.example');
+  const [now] = await atlas.handle({ type: 'focus', kind: 'Customer', id: asha.id, blast: true });
+  assert.ok(now.svg.includes('data-kind="Order"') && now.svg.includes('data-kind="Address"') && now.svg.includes('removed with it'));
+  assert.ok(now.impact.includes('DELETE') && now.impact.includes('PURGE'));
+  const [walked] = await atlas.handle({ type: 'focus', kind: 'Order', id: Number(/data-kind="Order" data-id="(\d+)"/.exec(now.svg)[1]) });
+  assert.strictEqual(walked.kind, 'Order');
+  assert.ok(walked.svg.includes('asha@mail.example'), 'walking to an order shows its customer');
+  const [past] = await atlas.handle({ type: 'focus', kind: 'Customer', id: asha.id, asOf: now.tx - 1 });
+  assert.ok(past.svg.includes('→ now: ') && past.svg.includes('Asha Gurung'), 'the earlier name is marked against the current one');
+  assert.strictEqual((await atlas.handle({ type: 'focus', kind: 'Customer', id: asha.id, asOf: 1 }))[0].exists, false);
 
   // ---- privacy: preview changes nothing, the purge erases
   ({ database: db, file } = await prep('privacy'));

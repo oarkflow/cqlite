@@ -33,6 +33,11 @@ function localModelPath(db) {
   return db + '.sbd';
 }
 
+// selectList names every field of a kind: the query language has no `SELECT *`.
+function selectList(kind) {
+  return ['id', ...(kind.fields || []).map(f => f.name)].join(', ');
+}
+
 function payload(statement, params) {
   return JSON.stringify({ statement, params: params || undefined });
 }
@@ -150,9 +155,20 @@ function register(vscode, ctx, deps) {
       const db = await ensureDatabase();
       if (db) require('./sambandhaPanel').open(vscode, ctx, { bridge, db });
     }),
-    vscode.commands.registerCommand('cQlite.queryKind', async kind => {
+    vscode.commands.registerCommand('cQlite.openAtlas', async (kind, id) => {
       const db = await ensureDatabase();
-      if (db) require('./sambandhaPanel').open(vscode, ctx, { bridge, db, initial: `SELECT * FROM ${kind}`, autorun: true });
+      if (db) require('./atlasPanel').open(vscode, ctx, { bridge, db, kind: typeof kind === 'string' ? kind : '', id });
+    }),
+    vscode.commands.registerCommand('cQlite.queryKind', async (kind, id) => {
+      const db = await ensureDatabase();
+      if (!db) return;
+      let initial = `SELECT id FROM ${kind}`;
+      try {
+        const res = await bridge(['sambandhaKinds'], { db });
+        const k = ((res.data && res.data.kinds) || []).find(x => x.name === kind);
+        if (k) initial = `SELECT ${selectList(k)} FROM ${kind}${Number(id) ? ` WHERE id = ${Number(id)}` : ''}`;
+      } catch (_) { /* fall back to ids only */ }
+      require('./sambandhaPanel').open(vscode, ctx, { bridge, db, initial, autorun: true });
     }),
     vscode.commands.registerCommand('cQlite.runSambandha', run),
     vscode.commands.registerCommand('cQlite.showModel', model),
@@ -161,4 +177,4 @@ function register(vscode, ctx, deps) {
   ];
 }
 
-module.exports = { localModelPath, register, splitStatements, resultHtml, pageHtml, modelHtml, isRemote, REMOTE };
+module.exports = { selectList, localModelPath, register, splitStatements, resultHtml, pageHtml, modelHtml, isRemote, REMOTE };

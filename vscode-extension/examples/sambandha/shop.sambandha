@@ -34,3 +34,7 @@ WITH spend AS (SELECT customer.email AS email, SUM(total) AS total FROM Order GR
 
 -- Set operations.
 SELECT number AS ref FROM Order WHERE total > 100 UNION SELECT email AS ref FROM Customer WHERE name = 'Asha' ORDER BY ref
+
+-- History is kept. Rename a customer, then open the relationship atlas on Customer and drag the
+-- slider back: the old name is shown against the current one.
+UPDATE Customer SET name = 'Asha Gurung' WHERE email = 'asha@mail.example'

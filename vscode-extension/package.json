@@ -37,7 +37,8 @@
     "onCommand:cQlite.connectRemote",
     "onCommand:cQlite.openSambandha",
     "onCommand:cQlite.openExamples",
-    "onCommand:cQlite.queryKind"
+    "onCommand:cQlite.queryKind",
+    "onCommand:cQlite.openAtlas"
   ],
   "main": "./src/extension.js",
   "contributes": {
@@ -141,6 +142,11 @@
         },
         {
           "command": "cQlite.openExamples",
+          "when": "view == cQliteExplorer",
+          "group": "navigation"
+        },
+        {
+          "command": "cQlite.openAtlas",
           "when": "view == cQliteExplorer",
           "group": "navigation"
         }
@@ -271,6 +277,11 @@
       {
         "command": "cQlite.queryKind",
         "title": "Query Sambandha Kind",
+        "category": "cQlite"
+      },
+      {
+        "command": "cQlite.openAtlas",
+        "title": "Open Relationship Atlas",
         "category": "cQlite"
       }
     ],

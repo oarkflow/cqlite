@@ -7,6 +7,7 @@ const chart = require('./chart');
 const geo = require('./geo');
 const diagram = require('./diagram');
 const exporters = require('./export');
+const atlas = require('./atlas');
 
 const { escapeHtml, formatCell, inferColumnTypes } = values;
 
@@ -46,7 +47,9 @@ td[data-detail]{cursor:pointer}
 .cq-j-num{color:var(--vscode-debugTokenExpression-number,#b5cea8)}.cq-j-bool,.cq-j-null{color:var(--vscode-debugTokenExpression-boolean,#569cd6)}
 .cq-j-sum{color:var(--vscode-descriptionForeground)}
 .cq-legend{display:flex;gap:14px;flex-wrap:wrap;padding:6px 0;font-size:11px;color:var(--vscode-descriptionForeground)}
+.cq-impact{border-left:3px solid var(--vscode-panel-border);padding:4px 8px;margin:6px 0;font-size:12px}.cq-impact.ok{border-color:#59a14f}.cq-impact.no{border-color:#edc948}.cq-hint{color:var(--vscode-descriptionForeground)}
+.cq-anode{cursor:pointer}.cq-anode:hover rect,.cq-anode:focus rect{fill-opacity:.4}
 .cq-key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
 `;
 
-module.exports = { ...values, renderJson, ...chart, ...geo, ...diagram, ...exporters, renderGrid, STYLES };
+module.exports = { ...values, renderJson, ...chart, ...geo, ...diagram, ...atlas, ...exporters, renderGrid, STYLES };

@@ -54,12 +54,12 @@ const labels = async node => (await provider.getChildren(node)).map(n => n.label
   const top = await provider.getChildren(dbNode);
   const node = top.find(n => /^Sambandha \(2 kinds\)/.test(n.label));
   assert.ok(node, JSON.stringify(top.map(n => n.label)));
-  assert.deepStrictEqual(await labels(node), ['Open Sambandha panel', 'Model diagram', 'Customer', 'Order']);
+  assert.deepStrictEqual(await labels(node), ['Relationship atlas', 'Open Sambandha panel', 'Model diagram', 'Customer', 'Order']);
   const order = (await provider.getChildren(node)).find(n => n.label === 'Order');
   assert.strictEqual(order.description, 'relation');
-  assert.deepStrictEqual(order.command, { command: 'cQlite.queryKind', title: 'Query', arguments: ['Order'] });
+  assert.deepStrictEqual(order.command, { command: 'cQlite.openAtlas', title: 'Open in atlas', arguments: ['Order'] });
   assert.ok((await provider.getChildren(order)).some(f => f.label === 'customer' && /OWNED-BY/.test(f.description)));
-  for (const id of ['cQlite.openSambandha', 'cQlite.queryKind', 'cQlite.showModel', 'cQlite.openExamples']) assert.ok(handlers.has(id), id);
+  for (const id of ['cQlite.openSambandha', 'cQlite.queryKind', 'cQlite.openAtlas', 'cQlite.showModel', 'cQlite.openExamples']) assert.ok(handlers.has(id), id);
 
   Module._load = load;
   fs.rmSync(tmp, { recursive: true, force: true });

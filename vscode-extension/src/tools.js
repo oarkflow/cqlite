@@ -195,24 +195,24 @@ function toolsHtml(db, schema) {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cQlite Tools</title><style>
 ${require('./ui').tools}
-</style></head><body>
-<header><h1>Database Tools</h1><small id="dbpath"></small><span id="health" class="badge">health: unchecked</span></header>
+</style></head><body class="cq-studio-tools">
+<header><span class="studio-logotype">cq<span>•</span></span><h1>Operations<span class="eyebrow">DATABASE CONTROL ROOM</span></h1><small id="dbpath"></small><span id="health" class="badge">health: unchecked</span></header>
 <main>
- <section id="overview"><h2>Overview</h2><p>Live statistics for the open database.</p><div class="tiles" id="tiles"></div><div class="bars" id="bars"></div><div class="row" style="margin-top:12px"><button data-run="info">Refresh</button></div></section>
+ <section id="overview"><span class="eyebrow">TELEMETRY / LIVE DATABASE</span><h2>Under the hood.</h2><p>Live statistics for the open database.</p><div class="tiles" id="tiles"></div><div class="bars" id="bars"></div><div class="row" style="margin-top:12px"><button data-run="info">Refresh</button></div></section>
 
- <section><h2>Health &amp; maintenance</h2><p>Verify structure, refresh planner statistics, reclaim space, and truncate the WAL.</p>
+ <section><span class="operation-index">01</span><h2>Health &amp; maintenance</h2><p>Verify structure, refresh planner statistics, reclaim space, and truncate the WAL.</p>
   <div class="row"><button class="primary" data-run="integrity">Integrity check</button><button data-run="analyze">Analyze</button><button data-run="vacuum">Vacuum</button><button data-run="checkpoint">Checkpoint</button></div>
   <div class="msg" id="msg-maint"></div></section>
 
- <section><h2>Backup &amp; restore</h2><p>Consistent online backups with a SHA-256 manifest. Restore always writes to a new location, so the live database is never overwritten.</p>
+ <section><span class="operation-index">02</span><h2>Backup &amp; restore</h2><p>Consistent online backups with a SHA-256 manifest. Restore always writes to a new location, so the live database is never overwritten.</p>
   <div class="row"><button class="primary" data-run="backup">Create backup…</button><button data-run="restore">Restore backup…</button></div>
   <div class="msg" id="msg-backup"></div></section>
 
- <section><h2>Import &amp; export</h2><p>Portable SQL dumps, or migrate a real SQLite 3 file into this database.</p>
+ <section><span class="operation-index">03</span><h2>Import &amp; export</h2><p>Portable SQL dumps, or migrate a real SQLite 3 file into this database.</p>
   <div class="row"><button data-run="exportSQL">Export SQL dump…</button><button data-run="importSQL">Import SQL file…</button><button data-run="importSQLite">Import SQLite file…</button></div>
   <div class="msg" id="msg-io"></div></section>
 
- <section><h2>Vector search</h2><p>Nearest neighbours over a column holding JSON arrays such as <code>[0.1, 0.9]</code> (HNSW index built on demand).</p>
+ <section><span class="operation-index">04</span><h2>Vector search</h2><p>Nearest neighbours over a column holding JSON arrays such as <code>[0.1, 0.9]</code> (HNSW index built on demand).</p>
   <div class="form">
    <label>Table<select id="v-table"></select></label><label>Vector column<select id="v-col"></select></label>
    <label>Metric<select id="v-metric"><option>cosine</option><option>l2</option><option>dot</option></select></label>
@@ -220,7 +220,7 @@ ${require('./ui').tools}
    <button class="primary" id="v-go">Search</button></div>
   <div class="msg" id="msg-vector"></div><div class="grid" id="grid-vector"></div></section>
 
- <section><h2>Geo search</h2><p>Find places near a point. A place can be a single lat/lon point, or any GeoJSON shape &mdash; a polygon district, a park, a route &mdash; where the distance is 0 when the point is inside.</p>
+ <section><span class="operation-index">05</span><h2>Geo search</h2><p>Find places near a point. A place can be a single lat/lon point, or any GeoJSON shape &mdash; a polygon district, a park, a route &mdash; where the distance is 0 when the point is inside.</p>
   <div class="form">
    <label>Places are<select id="g-kind"><option value="points">Points (lat/lon columns)</option><option value="shapes">Shapes (GeoJSON column)</option></select></label>
    <label>Table<select id="g-table"></select></label>

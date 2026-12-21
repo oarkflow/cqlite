@@ -34,18 +34,28 @@ func defaultSambandhaPath(dbPath string) string {
 	return dbPath + ".sbd"
 }
 
-// sambandhaDo runs a request on whichever side the connection is.
+// sambandhaDo runs one request on whichever side the connection is.
 func sambandhaDo(ctx context.Context, database *conn, sambPath string, req sambandha.Request) (*sambandha.Result, error) {
+	do, closeFn, err := sambandhaSession(ctx, database, sambPath)
+	if err != nil {
+		return nil, err
+	}
+	defer closeFn()
+	return do(req)
+}
+
+// sambandhaSession opens the Sambandha side once, for a command that asks several things
+// (a local model is replayed from its log on each open, so opening it once matters).
+func sambandhaSession(ctx context.Context, database *conn, sambPath string) (func(sambandha.Request) (*sambandha.Result, error), func(), error) {
 	if database.isRemote() {
-		return database.remote.Sambandha(ctx, req)
+		return func(req sambandha.Request) (*sambandha.Result, error) { return database.remote.Sambandha(ctx, req) }, func() {}, nil
 	}
 	sb, err := sambandha.Open(sambPath, sambandha.Options{Passphrase: os.Getenv(sambandhaPassphraseEnv)})
 	if err != nil {
-		return nil, fmt.Errorf("sambandha %s: %w", sambPath, err)
+		return nil, nil, fmt.Errorf("sambandha %s: %w", sambPath, err)
 	}
-	defer sb.Close()
 	sb.AttachSource(database.db)
-	return sb.Do(req)
+	return sb.Do, func() { sb.Close() }, nil
 }
 
 func sambandhaCommand(ctx context.Context, database *conn, cmd, dbPath, sambPath, payload string) (response, error) {
@@ -59,6 +69,8 @@ func sambandhaCommand(ctx context.Context, database *conn, cmd, dbPath, sambPath
 	switch cmd {
 	case "sambandhaKinds":
 		return sambandhaKinds(ctx, database, dbPath, sambPath)
+	case "sambandhaAtlas":
+		return sambandhaAtlas(ctx, database, dbPath, sambPath, payload)
 	case "sambandhaVerify":
 		req = sambandha.Request{Command: "verify"}
 	case "sambandhaStats":
@@ -129,16 +141,21 @@ type kindInfo struct {
 	Fields   []kindField `json:"fields"`
 }
 
-// sambandhaKinds describes the model: kinds with their fields (a field whose type is
-// another kind is a link), and the SQL tables adopted into it.
-func sambandhaKinds(ctx context.Context, database *conn, dbPath, sambPath string) (response, error) {
-	kinds, err := sambandhaDo(ctx, database, sambPath, sambandha.Request{Command: "kinds"})
+// model is the declared kinds, in name order, with the SQL tables adopted into them.
+type model struct {
+	Kinds   []kindInfo
+	ByName  map[string]*kindInfo
+	Adopted []string
+}
+
+func loadModel(do func(sambandha.Request) (*sambandha.Result, error)) (*model, error) {
+	kinds, err := do(sambandha.Request{Command: "kinds"})
 	if err != nil {
-		return response{}, err
+		return nil, err
 	}
-	adopted, err := sambandhaDo(ctx, database, sambPath, sambandha.Request{Command: "adopted"})
+	adopted, err := do(sambandha.Request{Command: "adopted"})
 	if err != nil {
-		return response{}, err
+		return nil, err
 	}
 	byName := map[string]*kindInfo{}
 	var order []string
@@ -169,16 +186,35 @@ func sambandhaKinds(ctx context.Context, database *conn, dbPath, sambPath string
 		}
 	}
 	sort.Strings(order)
-	list := make([]kindInfo, 0, len(order))
+	m := &model{ByName: byName}
 	for _, n := range order {
-		list = append(list, *byName[n])
+		m.Kinds = append(m.Kinds, *byName[n])
+		byName[n] = &m.Kinds[len(m.Kinds)-1]
 	}
-	var tables []string
 	for _, r := range adopted.Rows {
-		tables = append(tables, fmt.Sprint(r["table"]))
+		m.Adopted = append(m.Adopted, fmt.Sprint(r["table"]))
 	}
-	sort.Strings(tables)
-	data, _ := json.Marshal(map[string]any{"kinds": list, "adopted": tables})
+	sort.Strings(m.Adopted)
+	return m, nil
+}
+
+// sambandhaKinds describes the model: kinds with their fields (a field whose type is
+// another kind is a link), and the SQL tables adopted into it.
+func sambandhaKinds(ctx context.Context, database *conn, dbPath, sambPath string) (response, error) {
+	do, closeFn, err := sambandhaSession(ctx, database, sambPath)
+	if err != nil {
+		return response{}, err
+	}
+	defer closeFn()
+	m, err := loadModel(do)
+	if err != nil {
+		return response{}, err
+	}
+	kinds := m.Kinds
+	if kinds == nil {
+		kinds = []kindInfo{}
+	}
+	data, _ := json.Marshal(map[string]any{"kinds": kinds, "adopted": m.Adopted})
 	var generic any
 	_ = json.Unmarshal(data, &generic)
 	return response{OK: true, Database: dbPath, Data: generic}, nil

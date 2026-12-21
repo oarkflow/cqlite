@@ -93,3 +93,14 @@ Opening a `*.cq` file in VS Code automatically uses the cQlite custom editor, se
 | Adopt SQL tables | `examples/sambandha/legacy.sambandha` | ADOPT TABLE over an existing SQL shop (`examples/sql/legacy_shop.sql`) |
 
 Each example's database is recreated every time you open it, so a file can be run again from the top.
+
+## The relationship atlas
+
+`cQlite: Open Relationship Atlas` (or click any kind under **Sambandha** in the explorer) shows what a table browser cannot: one record in the middle, everything it is connected to around it, drawn by lifecycle (OWNED, OWNED-BY, SHARED, REFERENCED).
+
+- **Walk the graph.** Click a neighbour to move there; the trail above lets you step back. No joins, no ids typed.
+- **Travel in time.** Drag the slider (or press play) to see the same neighbourhood at an earlier transaction. Values that have changed since are marked against their current value, and records that did not exist yet say so.
+- **Blast radius.** Switch it on to see what removing the record would remove (owned children, records it owns) and what would block it (records that reference it). Below the graph the engine's own `EXPLAIN DELETE` and `EXPLAIN PURGE` answers are shown, including the reason when a delete is refused.
+- **Query it.** `Query…` opens the record in the Sambandha panel with a ready-made statement.
+
+The query language has no `SELECT *`; the extension names the fields for you.

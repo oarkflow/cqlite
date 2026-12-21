@@ -56,13 +56,14 @@ class SqliteExplorer {
     const objects = schemaObjects(this.schema);
     const kinds = (this.model && this.model.kinds) || [];
     if (item.kind === 'sambandha') {
+      const atlas = { kind: 'action', label: 'Relationship atlas', icon: new vscode.ThemeIcon('graph'), command: { command: 'cQlite.openAtlas', title: 'Relationship atlas' }, collapsibleState: vscode.TreeItemCollapsibleState.None };
       const open = { kind: 'action', label: 'Open Sambandha panel', icon: new vscode.ThemeIcon('play'), command: { command: 'cQlite.openSambandha', title: 'Open Sambandha panel' }, collapsibleState: vscode.TreeItemCollapsibleState.None };
       const diagram = { kind: 'action', label: 'Model diagram', icon: new vscode.ThemeIcon('type-hierarchy'), command: { command: 'cQlite.showModel', title: 'Model diagram' }, collapsibleState: vscode.TreeItemCollapsibleState.None };
-      return [open, diagram, ...kinds.map(k => ({
+      return [atlas, open, diagram, ...kinds.map(k => ({
         kind: 'kind', label: k.name, description: k.relation ? 'relation' : 'thing', contextValue: 'sambandhaKind',
         tooltip: (k.fields || []).map(f => `${f.name}: ${f.type}${f.array ? '[]' : ''}${f.lifecycle ? ' ' + f.lifecycle : ''}`).join('\n'),
         icon: new vscode.ThemeIcon(k.relation ? 'references' : 'symbol-class'),
-        command: { command: 'cQlite.queryKind', title: 'Query', arguments: [k.name] },
+        command: { command: 'cQlite.openAtlas', title: 'Open in atlas', arguments: [k.name] },
         collapsibleState: vscode.TreeItemCollapsibleState.Collapsed, fields: k.fields || []
       }))];
     }
@@ -731,8 +732,8 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
   return page('Database', `
     <section class="app">
       <header class="topbar">
-        <span class="database-mark">${iconSvg('database')}</span>
-        <span class="database-label"><span class="database-kind">DATABASE</span><strong title="${escAttr(dbPath)}">${esc(path.basename(dbPath))}</strong><small>${esc(path.dirname(dbPath))}</small></span>
+        <span class="database-mark" aria-label="cQlite">cq<span>•</span></span><span class="studio-wordmark">cQlite<span>DATA STUDIO</span></span>
+        <span class="database-label"><span class="database-kind">CURRENT CONNECTION</span><strong title="${escAttr(dbPath)}">${esc(path.basename(dbPath))}</strong><small>${esc(path.dirname(dbPath))}</small></span>
         <span class="connection-state${schema ? '' : ' disconnected'}"><i></i>${schema ? 'Connected' : 'Not connected'}</span>
         <div class="actions topbar-actions">
           <button id="refresh" class="icon-button" title="Refresh database" aria-label="Refresh database">${iconSvg('refresh')}</button>
@@ -742,7 +743,7 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
       </header>
       <div class="workbench">
         <aside class="explorer">
-          <div class="explorer-heading"><span>OBJECTS</span><span class="explorer-count">${objects.length}</span></div>
+          <div class="explorer-heading"><span>COLLECTIONS</span><span class="explorer-count">${objects.length}</span></div>
           <label class="object-search"><span>${iconSvg('search')}</span><input id="objectSearch" type="search" placeholder="Filter objects" aria-label="Filter objects" /></label>
           <div class="object-group"><div class="object-group-heading"><span>TABLES</span><span id="tableCount">${tables.length}</span></div><div id="tableList" class="object-list">${objectRows(tables) || '<p class="empty-list">No tables</p>'}</div></div>
           <div class="object-group"><div class="object-group-heading"><span>VIEWS</span><span id="viewCount">${views.length}</span></div><div id="viewList" class="object-list">${objectRows(views) || '<p class="empty-list">No views</p>'}</div></div>
@@ -751,24 +752,27 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         </aside>
         <main class="workspace-main">
       <nav class="main-tabs" aria-label="Database workspace">
-        <button data-main-tab="editor" class="active">${iconSvg('table')}<span>Data</span></button>
-        <button data-main-tab="structure">${iconSvg('columns')}<span>Structure</span></button>
-        <button data-main-tab="logs">${iconSvg('logs')}<span>History</span></button>
-        <button data-main-tab="manage">${iconSvg('settings')}<span>Manage</span></button>
+        <button data-main-tab="editor" class="active"><span class="nav-index">01</span>${iconSvg('table')}<span>Data</span></button>
+        <button data-main-tab="structure"><span class="nav-index">02</span>${iconSvg('columns')}<span>Structure</span></button>
+        <button data-main-tab="logs"><span class="nav-index">03</span>${iconSvg('logs')}<span>History</span></button>
+        <button data-main-tab="manage"><span class="nav-index">04</span>${iconSvg('settings')}<span>Manage</span></button>
       </nav>
       <section id="tab-structure" class="main-tab" hidden><div class="section-heading"><div><span class="eyebrow">SCHEMA</span><h1>Database structure</h1></div></div>
         <div id="structureView"></div>
       </section>
-      <section id="tab-editor" class="main-tab"><div class="section-heading"><div><span class="eyebrow">DATABASE WORKSPACE</span><h1>Explore your data</h1></div><span class="workspace-caption">Query, browse, and edit</span></div>
+      <section id="tab-editor" class="main-tab"><div class="section-heading data-heading"><div><span class="eyebrow" id="workspaceMode">TABLE / LIVE DATA</span><h1 id="workspaceObject">${esc(selected || "Your workspace")}</h1></div><div class="workspace-caption"><span class="studio-signal"></span> cQlite / data studio</div></div>
+        <div class="data-canvas">
+        <details class="query-dock" open><summary><span>${iconSvg("query")} Query dock</span><span class="dock-toggle" aria-hidden="true">↗</span></summary>
         <section class="inline-sql-editor">
-          <div class="inline-sql-heading"><strong>${iconSvg('query')} SQL Editor</strong><kbd>⌘ / Ctrl + Enter</kbd></div>
+          <div class="inline-sql-heading"><span class="eyebrow">01 / COMPOSE</span><kbd>⌘ / Ctrl + Enter</kbd></div>
           <div class="sql-editor-surface">
             <pre id="sqlHighlight" aria-hidden="true"><code></code></pre>
             <textarea id="inlineSql" spellcheck="false" wrap="off" aria-label="SQL editor">${esc(defaultObjectSQL(selected))}</textarea>
           </div>
           <div class="inline-sql-footer"><span id="sqlStatus" role="status">Ready</span><button id="runInlineSql" class="primary-action">${iconSvg('play')}<span>Run query</span></button></div>
         </section>
-        <section id="inlineSqlResults" class="inline-sql-results" hidden></section>
+        <section id="inlineSqlResults" class="inline-sql-results" hidden></section><div class="dock-note"><span>SQL → DATA</span><p>Run a query to bring its results into the canvas.</p></div></details>
+        <section class="data-stage" aria-label="Data canvas"><div class="stage-heading"><span class="eyebrow">02 / INSPECT &amp; EDIT</span><span id="canvasMode" class="canvas-mode">Table data</span></div>
         <div class="data-actions">
           <button id="addRow" title="Add staged row">${iconSvg('plus')}<span>Add row</span></button>
           <button id="deleteRows" title="Stage selected rows for delete">${iconSvg('trash')}<span>Delete</span></button>
@@ -795,7 +799,7 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
             <button id="dataExportSql" title="Export rows as SQL INSERT statements" aria-label="Export rows as SQL INSERT statements">${iconSvg('download')}<span>SQL</span></button>
           </div>
         </section>
-        <div id="dataResult"></div>
+        <div id="dataResult"></div></section></div>
         <div id="cellValueMenu" class="cell-value-menu" role="dialog" aria-label="Set cell value" hidden>
           <button type="button" data-cell-action="null">Set NULL</button>
           <button type="button" data-cell-action="default">Use column default</button>
@@ -1511,6 +1515,9 @@ function databaseHtml(dbPath, schema, selected, preview, logs = []) {
         browsePage(0);
       }
       function renderData(data) {
+        document.getElementById('workspaceObject').textContent = tableDataIsQueryResult ? 'Query results' : (currentObject || 'Your workspace');
+        document.getElementById('workspaceMode').textContent = tableDataIsQueryResult ? 'QUERY / RESULT SET' : 'COLLECTION / ' + ((currentSchemaObject() || {}).type || 'TABLE').toUpperCase();
+        document.getElementById('canvasMode').textContent = tableDataIsQueryResult ? 'Read-only result' : 'Table data';
         dataSummary.textContent = data && data.error ? 'Could not load rows: ' + data.error : editorSummary(data) + (pendingEdits.length ? ' · ' + pendingEdits.length + ' staged changes' : '');
         const objectInfo = currentSchemaObject();
         const isTable = objectInfo && objectInfo.type === 'table';

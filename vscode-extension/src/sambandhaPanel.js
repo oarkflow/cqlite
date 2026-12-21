@@ -91,15 +91,15 @@ function createController(deps) {
 const STYLE = require('./ui').sambandha;
 
 function html(nonce) {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>${render.STYLES}${STYLE}</style></head><body>
-<aside><div class="panel-brand"><span class="eyebrow">cQlite workspace</span><strong>Sambandha</strong></div><h4>Things &amp; relations</h4><div id="kinds"></div><h4>Adopted tables</h4><div id="adopted"></div><h4>History <a href="#" id="clearHist">clear</a></h4><div id="hist"></div></aside>
-<main><div id="top"><div class="section-heading"><div><span class="eyebrow">QUERY WORKSPACE</span><h1>Explore your model</h1></div><kbd>⌘ / Ctrl + Enter</kbd></div><label class="field-label" for="editor">Statement</label>
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><style>${render.STYLES}${STYLE}</style></head><body class="cq-studio-model">
+<aside><div class="panel-brand"><span class="studio-logotype">cq<span>•</span></span><span class="eyebrow">MODEL STUDIO</span><strong>Sambandha</strong></div><h4>Things &amp; relations</h4><div id="kinds"></div><h4>Adopted tables</h4><div id="adopted"></div><h4>History <a href="#" id="clearHist">clear</a></h4><div id="hist"></div></aside>
+<main><div id="top"><div class="section-heading"><div><span class="eyebrow">01 / COMPOSE</span><h1>Think in<br>relationships.</h1></div><kbd>⌘ / Ctrl + Enter</kbd></div><label class="field-label" for="editor">Statement</label>
 <textarea aria-label="Sambandha statement" id="editor" spellcheck="false" placeholder="thing Customer { email: text NATURAL KEY }&#10;INSERT INTO Customer { email: :email }&#10;SELECT * FROM Customer"></textarea>
 <label class="field-label" for="params">Parameters <span>Optional · JSON</span></label><textarea id="params" spellcheck="false" placeholder='Parameters as JSON, for :name placeholders: {"email": "ada@x.com"}'></textarea>
 <div class="bar"><button class="primary" id="run">Run statement</button><button id="explain">Explain</button>
 <label><input type="checkbox" id="atomic"> Atomic transaction</label>
 <button id="model">Model</button><button id="verify">Verify log</button><button id="stats">Stats</button><span id="status" role="status"></span></div></div>
-<div id="out"><div class="cq-empty welcome-empty"><span class="eyebrow">RESULTS</span><h2>A place for your next discovery</h2><p>Write a statement above to explore your things, relations, and data.</p><span>Run with <kbd>⌘ / Ctrl + Enter</kbd></span></div></div><div id="detail" hidden></div></main>
+<div id="out"><div class="cq-empty welcome-empty"><span class="eyebrow">02 / DISCOVER</span><div class="relation-glyph" aria-hidden="true"><i></i><span>↔</span><i></i><span>↔</span><i></i></div><h2>Connect the dots.</h2><p>Your things, relations, and query results come together here. Select a kind or write your first statement.</p><span>Run with <kbd>⌘ / Ctrl + Enter</kbd></span></div></div><div id="detail" hidden></div></main>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const $ = id => document.getElementById(id);
@@ -147,7 +147,7 @@ window.addEventListener('message', ({ data: m }) => {
       $('kinds').textContent = ''; $('adopted').textContent = m.adopted.join(', ') || 'none';
       m.kinds.forEach(k => { const d = document.createElement('button'); d.type = 'button'; d.className = 'kind'; d.title = k.fields.join(', ');
         d.textContent = k.name + ' '; const s = document.createElement('small'); s.textContent = k.relation ? 'relation' : 'thing'; d.appendChild(s);
-        d.onclick = () => insert('SELECT * FROM ' + k.name); $('kinds').appendChild(d); });
+        d.onclick = () => insert('SELECT id, ' + k.fields.join(', ') + ' FROM ' + k.name); $('kinds').appendChild(d); });
       if (!m.kinds.length) $('kinds').textContent = 'none declared';
       if (m.fromButton !== false && m.diagram) { window.__diagram = m.diagram; }
       break; }
