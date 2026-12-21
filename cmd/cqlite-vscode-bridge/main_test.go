@@ -22,7 +22,7 @@ func TestSchemaReturnsTablesAndViews(t *testing.T) {
 	if _, err := database.Exec(ctx, `CREATE VIEW bridge_item_names AS SELECT name FROM bridge_items`); err != nil {
 		t.Fatal(err)
 	}
-	res, err := schema(ctx, database, dbPath)
+	res, err := schema(ctx, &conn{db: database}, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestSchemaDetailIncludesIndexesForeignKeysAndTriggers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	res, err := schema(ctx, database, dbPath)
+	res, err := schema(ctx, &conn{db: database}, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestRunBatchReturnsSeparateResults(t *testing.T) {
 	if _, err := database.Exec(ctx, `CREATE TABLE batch_items (id INTEGER PRIMARY KEY, name TEXT)`); err != nil {
 		t.Fatal(err)
 	}
-	res, err := runBatch(ctx, database, dbPath, []string{
+	res, err := runBatch(ctx, &conn{db: database}, dbPath, []string{
 		`INSERT INTO batch_items (name) VALUES ('one')`,
 		`SELECT id, name FROM batch_items`,
 	}, 200)
@@ -126,7 +126,7 @@ func TestRunSQLReturnsSyntaxErrorForTrailingClause(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = runSQL(ctx, database, dbPath, `SELECT * FROM "orders" LIMIT 200 order by total desc;`, 200)
+	_, err = runSQL(ctx, &conn{db: database}, dbPath, `SELECT * FROM "orders" LIMIT 200 order by total desc;`, 200)
 	if err == nil {
 		t.Fatal("expected runSQL to propagate the syntax error")
 	}
@@ -152,7 +152,7 @@ func TestBrowseRowsAppliesLimitOffsetAndSort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := browseRows(ctx, database, dbPath, "", string(payload), 200)
+	res, err := browseRows(ctx, &conn{db: database}, dbPath, "", string(payload), 200)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestApplyStatementsCommitsAtomicallyAndRollsBackOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := applyStatements(ctx, database, dbPath, string(payload))
+	res, err := applyStatements(ctx, &conn{db: database}, dbPath, string(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,10 +193,10 @@ func TestApplyStatementsCommitsAtomicallyAndRollsBackOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := applyStatements(ctx, database, dbPath, string(badPayload)); err == nil {
+	if _, err := applyStatements(ctx, &conn{db: database}, dbPath, string(badPayload)); err == nil {
 		t.Fatal("expected duplicate insert to fail")
 	}
-	rows, err := runSQL(ctx, database, dbPath, `SELECT name FROM edit_items ORDER BY name`, 200)
+	rows, err := runSQL(ctx, &conn{db: database}, dbPath, `SELECT name FROM edit_items ORDER BY name`, 200)
 	if err != nil {
 		t.Fatal(err)
 	}

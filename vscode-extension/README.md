@@ -73,3 +73,23 @@ Opening a `*.cq` file in VS Code automatically uses the cQlite custom editor, se
 - `cQlite: New Query`
 - `cQlite: Run Query`
 - `Show Table Data`
+
+## Sambandha, remote servers and data rendering
+
+- **Sambandha files** (`.sambandha`): syntax highlighting, snippets, and `cQlite: Run Sambandha Statement` (Cmd/Ctrl+Enter). Statements are separated by `;` or a blank line. A local database keeps its model in `<db>.sbd`; ADOPT TABLE reaches the database's SQL tables.
+- **Model diagram**: `cQlite: Show Sambandha Model Diagram` draws things, relations and links, labelled OWNED / OWNED-BY / SHARED / REFERENCED. `cQlite: Verify Sambandha Log` checks the hash chain.
+- **Remote servers**: `cQlite: Connect to Remote cqlited` accepts `tcp://`, `tcps://`, `http://` or `https://`. The token is stored in VS Code secret storage and passed to the bridge through `CQLITE_TOKEN`. Backup, restore and other file tools are local-only. Remote edits are applied one statement at a time, not in a transaction.
+- **Results**: a Sambandha result opens as Grid (typed cells: dates, UUIDs, URLs, colours, images, vectors, JSON), Chart (bar, line, pie, scatter), Map (GeoJSON, WKT or lat/lon) and a JSON tree, with export to CSV, TSV, JSON, Markdown or INSERT statements.
+
+## Examples
+
+`cQlite: Open Example (SQL, Sambandha, rendering)` creates a fresh database and opens a bundled file:
+
+| Example | File | Shows |
+| --- | --- | --- |
+| Data rendering showcase | `examples/sql/render_showcase.sql` | typed cells, map pins, bar and line charts, JSON and GeoJSON trees, vector sparklines |
+| Shop model | `examples/sambandha/shop.sambandha` | things and relations, path queries, GROUP BY, CTE, UNION |
+| Right to erasure | `examples/sambandha/privacy.sambandha` | EXPLAIN PURGE, PURGE, verified log |
+| Adopt SQL tables | `examples/sambandha/legacy.sambandha` | ADOPT TABLE over an existing SQL shop (`examples/sql/legacy_shop.sql`) |
+
+Each example's database is recreated every time you open it, so a file can be run again from the top.

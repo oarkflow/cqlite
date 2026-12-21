@@ -1,0 +1,19 @@
+-- Right to erasure. Run the first block (down to the EXPLAIN), read the plan, then run the PURGE.
+
+thing Customer { email: text NATURAL KEY, name: text, phone: text }
+
+relation Order { customer: Customer OWNED-BY, number: text NATURAL KEY, total: decimal > 0 }
+
+INSERT INTO Customer { email: 'binod@mail.example', name: 'Binod Rai', phone: '+977-9800000002' }
+
+INSERT INTO Customer { email: 'esha@mail.example', name: 'Esha Thapa', phone: '+977-9800000005' }
+
+INSERT INTO Order { customer: 'binod@mail.example', number: 'ORD-9', total: 120.00 }
+
+-- A DELETE keeps the old values in the history. EXPLAIN PURGE previews an erasure and changes nothing.
+EXPLAIN PURGE FROM Customer WHERE email = 'binod@mail.example'
+
+-- PURGE removes the customer, the orders they own, and every earlier version, and redacts the log.
+PURGE FROM Customer WHERE email = 'binod@mail.example'
+
+SELECT email, name FROM Customer

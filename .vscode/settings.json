@@ -1,5 +1,5 @@
 {
-	"cQlite.database": "/Users/sujit/Sites/sqlite/data/app.cq",
+	"cQlite.database": "/Users/sujit/Sites/sqlite/vscode-extension/examples/complex_embedded.cq",
 	"workbench.editorAssociations": {
 		"*.cq": "cQlite.databaseViewer"
 	}

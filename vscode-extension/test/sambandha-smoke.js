@@ -1,0 +1,12 @@
+'use strict';
+const assert = require('assert');
+const s = require('../src/sambandha');
+assert.deepStrictEqual(s.splitStatements("thing A { x: text }\n\nINSERT INTO A { x: 'a;b' }; -- c\nSELECT 1"), ['thing A { x: text }', "INSERT INTO A { x: 'a;b' }", 'SELECT 1']);
+assert.deepStrictEqual(s.splitStatements('thing A {\n x: text\n\n y: int }'), ['thing A {\n x: text\n\n y: int }']);
+assert.ok(s.isRemote('tcp://h:1') && s.isRemote('https://h') && !s.isRemote('/tmp/a.cq'));
+const html = s.pageHtml('t', { sql: 'q', columns: ['name', 'total'], rows: [['<b>', 5], ['b', 7]] }, 'n0nce');
+assert.ok(html.includes('data-tab="chart"') && html.includes('&lt;b&gt;') && !html.includes('<b>'));
+assert.ok(html.includes("script-src 'nonce-n0nce'"));
+assert.ok(s.modelHtml({ kinds: [{ name: 'A', fields: [] }] }, 'n').includes('<svg'));
+for (const f of ['package.json', 'syntaxes/sambandha.tmLanguage.json', 'snippets/sambandha.json', 'language-configuration.json']) JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '..', f), 'utf8'));
+console.log('sambandha smoke ok');

@@ -2,6 +2,8 @@ const vscode = require('vscode');
 const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const sambandha = require('./sambandha');
+const examples = require('./examples');
 const tools = require('./tools');
 
 let extensionContext;
@@ -17,6 +19,7 @@ class SqliteExplorer {
     this.emitter = new vscode.EventEmitter();
     this.onDidChangeTreeData = this.emitter.event;
     this.schema = null;
+    this.model = null;
     this.root = { kind: 'database' };
   }
 
@@ -51,17 +54,32 @@ class SqliteExplorer {
       return [this.root];
     }
     const objects = schemaObjects(this.schema);
-    if (!this.schema || objects.length === 0) {
-      return [];
+    const kinds = (this.model && this.model.kinds) || [];
+    if (item.kind === 'sambandha') {
+      const open = { kind: 'action', label: 'Open Sambandha panel', icon: new vscode.ThemeIcon('play'), command: { command: 'cQlite.openSambandha', title: 'Open Sambandha panel' }, collapsibleState: vscode.TreeItemCollapsibleState.None };
+      const diagram = { kind: 'action', label: 'Model diagram', icon: new vscode.ThemeIcon('type-hierarchy'), command: { command: 'cQlite.showModel', title: 'Model diagram' }, collapsibleState: vscode.TreeItemCollapsibleState.None };
+      return [open, diagram, ...kinds.map(k => ({
+        kind: 'kind', label: k.name, description: k.relation ? 'relation' : 'thing', contextValue: 'sambandhaKind',
+        tooltip: (k.fields || []).map(f => `${f.name}: ${f.type}${f.array ? '[]' : ''}${f.lifecycle ? ' ' + f.lifecycle : ''}`).join('\n'),
+        icon: new vscode.ThemeIcon(k.relation ? 'references' : 'symbol-class'),
+        command: { command: 'cQlite.queryKind', title: 'Query', arguments: [k.name] },
+        collapsibleState: vscode.TreeItemCollapsibleState.Collapsed, fields: k.fields || []
+      }))];
+    }
+    if (item.kind === 'kind') {
+      return item.fields.map(f => ({ label: f.name, description: `${f.type}${f.array ? '[]' : ''}${f.lifecycle ? ' ' + f.lifecycle : ''}${f.naturalKey ? ' KEY' : ''}`, icon: new vscode.ThemeIcon(f.link ? 'link' : f.naturalKey ? 'key' : 'symbol-field'), collapsibleState: vscode.TreeItemCollapsibleState.None }));
     }
     if (item.kind === 'database') {
+      const sambandhaNode = this.model ? [{ kind: 'sambandha', label: `Sambandha (${kinds.length} kinds)`, icon: new vscode.ThemeIcon('type-hierarchy'), contextValue: 'sambandhaGroup', collapsibleState: vscode.TreeItemCollapsibleState.Expanded }] : [];
+      if (!this.schema || objects.length === 0) return sambandhaNode;
       const tables = objects.filter(object => (object.type || 'table') === 'table');
       const views = objects.filter(object => object.type === 'view');
       return [
         tables.length && { kind: 'group', label: `Tables (${tables.length})`, contextValue: 'tableGroup', icon: new vscode.ThemeIcon('table'), objects: tables },
         views.length && { kind: 'group', label: `Views (${views.length})`, contextValue: 'viewGroup', icon: new vscode.ThemeIcon('eye'), objects: views }
-      ].filter(Boolean).map(group => ({ ...group, collapsibleState: vscode.TreeItemCollapsibleState.Expanded }));
+      ].filter(Boolean).map(group => ({ ...group, collapsibleState: vscode.TreeItemCollapsibleState.Expanded })).concat(sambandhaNode);
     }
+    if (!this.schema || objects.length === 0) return [];
     if (item.kind === 'group') {
       return item.objects.map(object => ({
         label: object.name,
@@ -308,6 +326,25 @@ function activate(context) {
       }
       await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(examplePath), 'cQlite.databaseViewer');
     }),
+    vscode.commands.registerCommand('cQlite.openExamples', async () => {
+      const picked = await vscode.window.showQuickPick(examples.EXAMPLES.map(e => ({ label: e.label, detail: e.detail, example: e })), { placeHolder: 'Open an example: its database is created fresh and its file opened' });
+      if (!picked) return;
+      const storage = extensionContext.globalStorageUri ? extensionContext.globalStorageUri.fsPath : extensionContext.globalStoragePath;
+      try {
+        const { database, file } = await examples.prepare(picked.example, { root: extensionContext.extensionPath, dir: path.join(storage, 'examples'), bridge });
+        await vscode.workspace.getConfiguration('cQlite').update('database', database, vscode.ConfigurationTarget.Workspace);
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+        await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+        queryDocumentDatabases.set(doc.uri.toString(), database);
+        await refreshSchema(explorer);
+        vscode.window.showInformationMessage(examples.isSambandhaFile(file)
+          ? 'Example ready. Run statements with Cmd/Ctrl+Enter, or open the Sambandha panel.'
+          : 'Example ready. Select a query and run it (cQlite: Run Query), then try the Grid, Chart, Map and JSON tabs.');
+      } catch (err) {
+        vscode.window.showErrorMessage(`Could not open the example: ${err.message}`);
+      }
+    }),
+    ...sambandha.register(vscode, context, { bridge, ensureDatabase }),
     vscode.commands.registerCommand('cQlite.refresh', async () => refreshSchema(explorer)),
     vscode.commands.registerCommand('cQlite.newQuery', newQuery),
     vscode.commands.registerCommand('cQlite.runQuery', runActiveQuery),
@@ -354,6 +391,16 @@ async function setDatabase(dbPath) {
   await vscode.workspace.getConfiguration('cQlite').update('database', dbPath, target);
 }
 
+// loadModel reads the Sambandha model beside a database, or null when it has none. A local
+// database only has one if its .sbd file exists, so a plain SQL database is never given one.
+async function loadModel(db) {
+  try {
+    if (!sambandha.isRemote(db) && !fs.existsSync(sambandha.localModelPath(db))) return null;
+    const res = await bridge(['sambandhaKinds'], { db });
+    return res.data && res.data.kinds && res.data.kinds.length ? res.data : null;
+  } catch (_) { return null; }
+}
+
 async function refreshSchema(explorer, noisy = true, dbOverride = '') {
   const db = dbOverride || await ensureDatabase(noisy);
   if (!db) {
@@ -362,6 +409,7 @@ async function refreshSchema(explorer, noisy = true, dbOverride = '') {
   }
   try {
     const schema = await bridge(['schema'], { db });
+    explorer.model = await loadModel(db);
     explorer.refresh(schema);
     if (noisy) {
       vscode.window.setStatusBarMessage(`cQlite: loaded ${schemaObjects(schema).length} objects`, 2500);
@@ -2409,8 +2457,11 @@ async function clearQueryLogs(dbPath) {
 }
 
 function normalizedDbPath(dbPath) {
+  if (sambandha.isRemote(dbPath)) return dbPath;
   return dbPath ? path.resolve(dbPath) : '';
 }
+
+const remoteTokens = new Map();
 
 function config() {
   return vscode.workspace.getConfiguration('cQlite');
@@ -2418,6 +2469,9 @@ function config() {
 
 async function bridge(args, options) {
   const db = options.db;
+  if (sambandha.isRemote(db) && !remoteTokens.has(db) && extensionContext && extensionContext.secrets) {
+    try { const t = await extensionContext.secrets.get(`cQlite.token:${db}`); if (t) remoteTokens.set(db, t); } catch (_) { /* no stored token */ }
+  }
   const key = normalizedDbPath(db);
   if (!databasePassphrases.has(key) && extensionContext && extensionContext.secrets) {
     try {
@@ -2471,11 +2525,13 @@ function bridgeOnce(args, options) {
       commandArgs.push(args[i]);
     }
   }
-  const fullArgs = [...prefixArgs, '-db', db, ...flagArgs, ...commandArgs];
+  const target = sambandha.isRemote(db) ? ['-connect', db] : ['-db', db];
+  const fullArgs = [...prefixArgs, ...target, ...flagArgs, ...commandArgs];
   return new Promise((resolve, reject) => {
     const env = { ...process.env };
     const passphrase = databasePassphrases.get(normalizedDbPath(db));
     if (passphrase) env.CQLITE_PASSPHRASE = passphrase;
+    if (remoteTokens.has(db)) env.CQLITE_TOKEN = remoteTokens.get(db);
     cp.execFile(command, fullArgs, { cwd, env, maxBuffer: 1024 * 1024 * 16 }, (err, stdout, stderr) => {
       if (err) {
         // The bridge reports failures as JSON on stdout; surface its message

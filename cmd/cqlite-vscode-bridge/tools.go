@@ -182,7 +182,7 @@ func toolInfo(ctx context.Context, database *cqlite.DB, dbPath string) (response
 	st := database.Stats()
 	size, _ := database.DatabaseSize()
 	var counts []objCount
-	sch, err := schema(ctx, database, dbPath)
+	sch, err := schema(ctx, &conn{db: database}, dbPath)
 	if err != nil {
 		return response{}, err
 	}

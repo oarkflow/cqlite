@@ -450,9 +450,20 @@ func (d *DB) groupLow(ctx context.Context, group, topic string) (int64, error) {
 	return toInt64(v), nil
 }
 
+// setGroupLow advances the group's low-water mark to low, but only if every
+// event of the topic after the current mark, up to low, is finished (done or dead)
+// at the moment the statement runs. A worker computes the new mark from delivery
+// rows it read a little earlier; if the operator has retried a dead letter since,
+// that event is no longer finished, and advancing the mark over it would hide the
+// retried event from every consumer for good. The check and the write are one
+// statement, so there is no gap for that to slip through.
 func (d *DB) setGroupLow(ctx context.Context, group, topic string, low int64) {
-	// Monotonic: a slower worker can never move the mark backwards.
-	d.Exec(ctx, `INSERT INTO _cq_groups(grp, topic, low) VALUES (?, ?, ?) ON CONFLICT(grp, topic) DO UPDATE SET low = excluded.low WHERE excluded.low > low`, group, topic, low)
+	d.Exec(ctx, `INSERT INTO _cq_groups(grp, topic, low) VALUES (?, ?, 0) ON CONFLICT(grp, topic) DO NOTHING`, group, topic)
+	d.Exec(ctx, `UPDATE _cq_groups SET low = ? WHERE grp = ? AND topic = ? AND low < ?
+		AND NOT EXISTS (SELECT 1 FROM _cq_events e
+			WHERE e.topic = ? AND e.id > (SELECT g.low FROM _cq_groups g WHERE g.grp = ? AND g.topic = ?) AND e.id <= ?
+			AND NOT EXISTS (SELECT 1 FROM _cq_deliveries x WHERE x.grp = ? AND x.event_id = e.id AND (x.done = 1 OR x.dead = 1)))`,
+		low, group, topic, low, topic, group, topic, low, group)
 }
 
 // Consume delivers the events of topic to handler as a member of a consumer
@@ -537,22 +548,53 @@ func (d *DB) DeadLetters(ctx context.Context, topic, group string) ([]DeadLetter
 // RetryDeadLetter puts a dead event back in the queue for its group.
 func (d *DB) RetryDeadLetter(ctx context.Context, group string, eventID int64) error {
 	// Consumers skip everything at or below the group's low-water mark, and the
-	// mark moves past finished events, dead ones included. Deleting the delivery
-	// row alone would leave the event behind the mark where nobody looks, so the
-	// mark is moved back to just before it first (never forward: a mark that is
-	// already lower stays where it is). Doing this before the delete means a
-	// crash in between leaves a dead letter that can simply be retried again.
-	rows, err := d.queryMaps(ctx, `SELECT topic FROM _cq_events WHERE id = ?`, eventID)
+	// mark moves past finished events, dead ones included. The dead delivery must
+	// stop counting as finished and the mark must move back to just before the
+	// event (never forward: a mark that is already lower stays where it is). Both
+	// happen in one transaction, so a worker advancing the mark at the same moment
+	// either goes first (this transaction then conflicts and runs again, seeing
+	// the new mark) or goes second (and finds the event unfinished and stops
+	// short of it). A crash leaves either the dead letter or the retried event,
+	// never an event behind the mark with no delivery row.
+	var err error
+	for attempt := 0; attempt < 200; attempt++ {
+		if err = d.retryDeadLetterOnce(ctx, group, eventID); !errors.Is(err, ErrConflict) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(1+attempt%5) * time.Millisecond):
+		}
+	}
+	return err
+}
+
+func (d *DB) retryDeadLetterOnce(ctx context.Context, group string, eventID int64) error {
+	tx, err := d.Begin(ctx, TxOptions{})
 	if err != nil {
 		return err
 	}
-	if len(rows) == 1 {
-		if _, err := d.Exec(ctx, `UPDATE _cq_groups SET low = ? WHERE grp = ? AND topic = ? AND low >= ?`, eventID-1, group, fmt.Sprint(rows[0]["topic"]), eventID); err != nil {
+	rows, err := tx.Query(ctx, `SELECT topic FROM _cq_events WHERE id = ?`, eventID)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	var topic any
+	if r, ok := rows.Next(); ok {
+		topic = r[0]
+	}
+	if topic != nil {
+		if _, err := tx.Exec(ctx, `UPDATE _cq_groups SET low = ? WHERE grp = ? AND topic = ? AND low >= ?`, eventID-1, group, fmt.Sprint(topic), eventID); err != nil {
+			tx.Rollback()
 			return err
 		}
 	}
-	_, err = d.Exec(ctx, `DELETE FROM _cq_deliveries WHERE grp = ? AND event_id = ? AND dead = 1`, group, eventID)
-	return err
+	if _, err := tx.Exec(ctx, `DELETE FROM _cq_deliveries WHERE grp = ? AND event_id = ? AND dead = 1`, group, eventID); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
 
 // PurgeEvents deletes events of topic older than the given age that every

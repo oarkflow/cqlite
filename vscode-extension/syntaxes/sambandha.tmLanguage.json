@@ -1,0 +1,15 @@
+{
+  "scopeName": "source.sambandha",
+  "name": "Sambandha",
+  "patterns": [
+    { "name": "comment.line.double-dash.sambandha", "match": "--.*$" },
+    { "name": "string.quoted.single.sambandha", "begin": "'", "end": "'", "patterns": [{ "match": "''" }] },
+    { "name": "storage.type.declaration.sambandha", "match": "(?i)\\b(thing|relation)\\b" },
+    { "name": "keyword.other.lifecycle.sambandha", "match": "(?i)\\b(OWNED-BY|OWNED|SHARED|REFERENCED|NATURAL\\s+KEY|RESTRICT|REQUIRED|AUTO)\\b" },
+    { "name": "keyword.control.sambandha", "match": "(?i)\\b(WITH\\s+RECURSIVE|WITH|SELECT|FROM|WHERE|GROUP\\s+BY|ORDER\\s+BY|HAVING|LIMIT|OFFSET|UNION|INTERSECT|EXCEPT|AS\\s+OF|AS|INSERT\\s+INTO|MERGE|UPDATE|SET|DELETE\\s+FROM|PURGE\\s+FROM|EXPLAIN|ADOPT\\s+TABLE|RELEASE|IN|AND|OR|NOT|NULL|IS|DESC|ASC|DISTINCT|VALUES)\\b" },
+    { "name": "support.function.sambandha", "match": "(?i)\\b(COUNT|SUM|AVG|MIN|MAX)(?=\\s*\\()" },
+    { "name": "support.type.sambandha", "match": "(?i)\\b(text|int|integer|decimal|bool|boolean|timestamp|date|json|blob|float)\\b" },
+    { "name": "variable.parameter.sambandha", "match": ":[A-Za-z_][A-Za-z0-9_]*" },
+    { "name": "constant.numeric.sambandha", "match": "\\b\\d+(\\.\\d+)?\\b" }
+  ]
+}

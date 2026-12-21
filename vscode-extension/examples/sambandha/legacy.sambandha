@@ -1,0 +1,8 @@
+-- Existing SQL tables, adopted into a model. First run "Open Example" for legacy_shop.sql
+-- so the customers and orders tables exist; then run this file.
+
+ADOPT TABLE customers AS thing Customer { email: NATURAL KEY }
+
+ADOPT TABLE orders AS relation Order { customer_id -> customer: Customer REFERENCED RESTRICT }
+
+SELECT customer.email AS email, SUM(total) AS total FROM Order GROUP BY customer.email ORDER BY total DESC

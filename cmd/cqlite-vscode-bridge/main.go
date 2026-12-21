@@ -87,9 +87,11 @@ type statementPayload struct {
 }
 
 func main() {
-	var dbPath, sql, table, payload string
+	var dbPath, sql, table, payload, connect, sambPath string
 	var limit int
 	flag.StringVar(&dbPath, "db", "", "database file or directory")
+	flag.StringVar(&connect, "connect", "", "connect to a running cqlited instead: tcp://host:port, tcps://, http:// or https:// (token in "+tokenEnv+")")
+	flag.StringVar(&sambPath, "sambandha", "", "Sambandha database file for a local database (default: <db>.sbd)")
 	flag.StringVar(&sql, "sql", "", "SQL to execute")
 	flag.StringVar(&table, "table", "", "table name")
 	flag.StringVar(&payload, "payload", "", "JSON payload")
@@ -100,8 +102,8 @@ func main() {
 	if flag.NArg() > 0 {
 		cmd = flag.Arg(0)
 	}
-	if dbPath == "" {
-		write(response{OK: false, Error: "missing -db"})
+	if dbPath == "" && connect == "" {
+		write(response{OK: false, Error: "missing -db (or -connect)"})
 		os.Exit(2)
 	}
 	if limit <= 0 {
@@ -109,6 +111,10 @@ func main() {
 	}
 
 	ctx := context.Background()
+	if connect != "" {
+		runRemote(ctx, connect, cmd, sql, table, payload, limit)
+		return
+	}
 	if isPlainSQLiteFile(dbPath) {
 		write(response{OK: false, Database: dbPath, Error: "not a cQlite database: this is an ordinary SQLite file. cQlite opens only its own packed .cq format"})
 		os.Exit(1)
@@ -122,7 +128,7 @@ func main() {
 		write(res)
 		return
 	}
-	database, err := cqlite.Open(dbPath, cqlite.Options{Passphrase: os.Getenv(passphraseEnv)})
+	local, err := cqlite.Open(dbPath, cqlite.Options{Passphrase: os.Getenv(passphraseEnv)})
 	if err != nil {
 		out := response{OK: false, Error: err.Error(), Database: dbPath}
 		if errors.Is(err, cqlite.ErrWrongKey) {
@@ -131,9 +137,39 @@ func main() {
 		write(out)
 		os.Exit(1)
 	}
-	defer database.Close()
+	defer local.Close()
+	database := &conn{db: local}
+	if sambPath == "" {
+		sambPath = defaultSambandhaPath(dbPath)
+	}
 
 	var res response
+	res, err = dispatch(ctx, database, cmd, dbPath, sql, table, payload, sambPath, limit)
+	if err != nil {
+		write(response{OK: false, Error: err.Error(), Database: dbPath})
+		os.Exit(1)
+	}
+	write(res)
+}
+
+// runRemote runs a command against a cqlited.
+func runRemote(ctx context.Context, target, cmd, sql, table, payload string, limit int) {
+	database, err := dialRemote(target)
+	if err != nil {
+		write(response{OK: false, Error: err.Error(), Database: target})
+		os.Exit(1)
+	}
+	defer database.Close()
+	res, err := dispatch(ctx, database, cmd, target, sql, table, payload, "", limit)
+	if err != nil {
+		write(response{OK: false, Error: err.Error(), Database: target})
+		os.Exit(1)
+	}
+	write(res)
+}
+
+// dispatch runs one bridge command on a local or remote connection.
+func dispatch(ctx context.Context, database *conn, cmd, dbPath, sql, table, payload, sambPath string, limit int) (res response, err error) {
 	switch cmd {
 	case "schema", "schemaDetail":
 		res, err = schema(ctx, database, dbPath)
@@ -175,17 +211,19 @@ func main() {
 		}
 		res, err = runSQL(ctx, database, dbPath, "EXPLAIN QUERY PLAN "+strings.TrimSpace(strings.TrimSuffix(sql, ";")), limit)
 	default:
-		if isToolCommand(cmd) {
-			res, err = runTool(ctx, database, cmd, dbPath, payload, limit)
-			break
+		if isSambandhaCommand(cmd) {
+			return sambandhaCommand(ctx, database, cmd, dbPath, sambPath, payload)
 		}
-		err = fmt.Errorf("unknown command: %s", cmd)
+		if isToolCommand(cmd) {
+			local, lerr := database.local("the " + cmd + " tool")
+			if lerr != nil {
+				return response{}, lerr
+			}
+			return runTool(ctx, local, cmd, dbPath, payload, limit)
+		}
+		return response{}, fmt.Errorf("unknown command: %s", cmd)
 	}
-	if err != nil {
-		write(response{OK: false, Error: err.Error(), Database: dbPath})
-		os.Exit(1)
-	}
-	write(res)
+	return res, err
 }
 
 // isPlainSQLiteFile reports whether path is a regular SQLite 3 file, which the cQlite
@@ -203,7 +241,7 @@ func isPlainSQLiteFile(path string) bool {
 	return string(head) == "SQLite format 3\x00"
 }
 
-func schema(ctx context.Context, database *cqlite.DB, dbPath string) (response, error) {
+func schema(ctx context.Context, database *conn, dbPath string) (response, error) {
 	rows, err := database.Query(ctx, `SELECT type, name, sql FROM sqlite_schema`)
 	if err != nil {
 		return response{}, err
@@ -239,7 +277,7 @@ func schema(ctx context.Context, database *cqlite.DB, dbPath string) (response, 
 	return response{OK: true, Database: dbPath, Objects: objects, Tables: tables}, nil
 }
 
-func tableForeignKeys(ctx context.Context, database *cqlite.DB, table string) ([]foreignKeyInfo, error) {
+func tableForeignKeys(ctx context.Context, database *conn, table string) ([]foreignKeyInfo, error) {
 	rows, err := database.Query(ctx, `PRAGMA foreign_key_list(`+quoteIdent(table)+`)`)
 	if err != nil {
 		return nil, err
@@ -280,7 +318,7 @@ func tableForeignKeys(ctx context.Context, database *cqlite.DB, table string) ([
 	return keys, nil
 }
 
-func tableTriggers(ctx context.Context, database *cqlite.DB, table string) ([]triggerInfo, error) {
+func tableTriggers(ctx context.Context, database *conn, table string) ([]triggerInfo, error) {
 	rows, err := database.Query(ctx, `SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = `+sqlString(table)+` ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -303,7 +341,7 @@ func tableTriggers(ctx context.Context, database *cqlite.DB, table string) ([]tr
 	return triggers, nil
 }
 
-func tableColumns(ctx context.Context, database *cqlite.DB, table string) ([]columnInfo, error) {
+func tableColumns(ctx context.Context, database *conn, table string) ([]columnInfo, error) {
 	rows, err := database.Query(ctx, `PRAGMA table_info(`+quoteIdent(table)+`)`)
 	if err != nil {
 		return nil, err
@@ -335,7 +373,7 @@ func tableColumns(ctx context.Context, database *cqlite.DB, table string) ([]col
 	return cols, nil
 }
 
-func tableIndexes(ctx context.Context, database *cqlite.DB, table string) ([]indexInfo, error) {
+func tableIndexes(ctx context.Context, database *conn, table string) ([]indexInfo, error) {
 	rows, err := database.Query(ctx, `PRAGMA index_list(`+quoteIdent(table)+`)`)
 	if err != nil {
 		return nil, err
@@ -359,7 +397,7 @@ func tableIndexes(ctx context.Context, database *cqlite.DB, table string) ([]ind
 	return indexes, nil
 }
 
-func indexColumns(ctx context.Context, database *cqlite.DB, index string) ([]string, error) {
+func indexColumns(ctx context.Context, database *conn, index string) ([]string, error) {
 	rows, err := database.Query(ctx, `PRAGMA index_info(`+quoteIdent(index)+`)`)
 	if err != nil {
 		return nil, err
@@ -377,7 +415,7 @@ func indexColumns(ctx context.Context, database *cqlite.DB, index string) ([]str
 	return columns, nil
 }
 
-func runSQL(ctx context.Context, database *cqlite.DB, dbPath, sql string, limit int) (response, error) {
+func runSQL(ctx context.Context, database *conn, dbPath, sql string, limit int) (response, error) {
 	started := time.Now()
 	if queryLike(sql) {
 		rows, err := database.Query(ctx, sql)
@@ -402,7 +440,7 @@ func runSQL(ctx context.Context, database *cqlite.DB, dbPath, sql string, limit 
 	return response{OK: true, Database: dbPath, SQL: sql, RowsAffected: result.RowsAffected, LastInsertID: result.LastInsertID, DurationMS: time.Since(started).Milliseconds()}, nil
 }
 
-func runBatch(ctx context.Context, database *cqlite.DB, dbPath string, stmts []string, limit int) (response, error) {
+func runBatch(ctx context.Context, database *conn, dbPath string, stmts []string, limit int) (response, error) {
 	started := time.Now()
 	out := response{OK: true, Database: dbPath}
 	for _, stmt := range stmts {
@@ -416,7 +454,7 @@ func runBatch(ctx context.Context, database *cqlite.DB, dbPath string, stmts []s
 	return out, nil
 }
 
-func browseRows(ctx context.Context, database *cqlite.DB, dbPath, table, payload string, limit int) (response, error) {
+func browseRows(ctx context.Context, database *conn, dbPath, table, payload string, limit int) (response, error) {
 	var req statementPayload
 	if payload != "" {
 		if err := json.Unmarshal([]byte(payload), &req); err != nil {
@@ -489,7 +527,7 @@ func browseRows(ctx context.Context, database *cqlite.DB, dbPath, table, payload
 	return runSQL(ctx, database, dbPath, buildQuery("*"), limit)
 }
 
-func applyStatements(ctx context.Context, database *cqlite.DB, dbPath, payload string) (response, error) {
+func applyStatements(ctx context.Context, database *conn, dbPath, payload string) (response, error) {
 	started := time.Now()
 	var req statementPayload
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
@@ -499,7 +537,10 @@ func applyStatements(ctx context.Context, database *cqlite.DB, dbPath, payload s
 	if len(stmts) == 0 {
 		return response{}, fmt.Errorf("missing statements")
 	}
-	tx, err := database.Begin(ctx, cqlite.TxOptions{})
+	if database.isRemote() {
+		return applyRemote(ctx, database, dbPath, req, stmts, started)
+	}
+	tx, err := database.db.Begin(ctx, cqlite.TxOptions{})
 	if err != nil {
 		return response{}, err
 	}
@@ -627,4 +668,23 @@ func write(res response) {
 	if err := enc.Encode(res); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
+}
+
+// applyRemote applies edits one statement at a time: a connection to a server has no
+// transaction of its own, so unlike a local database the edits are not all-or-nothing.
+// The first failure stops the rest, and the response says how far it got.
+func applyRemote(ctx context.Context, database *conn, dbPath string, req statementPayload, stmts []string, started time.Time) (response, error) {
+	out := response{OK: true, Database: dbPath, PreviewSQL: req.PreviewSQL}
+	for i, stmt := range stmts {
+		t := time.Now()
+		result, err := database.Exec(ctx, stmt)
+		if err != nil {
+			return response{}, fmt.Errorf("statement %d of %d failed (the %d before it were applied; a remote connection has no transaction): %w", i+1, len(stmts), i, err)
+		}
+		out.Results = append(out.Results, response{OK: true, Database: dbPath, SQL: stmt, RowsAffected: result.RowsAffected, LastInsertID: result.LastInsertID, DurationMS: time.Since(t).Milliseconds()})
+		out.RowsAffected += result.RowsAffected
+		out.LastInsertID = result.LastInsertID
+	}
+	out.DurationMS = time.Since(started).Milliseconds()
+	return out, nil
 }

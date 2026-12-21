@@ -1,0 +1,9 @@
+{
+  "Thing": { "prefix": "thing", "body": ["thing ${1:Name} {", "  ${2:email}: text NATURAL KEY,", "  ${3:name}: text", "}"], "description": "Declare a thing" },
+  "Relation": { "prefix": "relation", "body": ["relation ${1:Order} {", "  ${2:customer}: ${3:Customer} OWNED-BY,", "  ${4:total}: decimal > 0", "}"], "description": "Declare a relation" },
+  "Insert": { "prefix": "insert", "body": ["INSERT INTO ${1:Kind} { ${2:field}: :${2:field} }"], "description": "Insert a thing" },
+  "Path query": { "prefix": "select", "body": ["SELECT ${1:customer.email} AS ${2:email}, SUM(${3:total}) AS total", "FROM ${4:Order}", "GROUP BY ${1:customer.email}"], "description": "Query through a relationship" },
+  "CTE": { "prefix": "with", "body": ["WITH ${1:spend} AS (", "  SELECT $2", ")", "SELECT * FROM ${1:spend}"], "description": "Common table expression" },
+  "Purge": { "prefix": "purge", "body": ["EXPLAIN PURGE FROM ${1:Customer} WHERE ${2:email} = :${2:email}"], "description": "Preview an erasure" },
+  "Adopt": { "prefix": "adopt", "body": ["ADOPT TABLE ${1:customers} AS thing ${2:Customer} { ${3:email}: NATURAL KEY }"], "description": "Adopt a SQL table" }
+}

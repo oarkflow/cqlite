@@ -1,0 +1,36 @@
+-- A shop as a Sambandha model: declare things and relations once, then write and
+-- query without naming any ids. Run it with Cmd/Ctrl+Enter, or open the Sambandha panel.
+
+thing Address { street: text, city: text }
+
+thing Customer {
+  email: text NATURAL KEY,
+  name: text,
+  addresses: Address[] OWNED
+}
+
+relation Order { customer: Customer OWNED-BY, number: text NATURAL KEY, total: decimal > 0 }
+
+-- The customer and their address are written together; no ids anywhere.
+INSERT INTO Customer { email: 'asha@mail.example', name: 'Asha', addresses: [{ street: '12 Lakeside Road', city: 'Pokhara' }] }
+
+INSERT INTO Customer { email: 'binod@mail.example', name: 'Binod', addresses: [{ street: '4 Temple Lane', city: 'Kathmandu' }] }
+
+-- Orders can be added later, pointing at the customer by natural key.
+INSERT INTO Order { customer: 'asha@mail.example', number: 'ORD-1', total: 49.90 }
+
+INSERT INTO Order { customer: 'asha@mail.example', number: 'ORD-2', total: 15.00 }
+
+INSERT INTO Order { customer: 'binod@mail.example', number: 'ORD-3', total: 120.00 }
+
+-- Query through the relationship with a path, not a join.
+SELECT number, customer.name AS who, total FROM Order ORDER BY total DESC
+
+-- Group by a path. The Chart tab draws it.
+SELECT customer.name AS customer, SUM(total) AS spent, COUNT(*) AS orders FROM Order GROUP BY customer.name ORDER BY spent DESC
+
+-- A common table expression over the same model.
+WITH spend AS (SELECT customer.email AS email, SUM(total) AS total FROM Order GROUP BY customer.email) SELECT email, total FROM spend WHERE total > 50
+
+-- Set operations.
+SELECT number AS ref FROM Order WHERE total > 100 UNION SELECT email AS ref FROM Customer WHERE name = 'Asha' ORDER BY ref
