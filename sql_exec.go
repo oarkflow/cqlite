@@ -3714,6 +3714,10 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 	movedTo := map[int64]struct{}{}
 	vacated := map[int64]struct{}{}
 	updCols := changedColumns(st.Set)
+	// A statement that only moves rows to new rowids can update those keys
+	// in place; anything that changes an index key rebuilds.
+	var moved []rowIDMove
+	keysChanged := false
 	// One scope map reused for every row: expression evaluation reads it
 	// synchronously (subqueries included) and never retains it, so cloning
 	// the row's values and rebuilding qualified keys per row was pure waste.
@@ -3819,6 +3823,7 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 				}
 				movedTo[id] = struct{}{}
 				vacated[row.RowID] = struct{}{}
+				moved = append(moved, rowIDMove{old: row.RowID, new: id, pos: i})
 				row.RowID = id
 				if id >= t.NextRowID {
 					t.NextRowID = id + 1
@@ -3835,6 +3840,7 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 			for _, idx := range runtimeIndexes(t) {
 				if len(idx.Columns) > 0 && indexRuntimeKey(idx, oldValues) != indexRuntimeKey(idx, next) {
 					data.addIndexPosition(t, idx, i)
+					keysChanged = true
 				}
 			}
 		}
@@ -3845,7 +3851,7 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		}
 		collectReturning(s, t, st.Returning, next, row.RowID)
 	}
-	if changed && runtimeTouched {
+	if changed && runtimeTouched && (keysChanged || !data.moveRowIDs(moved)) {
 		data.rebuildRuntime(t)
 	}
 	return Result{RowsAffected: affected}, nil
@@ -4380,65 +4386,80 @@ func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any
 		}
 		specs[i] = sp
 	}
-	for _, row := range data.Rows.All() {
-		if row.Deleted != 0 || !predicate(row) {
-			continue
-		}
-		for i := range specs {
-			sp := &specs[i]
-			if sp.kind == "count" && sp.star {
-				sp.count++
+	// A plain loop, not range-over-func: with the body in a closure every
+	// accumulator is reached through a pointer, which cost over 10% here.
+	for ci := 0; ci < data.Rows.numChunks(); ci++ {
+		chunk := data.Rows.chunk(ci)
+		for _, row := range chunk {
+			if row.Deleted != 0 || !predicate(row) {
 				continue
 			}
-			v, exists := row.positionalAt(sp.pos)
-			if !exists {
-				if sp.pos >= 0 && sp.pos < len(schema.Columns) {
-					v = row.Values[schema.Columns[sp.pos].Name]
-				} else {
-					return nil, false, nil
-				}
-			}
-			if v == nil {
-				continue
-			}
-			if sp.kind == "count" {
-				sp.count++
-				continue
-			}
-			if sp.kind == "min" || sp.kind == "max" {
-				if !sp.seen {
-					sp.value, sp.seen = v, true
+			for i := range specs {
+				sp := &specs[i]
+				if sp.kind == "count" && sp.star {
+					sp.count++
 					continue
 				}
-				cmp, comparable := compareValues(v, sp.value, sp.collation)
-				if !comparable {
-					continue
-				}
-				if sp.kind == "min" && cmp < 0 || sp.kind == "max" && cmp > 0 {
-					sp.value = v
-				}
-				continue
-			}
-			if integer, integerOK := aggregateIntegerValue(v); integerOK {
-				if !sp.seen {
-					sp.allInt = true
-				}
-				sp.count++
-				if sp.allInt && sp.kind == "sum" {
-					if integer > 0 && sp.intSum > math.MaxInt64-integer || integer < 0 && sp.intSum < math.MinInt64-integer {
-						return nil, true, errors.New("integer overflow")
+				v, exists := row.positionalAt(sp.pos)
+				if !exists {
+					if sp.pos >= 0 && sp.pos < len(schema.Columns) {
+						v = row.Values[schema.Columns[sp.pos].Name]
+					} else {
+						return nil, false, nil
 					}
-					sp.intSum += integer
 				}
-				sp.floatSum += float64(integer)
-				sp.seen = true
-			} else if number, numberOK := sumFloatValue(v); numberOK {
-				sp.allInt = false
-				sp.count++
-				sp.floatSum += number
-				sp.seen = true
+				if v == nil {
+					continue
+				}
+				if sp.kind == "count" {
+					sp.count++
+					continue
+				}
+				if sp.kind == "min" || sp.kind == "max" {
+					if !sp.seen {
+						sp.value, sp.seen = v, true
+						continue
+					}
+					cmp, comparable := compareValues(v, sp.value, sp.collation)
+					if !comparable {
+						continue
+					}
+					if sp.kind == "min" && cmp < 0 || sp.kind == "max" && cmp > 0 {
+						sp.value = v
+					}
+					continue
+				}
+				// A REAL column is the common case: decide it in one type
+				// check instead of the three the general path makes.
+				if number, isFloat := v.(float64); isFloat {
+					sp.allInt = false
+					sp.count++
+					sp.floatSum += number
+					sp.seen = true
+					continue
+				}
+				if integer, integerOK := aggregateIntegerValue(v); integerOK {
+					if !sp.seen {
+						sp.allInt = true
+					}
+					sp.count++
+					if sp.allInt && sp.kind == "sum" {
+						if integer > 0 && sp.intSum > math.MaxInt64-integer || integer < 0 && sp.intSum < math.MinInt64-integer {
+							return nil, true, errors.New("integer overflow")
+						}
+						sp.intSum += integer
+					}
+					sp.floatSum += float64(integer)
+					sp.seen = true
+				} else if number, numberOK := sumFloatValue(v); numberOK {
+					sp.allInt = false
+					sp.count++
+					sp.floatSum += number
+					sp.seen = true
+				}
 			}
 		}
+		data.Rows.release(ci)
 	}
 	out := make([]any, len(specs))
 	for i, sp := range specs {
@@ -5198,105 +5219,111 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 	groupIndex := make(map[any]int, groupData.Rows.Len())
 	groups := make([]aggregate, 0, min(groupData.Rows.Len(), 256))
 	usedJoin := make(map[int64]struct{}, min(sumData.Rows.Len(), groupData.Rows.Len()))
-	for _, row := range sumData.Rows.All() {
-		if row.Deleted != 0 {
-			continue
-		}
-		joinValue, exists := row.positionalAt(sumJoinPos)
-		if !exists {
-			joinValue = row.Values[sumJoinCol]
-		}
-		if joinValue == nil {
-			continue
-		}
-		key, ok := integerJoinKey(joinValue)
-		if !ok {
-			return nil, false, nil
-		}
-		usedJoin[key] = struct{}{}
-	}
-	for _, row := range groupData.Rows.All() {
-		if row.Deleted != 0 {
-			continue
-		}
-		joinValue, exists := row.positionalAt(groupJoinPos)
-		if !exists {
-			joinValue = row.Values[groupJoinCol]
-		}
-		if joinValue == nil {
-			continue
-		}
-		key, ok := integerJoinKey(joinValue)
-		if !ok {
-			return nil, false, nil
-		}
-		if _, used := usedJoin[key]; !used {
-			continue
-		}
-		groupValue, exists := row.positionalAt(groupValuePos)
-		if !exists {
-			groupValue = row.Values[groupCol]
-		}
-		valueKey, ok := comparableKey(groupValue)
-		if !ok {
-			return nil, false, nil
-		}
-		groupID, exists := groupIndex[valueKey]
-		if !exists {
-			groupID = len(groups)
-			groupIndex[valueKey] = groupID
-			groups = append(groups, aggregate{key: groupValue})
-		}
-		groupValueByJoin[key] = groupID
-	}
-	for _, row := range sumData.Rows.All() {
-		if row.Deleted != 0 {
-			continue
-		}
-		joinValue, exists := row.positionalAt(sumJoinPos)
-		if !exists {
-			joinValue = row.Values[sumJoinCol]
-		}
-		if joinValue == nil {
-			continue
-		}
-		joinKey, ok := integerJoinKey(joinValue)
-		if !ok {
-			return nil, false, nil
-		}
-		groupID, ok := groupValueByJoin[joinKey]
-		if !ok {
-			continue
-		}
-		agg := &groups[groupID]
-		agg.count++
-		if sumCol == "" {
-			continue
-		}
-		scoreValue, exists := row.positionalAt(sumValuePos)
-		if !exists {
-			scoreValue = row.Values[sumCol]
-		}
-		if integer, ok := aggregateIntegerValue(scoreValue); ok {
-			if agg.sumCount == 0 {
-				agg.allInt = true
+	for chunk := range sumData.Rows.Chunks() {
+		for _, row := range chunk {
+			if row.Deleted != 0 {
+				continue
 			}
-			agg.sumCount++
-			if agg.allInt {
-				if (integer > 0 && agg.sumInt > math.MaxInt64-integer) || (integer < 0 && agg.sumInt < math.MinInt64-integer) {
-					agg.overflow = true
-				} else {
-					agg.sumInt += integer
+			joinValue, exists := row.positionalAt(sumJoinPos)
+			if !exists {
+				joinValue = row.Values[sumJoinCol]
+			}
+			if joinValue == nil {
+				continue
+			}
+			key, ok := integerJoinKey(joinValue)
+			if !ok {
+				return nil, false, nil
+			}
+			usedJoin[key] = struct{}{}
+		}
+	}
+	for chunk := range groupData.Rows.Chunks() {
+		for _, row := range chunk {
+			if row.Deleted != 0 {
+				continue
+			}
+			joinValue, exists := row.positionalAt(groupJoinPos)
+			if !exists {
+				joinValue = row.Values[groupJoinCol]
+			}
+			if joinValue == nil {
+				continue
+			}
+			key, ok := integerJoinKey(joinValue)
+			if !ok {
+				return nil, false, nil
+			}
+			if _, used := usedJoin[key]; !used {
+				continue
+			}
+			groupValue, exists := row.positionalAt(groupValuePos)
+			if !exists {
+				groupValue = row.Values[groupCol]
+			}
+			valueKey, ok := comparableKey(groupValue)
+			if !ok {
+				return nil, false, nil
+			}
+			groupID, exists := groupIndex[valueKey]
+			if !exists {
+				groupID = len(groups)
+				groupIndex[valueKey] = groupID
+				groups = append(groups, aggregate{key: groupValue})
+			}
+			groupValueByJoin[key] = groupID
+		}
+	}
+	for chunk := range sumData.Rows.Chunks() {
+		for _, row := range chunk {
+			if row.Deleted != 0 {
+				continue
+			}
+			joinValue, exists := row.positionalAt(sumJoinPos)
+			if !exists {
+				joinValue = row.Values[sumJoinCol]
+			}
+			if joinValue == nil {
+				continue
+			}
+			joinKey, ok := integerJoinKey(joinValue)
+			if !ok {
+				return nil, false, nil
+			}
+			groupID, ok := groupValueByJoin[joinKey]
+			if !ok {
+				continue
+			}
+			agg := &groups[groupID]
+			agg.count++
+			if sumCol == "" {
+				continue
+			}
+			scoreValue, exists := row.positionalAt(sumValuePos)
+			if !exists {
+				scoreValue = row.Values[sumCol]
+			}
+			if integer, ok := aggregateIntegerValue(scoreValue); ok {
+				if agg.sumCount == 0 {
+					agg.allInt = true
 				}
-			}
-			agg.sumFloat += float64(integer)
-		} else if score, ok := sumFloatValue(scoreValue); ok {
-			if agg.sumCount == 0 {
+				agg.sumCount++
+				if agg.allInt {
+					if (integer > 0 && agg.sumInt > math.MaxInt64-integer) || (integer < 0 && agg.sumInt < math.MinInt64-integer) {
+						agg.overflow = true
+					} else {
+						agg.sumInt += integer
+					}
+				}
+				agg.sumFloat += float64(integer)
+			} else if score, ok := sumFloatValue(scoreValue); ok {
+				if agg.sumCount == 0 {
+					agg.allInt = false
+				}
+				agg.sumCount++
 				agg.allInt = false
+				agg.sumFloat += score
 			}
-			agg.sumCount++
-			agg.allInt = false
-			agg.sumFloat += score
 		}
 	}
 	for _, agg := range groups {

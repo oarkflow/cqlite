@@ -278,9 +278,30 @@ func (s persistedState) clone() persistedState {
 			out.Catalog.Triggers[name] = &cp
 		}
 	}
+	// The forked index trees come from one allocation, not one each.
+	trees, chunks := 0, 0
+	for _, data := range s.Tables {
+		trees += 1 + len(data.indexes)
+		chunks += len(data.Rows.chunks)
+	}
+	slab := make([]btree.Tree, trees)
+	// Likewise the table headers and their chunk pointers.
+	tables := make([]tableData, len(s.Tables))
+	chunkSlab := make([]*rowChunk, chunks)
+	fork := func(tr *btree.Tree) *btree.Tree {
+		f := &slab[0]
+		slab = slab[1:]
+		tr.ForkInto(f)
+		return f
+	}
 	for name, data := range s.Tables {
-		td := &tableData{
-			Rows: data.Rows.Fork(),
+		n := len(data.Rows.chunks)
+		into := chunkSlab[:n:n]
+		chunkSlab = chunkSlab[n:]
+		td := &tables[0]
+		tables = tables[1:]
+		*td = tableData{
+			Rows: data.Rows.forkInto(into),
 			// Staged rows are immutable after insertion. Cap the shared slice at
 			// its length so the next append allocates and cannot overwrite another
 			// transaction's pending rows.
@@ -311,11 +332,11 @@ func (s persistedState) clone() persistedState {
 			// The runtime structures are persistent: fork them in O(1). The
 			// clone folds its pending rows into them on first use instead of
 			// rebuilding them from every row.
-			td.rowids = data.rowids.Fork()
+			td.rowids = fork(data.rowids)
 			td.rowidsDense, td.rowidBase = data.rowidsDense, data.rowidBase
 			td.indexes = make(map[string]*btree.Tree, len(data.indexes))
 			for name, tr := range data.indexes {
-				td.indexes[name] = tr.Fork()
+				td.indexes[name] = fork(tr)
 			}
 			td.treesValid = true
 		} else {
@@ -1209,6 +1230,44 @@ func (t *tableData) lookupRowID(rowid int64) (int, bool) {
 	return pos, ok
 }
 
+// rowIDMove is a row whose rowid an UPDATE changed.
+type rowIDMove struct {
+	old, new int64
+	pos      int
+}
+
+// moveRowIDs re-keys the moved rows in the rowid tree, leaving every other
+// entry and every index (which hold positions, not rowids) as they are.
+// Rebuilding them instead costs O(table) for each statement. It reports false
+// when a rebuild is the right tool: nothing moved, the runtime structures are
+// not current, or so much moved that rebuilding is no slower.
+func (t *tableData) moveRowIDs(moves []rowIDMove) bool {
+	if len(moves) == 0 || len(moves) > t.Rows.Len()/4 || t.deferRuntime || t.rowids == nil || t.indexes == nil {
+		return false
+	}
+	if t.rowidsDense {
+		t.undenseRowIDs(t.Rows.Len())
+	}
+	// Give up every old key before taking new ones, so rows can swap. An
+	// entry is only removed if it still names the row that moved.
+	for _, m := range moves {
+		key, holds := encodeInt64Key(m.old), false
+		t.rowids.View(key, func(raw []byte) {
+			pos, ok := decodeIntPosition(raw)
+			holds = ok && pos == m.pos
+		})
+		if holds {
+			t.rowids.Delete(key)
+		}
+	}
+	for _, m := range moves {
+		if t.Rows.Ref(m.pos).RowID == m.new {
+			t.rowids.PutInt64(m.new, m.pos)
+		}
+	}
+	return true
+}
+
 // denseRange returns the positions [lo, hi) holding rowids in [start, end).
 func (t *tableData) denseRange(start, end *int64) (lo, hi int) {
 	n := int64(t.Rows.Len())
@@ -1304,22 +1363,9 @@ func (t *tableData) addIndexPosition(schema *catalog.Table, idx catalog.Index, p
 	// an owned copy, the append-to-existing path just probes with it.
 	var small [64]byte
 	key := appendIndexRuntimeKeyRow(small[:0], idx, schema, t.Rows.At(pos))
-	var prefix [8]byte
 	var suffix [8]byte
-	found := false
-	tr.View(key, func(positions []byte) {
-		if len(positions) < len(prefix) {
-			return
-		}
-		count := binary.LittleEndian.Uint64(positions[:8])
-		if count > uint64((len(positions)-len(prefix))/8) || count == ^uint64(0) {
-			return
-		}
-		binary.LittleEndian.PutUint64(prefix[:], count+1)
-		binary.LittleEndian.PutUint64(suffix[:], uint64(pos))
-		found = true
-	})
-	if found && tr.AppendValue(key, prefix[:], suffix[:]) {
+	binary.LittleEndian.PutUint64(suffix[:], uint64(pos))
+	if tr.AppendValue(key, suffix[:]) {
 		return
 	}
 	owned := make([]byte, len(key))
@@ -1600,15 +1646,14 @@ func decodeIntPosition(data []byte) (int, bool) {
 	return int(binary.LittleEndian.Uint64(data)), true
 }
 
+// A posting list is an 8-byte header followed by 8 bytes a position. The
+// count is the list's length, not the header's: appends share buffers between
+// snapshots (btree.AppendValue), so nothing already written may change.
 func decodeIndexPositions(data []byte) []int {
 	if len(data) < 8 {
 		return nil
 	}
-	count := binary.LittleEndian.Uint64(data[:8])
-	if count > uint64((len(data)-8)/8) {
-		return nil
-	}
-	n := int(count)
+	n := (len(data) - 8) / 8
 	out := make([]int, n)
 	for i := 0; i < n; i++ {
 		out[i] = int(binary.LittleEndian.Uint64(data[8+i*8 : 16+i*8]))
@@ -1620,11 +1665,7 @@ func eachEncodedIndexPosition(data []byte, fn func(int) bool) {
 	if len(data) < 8 {
 		return
 	}
-	count := binary.LittleEndian.Uint64(data[:8])
-	if count > uint64((len(data)-8)/8) {
-		return
-	}
-	n := int(count)
+	n := (len(data) - 8) / 8
 	for i := 0; i < n; i++ {
 		if !fn(int(binary.LittleEndian.Uint64(data[8+i*8 : 16+i*8]))) {
 			return

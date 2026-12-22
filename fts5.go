@@ -698,7 +698,7 @@ func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
 		}
 		terms = expanded
 	}
-	seenRows := make(map[int]struct{}, 1024)
+	seenRows := make(map[int]struct{}) // a size hint cost 36 KB on every one-row MATCH
 	cpos := shadowColPos(tbl, "term", "col", "docid", "poss")
 	for _, term := range terms {
 		termValue := f.tok.QueryToken(term.term)

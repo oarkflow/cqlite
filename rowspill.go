@@ -205,9 +205,16 @@ type rowChunk struct {
 	// vshared[i] means row i's Values map may still be shared with the chunk
 	// this one was copied from; Mut clones it on first write (nil: none shared).
 	vshared []bool
-	sealed  atomic.Bool
-	noSpill atomic.Bool
-	ref     atomic.Bool
+	// mark is how many slots of the row array have ever been written,
+	// shared by every chunk header over that array. It only rises; a store
+	// appends in place only by advancing it from its own length (claimTail).
+	mark *atomic.Int32
+	// borrowed: the row array is another chunk's, so rows below the
+	// store's fork point belong to snapshots.
+	borrowed bool
+	sealed   atomic.Bool
+	noSpill  atomic.Bool
+	ref      atomic.Bool
 }
 
 type chunkData struct{ rows []rowVersion }
@@ -233,6 +240,8 @@ func (c *rowChunk) Weak() func() spill.Evictable {
 func newChunk(owner uint64, rows []rowVersion, mgr *chunkMgr) *rowChunk {
 	c := &rowChunk{owner: owner, n: len(rows), mgr: mgr}
 	c.d.Store(&chunkData{rows: rows})
+	c.mark = new(atomic.Int32)
+	c.mark.Store(int32(len(rows)))
 	if mgr != nil {
 		c.cell = new(atomic.Int64)
 		cell := c.cell

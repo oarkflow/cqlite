@@ -70,7 +70,7 @@ func setupTraditional(b *testing.B) *cqlite.DB {
 	return db
 }
 
-func setupSambandha(b *testing.B) *DB {
+func setupSambandha(b testing.TB) *DB {
 	b.Helper()
 	db, err := Open(":memory:", Options{SyncOff: true})
 	if err != nil {

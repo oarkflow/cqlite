@@ -102,26 +102,48 @@ func TestPutManyOwned(t *testing.T) {
 
 func TestAppendValueGrowsWithoutChangingNeighbors(t *testing.T) {
 	tree := New()
-	tree.PutOwned([]byte("a"), []byte{1, 0, 0, 0, 10})
+	tree.PutOwned([]byte("a"), []byte{10})
 	tree.PutOwned([]byte("b"), []byte{7})
 	for i := byte(11); i < 100; i++ {
-		prefix := []byte{byte(i - 10), 0, 0, 0}
-		if !tree.AppendValue([]byte("a"), prefix, []byte{i}) {
+		if !tree.AppendValue([]byte("a"), []byte{i}) {
 			t.Fatalf("append %d failed", i)
 		}
 	}
 	value, ok := tree.Get([]byte("a"))
-	if !ok || len(value) != 4+90 {
-		t.Fatalf("a value length = %d, found=%v; want %d", len(value), ok, 4+90)
+	if !ok || len(value) != 90 {
+		t.Fatalf("a value length = %d, found=%v; want 90", len(value), ok)
 	}
-	if value[0] != 89 || value[4] != 10 || value[len(value)-1] != 99 {
-		t.Fatalf("a value contents = %v ... %v", value[:5], value[len(value)-1])
+	for i, v := range value {
+		if int(v) != i+10 {
+			t.Fatalf("a value[%d] = %d", i, v)
+		}
 	}
 	if value, ok := tree.Get([]byte("b")); !ok || len(value) != 1 || value[0] != 7 {
 		t.Fatalf("neighbor value changed: %v found=%v", value, ok)
 	}
-	if tree.AppendValue([]byte("missing"), []byte{1}, []byte{2}) {
+	if tree.AppendValue([]byte("missing"), []byte{2}) {
 		t.Fatal("append unexpectedly created a missing key")
+	}
+}
+
+// Forks share a value's buffer; whichever appends first takes the spare
+// capacity and the others copy, so no tree sees another's bytes.
+func TestAppendValueInForks(t *testing.T) {
+	base := New()
+	base.PutOwned([]byte("a"), []byte("0"))
+	base.AppendValue([]byte("a"), []byte("1")) // now has spare capacity
+	left, right := base.Fork(), base.Fork()
+	left.AppendValue([]byte("a"), []byte("L"))
+	right.AppendValue([]byte("a"), []byte("R"))
+	base.AppendValue([]byte("a"), []byte("B"))
+	left.AppendValue([]byte("a"), []byte("l"))
+	for name, c := range map[string]struct {
+		tree *Tree
+		want string
+	}{"base": {base, "01B"}, "left": {left, "01Ll"}, "right": {right, "01R"}} {
+		if got, _ := c.tree.Get([]byte("a")); string(got) != c.want {
+			t.Fatalf("%s = %q, want %q", name, got, c.want)
+		}
 	}
 }
 

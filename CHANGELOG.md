@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixed lost updates under concurrent transactions (since `52616ac`): a
+  store forked before another appended could overwrite that committed row.
+- Changing a primary key updates the rowid index instead of rebuilding
+  every index; column sums are faster; snapshots share index posting
+  lists and allocate their per-table copies together.
+
+- Fixed slowdowns found by comparing with `26d52fd`: Sambandha reverse
+  paths (multi-hop at 100k rows 43µs -> 8µs), a 36 KB allocation on every
+  full-text `MATCH`, and per-row callbacks in join and scalar aggregates.
+
 - Join pipeline accepts single-table `ON` filters, `<>` between tables,
   scalar expressions in the select list and `count(DISTINCT integer)`:
   graph two-hop-by-id 183µs -> 51µs, neighbours-by-id 42µs -> 23µs.

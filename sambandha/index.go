@@ -33,6 +33,52 @@ type index struct {
 	stamp            []int32
 	stampGen         int32
 	slot             []int32 // scratch for columnar GROUP BY: target id -> group index+1; always left zeroed
+	revNames         map[string]*revName
+}
+
+// revName is the reverse index narrowed to one path segment. It is built only
+// once a segment has been walked revNameAfter times without the links
+// changing: walking the raw lists is cheaper for a write-then-read workload,
+// the narrowed map for a read-heavy one.
+type revName struct {
+	uses     int
+	byTarget map[int64][]int64
+	kind     *Kind
+}
+
+const revNameAfter = 32
+
+// reverseBySegment returns the narrowed index for seg, or nil while the
+// caller should walk the raw lists.
+func (d *DB) reverseBySegment(idx *index, seg string) *revName {
+	rn := idx.revNames[seg]
+	if rn == nil {
+		if idx.revNames == nil {
+			idx.revNames = map[string]*revName{}
+		}
+		if len(idx.revNames) >= 64 { // bounded whatever paths are asked for
+			return nil
+		}
+		rn = &revName{}
+		idx.revNames[seg] = rn
+	}
+	if rn.byTarget != nil {
+		return rn
+	}
+	if rn.uses++; rn.uses < revNameAfter {
+		return nil
+	}
+	rn.byTarget = map[int64][]int64{}
+	match := reverseMatcher{seg: seg}
+	for target, revs := range idx.reverse {
+		for _, rev := range revs {
+			if match.match(rev.Kind, rev.Role) {
+				rn.byTarget[target] = append(rn.byTarget[target], rev.From)
+				rn.kind = d.st.Kinds[rev.Kind]
+			}
+		}
+	}
+	return rn
 }
 
 // sprintVal is fmt.Sprint for the scalar types fields actually hold,
@@ -218,6 +264,9 @@ func (d *DB) addNodeToIndex(n *Node) {
 	for fname, v := range n.Fields {
 		key := n.Kind + "." + fname + "\x00" + sprintVal(v)
 		d.idx.field[key] = append(d.idx.field[key], n.ID)
+	}
+	if len(n.Links) > 0 {
+		d.idx.revNames = nil
 	}
 	for role, targets := range n.Links {
 		for _, t := range targets {

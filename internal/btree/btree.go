@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/oarkflow/cqlite/internal/spill"
 )
@@ -128,17 +129,23 @@ func (t *Tree) newLeaf(owner uint64) *node {
 // share every node until one of them writes, and a write copies only the
 // root-to-leaf path it touches. Neither tree observes the other's later writes.
 func (t *Tree) Fork() *Tree {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	f := &Tree{order: t.order, root: t.root, id: treeIDs.Add(1), sp: t.sp}
-	f.claim()
-	t.reid()
+	f := new(Tree)
+	t.ForkInto(f)
 	return f
 }
 
-// own returns n if this tree may modify it, else a private copy. Values are
-// capacity-limited so that appending to a value shared with another tree
-// reallocates instead of writing into it.
+// ForkInto is Fork into a zero Tree the caller allocated, so a snapshot of
+// many trees can allocate them together.
+func (t *Tree) ForkInto(f *Tree) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f.order, f.root, f.id, f.sp = t.order, t.root, treeIDs.Add(1), t.sp
+	f.claim()
+	t.reid()
+}
+
+// own returns n if this tree may modify it, else a private copy. Value
+// buffers stay shared: only AppendValue writes to them, see there.
 func (t *Tree) own(n *node) *node {
 	if n.owner == t.id {
 		return n
@@ -146,11 +153,11 @@ func (t *Tree) own(n *node) *node {
 	c := &node{owner: t.id, leaf: n.leaf}
 	if n.leaf {
 		src := t.leafOf(n)
-		ld := &leafData{keys: make([][]byte, len(src.keys), t.order+2), values: make([][]byte, len(src.values), t.order+2)}
+		// One backing array for both halves.
+		both, c2 := make([][]byte, 2*(t.order+2)), t.order+2
+		ld := &leafData{keys: both[:len(src.keys):c2], values: both[c2 : c2+len(src.values) : 2*c2]}
 		copy(ld.keys, src.keys)
-		for i, v := range src.values {
-			ld.values[i] = v[:len(v):len(v)]
-		}
+		copy(ld.values, src.values)
 		t.setLeaf(c, ld)
 		return c
 	}
@@ -201,39 +208,50 @@ func (t *Tree) PutOwned(key, value []byte) {
 	}
 }
 
-// AppendValue appends suffix to the existing value for key, overwrites its
-// first len(prefix) bytes, and keeps the value's capacity for later appends.
-// It returns false when key is absent or the existing value is shorter than
-// prefix. Prefix and suffix are copied into the retained value buffer.
-func (t *Tree) AppendValue(key, prefix, suffix []byte) bool {
+// AppendValue appends suffix to the existing value for key and keeps spare
+// capacity for later appends. It returns false when key is absent. The suffix
+// is copied. This is the only operation that writes into a value's buffer.
+//
+// Forked trees share value buffers, each through its own slice length. An
+// append writes in place only past every length any of them holds: the
+// buffer's last word records how far it has been written, and an appender
+// takes the next bytes only by advancing that mark from exactly its own
+// length. A second lineage appending to the same buffer finds the mark moved
+// and copies, so a hot key costs O(1) an append instead of a copy per fork.
+func (t *Tree) AppendValue(key, suffix []byte) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	probe := t.leafOf(t.findLeaf(key))
-	if p, ok := searchKeys(probe.keys, key); !ok || len(prefix) > len(probe.values[p]) {
+	if _, ok := searchKeys(probe.keys, key); !ok {
 		return false
 	}
 	leaf := t.ownPath(key)
 	ld := t.leafOf(leaf)
 	pos, _ := searchKeys(ld.keys, key)
-	value := ld.values[pos]
-	newLen := len(value) + len(suffix)
-	if cap(value) < newLen {
-		newCap := cap(value) * 2
-		if newCap < newLen {
-			newCap = newLen
-		}
-		grown := make([]byte, len(value), newCap)
-		copy(grown, value)
-		value = grown[:newLen]
-	} else {
-		value = value[:newLen]
-	}
-	copy(value[:len(prefix)], prefix)
-	copy(value[newLen-len(suffix):], suffix)
+	ld.values[pos] = appendShared(ld.values[pos], suffix)
 	t.grew(leaf, len(suffix))
 	t.markDirty(leaf)
-	ld.values[pos] = value
 	return true
+}
+
+// appendMarkTag distinguishes a buffer's high-water mark from stray bytes.
+const appendMarkTag = uint64(0xA11D) << 48
+
+func appendShared(value, suffix []byte) []byte {
+	newLen := len(value) + len(suffix)
+	if c := cap(value); c%8 == 0 && c >= newLen+8 {
+		full := value[:c]
+		if mark := (*uint64)(unsafe.Pointer(&full[c-8])); uintptr(unsafe.Pointer(mark))%8 == 0 &&
+			atomic.CompareAndSwapUint64(mark, appendMarkTag|uint64(len(value)), appendMarkTag|uint64(newLen)) {
+			copy(full[len(value):], suffix)
+			return full[:newLen]
+		}
+	}
+	grown := make([]byte, (newLen*2+15)&^7)
+	copy(grown, value)
+	copy(grown[len(value):], suffix)
+	*(*uint64)(unsafe.Pointer(&grown[len(grown)-8])) = appendMarkTag | uint64(newLen)
+	return grown[:newLen]
 }
 
 // PutInt64 inserts an ordered signed integer key and integer value without

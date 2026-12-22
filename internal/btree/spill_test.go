@@ -120,7 +120,7 @@ func TestSpilledLeavesMatchModel(t *testing.T) {
 					delete(models[j], string(k))
 				case 4:
 					if old, ok := models[j][string(k)]; ok {
-						if trees[j].AppendValue(k, nil, []byte("+")) {
+						if trees[j].AppendValue(k, []byte("+")) {
 							models[j][string(k)] = old + "+"
 						}
 					}

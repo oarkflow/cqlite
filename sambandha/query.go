@@ -57,8 +57,9 @@ func (d *DB) step(n *Node, seg string) []any {
 	// reverse paths via sorted adjacency index
 	idx := d.indexLocked()
 	var out []any
+	match := reverseMatcher{seg: seg}
 	for _, rev := range idx.reverse[n.ID] {
-		if !reverseNameMatches(seg, rev.Kind, rev.Role) {
+		if !match.match(rev.Kind, rev.Role) {
 			continue
 		}
 		if other := d.st.Nodes[rev.From]; other != nil && !other.Deleted {
@@ -80,6 +81,31 @@ func isASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+// reverseMatcher remembers the answers for one segment: an adjacency list
+// repeats very few (kind, role) pairs, and matching each entry afresh made a
+// reverse step several times slower.
+type reverseMatcher struct {
+	seg  string
+	seen [2]struct {
+		kind, role string
+		set, ok    bool
+	}
+	next int
+}
+
+func (m *reverseMatcher) match(kind, role string) bool {
+	for i := range m.seen {
+		if e := &m.seen[i]; e.set && e.role == role && e.kind == kind {
+			return e.ok
+		}
+	}
+	ok := reverseNameMatches(m.seg, kind, role)
+	e := &m.seen[m.next]
+	e.kind, e.role, e.set, e.ok = kind, role, true, ok
+	m.next ^= 1
+	return ok
 }
 
 func reverseNameMatches(seg, kind, role string) bool {

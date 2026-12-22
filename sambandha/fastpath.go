@@ -477,23 +477,32 @@ func (d *DB) traverseDistinct(roots []*Node, rootKind *Kind, parts []string) ([]
 			}
 			curKind = nk
 		} else {
-			// Reverse path: scan the adjacency list of each current node
-			// directly. Building a name-keyed copy of the whole reverse
-			// index for one segment cost O(all edges) allocations on the
-			// first such query; the per-node lists are already sorted.
+			// Reverse path: see revName for when a per-segment map is used.
 			var nextKind *Kind
-			for _, id := range current {
-				for _, rev := range idx.reverse[id] {
-					if !reverseNameMatches(seg, rev.Kind, rev.Role) {
-						continue
+			visit := func(from int64) {
+				if from < int64(len(idx.stamp)) && idx.stamp[from] != gen {
+					idx.stamp[from] = gen
+					next = append(next, from)
+				}
+			}
+			if rn := d.reverseBySegment(idx, seg); rn != nil {
+				nextKind = rn.kind
+				for _, id := range current {
+					for _, from := range rn.byTarget[id] {
+						visit(from)
 					}
-					if nextKind == nil {
-						nextKind = d.st.Kinds[rev.Kind]
-					}
-					from := rev.From
-					if from < int64(len(idx.stamp)) && idx.stamp[from] != gen {
-						idx.stamp[from] = gen
-						next = append(next, from)
+				}
+			} else {
+				match := reverseMatcher{seg: seg}
+				for _, id := range current {
+					for _, rev := range idx.reverse[id] {
+						if !match.match(rev.Kind, rev.Role) {
+							continue
+						}
+						if nextKind == nil {
+							nextKind = d.st.Kinds[rev.Kind]
+						}
+						visit(rev.From)
 					}
 				}
 			}

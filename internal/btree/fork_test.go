@@ -83,7 +83,7 @@ func TestForkIsolation(t *testing.T) {
 				case 3:
 					if old, ok := models[j][string(k)]; ok && len(old) >= 1 {
 						suffix := []byte("+x")
-						if trees[j].AppendValue(k, nil, suffix) {
+						if trees[j].AppendValue(k, suffix) {
 							models[j][string(k)] = old + "+x"
 						}
 					}
