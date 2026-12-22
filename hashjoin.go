@@ -99,7 +99,36 @@ func hashKeyOf(v any) (key string, class byte, ok bool) {
 
 type joinIndex struct {
 	pairs   []equiPair
-	buckets map[string][]int // right row positions by composite key, in order
+	buckets map[string][]int   // composite keys: right row positions, in order
+	single  map[joinKey1][]int // one pair: keyed without building a string
+}
+
+// joinKey1 is hashKeyOf as a comparable value, so a single-column join key
+// costs no allocation per row.
+type joinKey1 struct {
+	kind byte
+	i    int64
+	s    string
+}
+
+func key1Of(v any) (joinKey1, bool) {
+	switch x := v.(type) {
+	case int64:
+		return joinKey1{kind: 'i', i: x}, true
+	case int:
+		return joinKey1{kind: 'i', i: int64(x)}, true
+	case float64:
+		if x == math.Trunc(x) && math.Abs(x) < 9e18 {
+			return joinKey1{kind: 'i', i: int64(x)}, true
+		}
+		if x != x {
+			return joinKey1{kind: 'N'}, true // every NaN shares a bucket, as "NaN" did
+		}
+		return joinKey1{kind: 'f', i: int64(math.Float64bits(x))}, true
+	case string:
+		return joinKey1{kind: 's', s: x}, true
+	}
+	return joinKey1{}, false
 }
 
 // buildJoinIndexNamed is buildJoinIndex for pairs given only by key names (the
@@ -133,9 +162,13 @@ func buildJoinIndex(tables []*catalog.Table, pairs []equiPair, lr, rr []rowConte
 				if v == nil {
 					continue
 				}
-				_, c, ok := hashKeyOf(v)
+				k, ok := key1Of(v)
 				if !ok {
 					return false
+				}
+				c := byte('n')
+				if k.kind == 's' {
+					c = 's'
 				}
 				if classes[i] == 0 {
 					classes[i] = c
@@ -149,6 +182,15 @@ func buildJoinIndex(tables []*catalog.Table, pairs []equiPair, lr, rr []rowConte
 	if !check(rr, func(p equiPair) string { return p.right }) || !check(lr, func(p equiPair) string { return p.left }) {
 		return nil
 	}
+	if len(pairs) == 1 {
+		idx := &joinIndex{pairs: pairs, single: make(map[joinKey1][]int, len(rr))}
+		for i, r := range rr {
+			if k, ok := key1Of(r.Values[pairs[0].right]); ok {
+				idx.single[k] = append(idx.single[k], i)
+			}
+		}
+		return idx
+	}
 	idx := &joinIndex{pairs: pairs, buckets: make(map[string][]int, len(rr))}
 	for i, r := range rr {
 		if k, ok := idx.key(r, false); ok {
@@ -161,15 +203,6 @@ func buildJoinIndex(tables []*catalog.Table, pairs []equiPair, lr, rr []rowConte
 // key builds the composite key of a row; ok is false when any part is NULL
 // (NULL never equals anything).
 func (j *joinIndex) key(r rowContext, left bool) (string, bool) {
-	if len(j.pairs) == 1 {
-		p := j.pairs[0]
-		name := p.right
-		if left {
-			name = p.left
-		}
-		k, _, ok := hashKeyOf(r.Values[name])
-		return k, ok
-	}
 	var b []byte
 	for _, p := range j.pairs {
 		name := p.right
@@ -188,6 +221,13 @@ func (j *joinIndex) key(r rowContext, left bool) (string, bool) {
 
 // candidates lists, in order, the right positions that can match a left row.
 func (j *joinIndex) candidates(l rowContext) []int {
+	if j.single != nil {
+		k, ok := key1Of(l.Values[j.pairs[0].left])
+		if !ok {
+			return nil
+		}
+		return j.single[k]
+	}
 	k, ok := j.key(l, true)
 	if !ok {
 		return nil

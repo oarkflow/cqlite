@@ -294,6 +294,13 @@ func Open(path string, opts Options) (*DB, error) {
 
 // recordPayload is the exact byte string a record's CRC and hash cover.
 func recordPayload(stmt string, dlt *delta) []byte {
+	if b, ok := appendRecordPayload(make([]byte, 0, 256+len(stmt)), stmt, dlt); ok {
+		return b
+	}
+	return marshalRecordPayload(stmt, dlt)
+}
+
+func marshalRecordPayload(stmt string, dlt *delta) []byte {
 	b, _ := json.Marshal(struct {
 		Stmt  string `json:"stmt"`
 		Delta *delta `json:"delta"`

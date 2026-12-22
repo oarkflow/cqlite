@@ -85,7 +85,7 @@ Other SQLite comparisons:
 | SQLiteTraditionalMultiHopJoin | 61.3 µs | 504 B | 16 |  |
 | SambandhaMultiHopVsSQLite | 2.6 µs | 3.5 KiB | 47 |  |
 | SQLiteTraditionalInsertRelationship | 195 µs | 775 B | 24 |  |
-| SambandhaInsertRelationshipVsSQLite | 7.4 µs | 5.4 KiB | 91 |  |
+| SambandhaInsertRelationshipVsSQLite | 5.4 µs | 4.9 KiB | 60 |  |
 
 Reading it:
 
@@ -224,7 +224,7 @@ A prescriptions dataset (200 doctors, rows/5 patients, 50 drugs, 10 hospitals) a
 | sum all | 681 µs | 364 µs | 18.4 µs | 1.9× faster |
 | having | 486 µs | 300 µs | 203 µs | 1.6× faster |
 | multi hop | 33.9 µs | 94.0 µs | 2.7 µs | 2.8× slower |
-| insert one | 8.3 µs | 10.3 µs | 10.2 µs | 1.2× slower |
+| insert one | 8.3 µs | 10.3 µs | 7.9 µs | 1.2× slower |
 
 **100,000 rows**
 
@@ -237,7 +237,7 @@ A prescriptions dataset (200 doctors, rows/5 patients, 50 drugs, 10 hospitals) a
 | sum all | 5.93 ms | 3.59 ms | 150 µs | 1.7× faster |
 | having | 15.52 ms | 2.88 ms | 944 µs | 5.4× faster |
 | multi hop | 339 µs | 851 µs | 8.2 µs | 2.5× slower |
-| insert one | 9.7 µs | 12.3 µs | 11.1 µs | 1.3× slower |
+| insert one | 9.7 µs | 12.3 µs | 8.4 µs | 1.3× slower |
 
 Memory per operation at 100,000 rows:
 
@@ -250,7 +250,7 @@ Memory per operation at 100,000 rows:
 | sum all | 1.0 KiB | 2.4 KiB | 3.7 KiB |
 | having | 39.8 KiB | 2.0 MiB | 2.0 MiB |
 | multi hop | 1.0 KiB | 555.7 KiB | 19.4 KiB |
-| insert one | 503 B | 2.7 KiB | 8.0 KiB |
+| insert one | 503 B | 2.7 KiB | 7.3 KiB |
 
 ## Sambandha
 
@@ -491,11 +491,11 @@ Four in-process shards against one database holding the same rows (4,000 custome
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
 |---|---:|---:|---:|:---|
-| neighbours-by-id | 57.9 µs | 44.6 KiB | 633 |  |
-| two-hop-by-id | 336 µs | 296.5 KiB | 5,371 |  |
-| reach-1..3 | 36.56 ms | 18.5 MiB | 622,022 |  |
-| filter-count | 131 ms | 102.2 MiB | 1,877,711 |  |
-| shortest-path | 12.45 ms | 8.6 MiB | 112,142 |  |
+| neighbours-by-id | 23.3 µs | 16.1 KiB | 244 |  |
+| two-hop-by-id | 50.6 µs | 36.7 KiB | 450 |  |
+| reach-1..3 | 1.60 ms | 1.4 MiB | 15,141 |  |
+| filter-count | 2.16 ms | 133.4 KiB | 36 |  |
+| shortest-path | 12.61 ms | 4.6 MiB | 49,074 |  |
 
 ### LSM store (`lsm`)
 
@@ -550,6 +550,10 @@ current; this section is what is left.
 | Autocommit statement losing an optimistic conflict | `ErrConflict` to the caller (lost `CREATE TABLE`, failed `INSERT`) | re-run on fresh state; starved statements take the write gate |
 | Row-store diff when stores share no lineage, or with staged rows | copied the table into slices, map of row copies | reads rows in place, map of 8-byte positions |
 | `insert one` at 100k rows | 41 allocs, 2.7 KB | 28 allocs, 1.8 KB (index keys built without intermediate strings) |
+| Graph `neighbours-by-id` | 42 µs, 429 allocs | 23 µs, 244 allocs (join pipeline now takes `ON` filters and computed columns) |
+| Graph `two-hop-by-id` | 183 µs, 129 KB, 1,841 allocs | 51 µs, 38 KB, 450 allocs (also `<>` between tables and `count(DISTINCT)`) |
+| Graph `reach-1..3` | 20,636 allocs | 15,141 allocs (single-column hash-join keys are no longer strings) |
+| `SambandhaInsertRelationship` | 6.3 µs, 79 allocs | 5.1 µs, 63 allocs (fact-log record encoded without reflection, same bytes) |
 
 Found and fixed while regenerating this file (measured against the previous commit on the same machine): updates on tables with
 triggers rebuilt the table's runtime structures on every statement (`TemporalUpdateWithHistory` 1.47 ms → 156 µs,
@@ -562,8 +566,8 @@ the previous commit was 282 µs), and a chunk copy cloned every row's value map 
    drives, the others are reached by index probe or a hash built once, columns are read from positional row values, and
    the result folds into the streaming aggregate, so nothing is allocated per joined row. At 100k rows `group where` is
    2.4 ms (SQLite 1.6 ms), `multi hop` 0.85 ms (0.34 ms), `path lookup` 0.20 ms (0.38 ms). Joins the pipeline declines
-   (outer joins, USING/NATURAL, expression arguments to aggregates, subqueries, views, non-binary collations, ORDER BY on
-   a non-aggregate list) still build one `map[string]any` per row and run in the order written.
+   (outer joins, USING/NATURAL, expression arguments to aggregates, subqueries, views, recursive CTEs, non-binary
+   collations, ORDER BY on a non-aggregate list) still build one `map[string]any` per row and run in the order written.
 2. **Insert cost and allocation volume.** `insert one` is 1.3× slower than SQLite at 100k rows (10.3–12.3 µs against
    8.3–9.7 µs) and allocates 28 times against 12; bulk insert in a transaction is 1.1× slower, 100 KB payloads 1.7×, and every
    operation allocates 3–9× more than SQLite. What is left is the `[]any` row model and, per autocommit, a stat of the
@@ -583,6 +587,10 @@ the previous commit was 282 µs), and a chunk copy cloned every row's value map 
    on fresh state, and after three losses it holds the write gate from begin to commit so a stream of short writers cannot
    starve it (`TestAutocommitRetriesConflicts`). Explicit transactions still return `ErrConflict`, because the caller has
    read the snapshot.
+6. **Costs that come from the API shape or the design.** A live map snapshot is 2 allocations per row and Sambandha
+   aggregates and path queries allocate per result row, because both return `map[string]any` (the typed live snapshot
+   is 85 allocations for 10k rows). `TinyQuery` is 11 allocations: result values plus the per-statement check for
+   another process's checkpoint. Graph `reach` is still the recursive CTE, which builds row maps at every step.
 
 ## Allocation pass — 2026-12-22 (shared VM, Go 1.25.5)
 

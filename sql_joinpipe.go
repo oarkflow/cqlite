@@ -27,9 +27,9 @@ import (
 //
 // It declines (and the general path runs) for anything it cannot reproduce
 // exactly: outer joins, USING/NATURAL, non-equality ON terms, a WHERE term that
-// is not a per-table condition, subqueries, CTEs, views, virtual tables,
-// expression arguments to aggregates, non-binary collations, or key values it
-// cannot hash safely.
+// is not a per-table condition or a column <> column, subqueries, CTEs, views,
+// virtual tables, expression arguments to aggregates, non-binary collations, or
+// key values it cannot hash safely.
 
 // joinPipelineHits counts statements the pipeline answered (tests check it ran).
 var joinPipelineHits atomic.Int64
@@ -60,6 +60,7 @@ type pipeStep struct {
 	leaf  int
 	edge  pipeEdge // edge.a is on an already bound leaf, edge.b on this leaf
 	extra []pipeEdge
+	neq   []pipeEdge // <> conditions whose tables are all bound at this step
 	probe bool
 	ints  map[int64][]int
 	flts  map[float64][]int
@@ -72,6 +73,8 @@ type joinPipe struct {
 	st     *ast.SelectStmt
 	leaves []pipeLeaf
 	edges  []pipeEdge
+	neqs   []pipeEdge
+	onCond []ast.Expr // ON terms that must turn into per-table filters
 	steps  []pipeStep
 	driver int
 	tuple  []rowVersion
@@ -82,10 +85,16 @@ type joinPipe struct {
 	groups []pipeCol
 	args   []pipeCol // per aggregate call; leaf -1 for COUNT(*)
 	outs   []pipeCol // plain projection
-	keybuf []byte
-	seen   map[string]struct{}
-	flat   []any // plain projection output, row-major
-	vals   []any
+	// Computed projection (scalar expressions over columns): evaluated
+	// against one reused row map.
+	computed bool
+	scratch  map[string]any
+	eb       binder
+	distinct []map[string]struct{} // per aggregate call: seen (group, value)
+	keybuf   []byte
+	seen     map[string]struct{}
+	flat     []any // plain projection output, row-major
+	vals     []any
 }
 
 func cellOf(l *pipeLeaf, r rowVersion, c pipeCol) any {
@@ -186,7 +195,7 @@ func execJoinPipeline(s *persistedState, st *ast.SelectStmt, args []any) (rows *
 	prevCols := s.leafColumns
 	s.leafColumns = selectedLeafColumns(s, st)
 	defer func() { s.leafColumns = prevCols }()
-	computeLeafFilters(s, st.From, st.Where, args)
+	computeLeafFilters(s, st.From, p.filterExpr(), args, p.onCond...)
 	defer func() { s.leafKeep = nil }()
 	if !s.leafCovered {
 		return nil, false, nil
@@ -279,31 +288,110 @@ func (p *joinPipe) collectEdges(ref ast.TableRef) bool {
 			return false
 		}
 		for _, c := range splitConjuncts(r.On) {
-			eq, ok := c.(*ast.BinaryExpr)
-			if !ok || eq.Op != lexer.EQ {
-				return false
+			if e, op, ok := p.columnPair(c); ok {
+				if op == lexer.EQ {
+					p.edges = append(p.edges, e)
+				} else {
+					p.neqs = append(p.neqs, e)
+				}
+				continue
 			}
-			a, aok := p.resolveCol(eq.Left)
-			b, bok := p.resolveCol(eq.Right)
-			if !aok || !bok || a.leaf == b.leaf {
-				return false
-			}
-			ta, tb := p.leaves[a.leaf].table, p.leaves[b.leaf].table
-			ca, _, _ := ta.Column(a.name)
-			cb, _, _ := tb.Column(b.name)
-			if ca.Type != cb.Type || columnCollation(ta, a.name) != "BINARY" || columnCollation(tb, b.name) != "BINARY" {
-				return false
-			}
-			switch ca.Type {
-			case catalog.Integer, catalog.Text, catalog.Real, catalog.Numeric:
-			default:
-				return false
-			}
-			p.edges = append(p.edges, pipeEdge{a: a, b: b})
+			// Anything else must become a per-table filter, or the
+			// pipeline declines (s.leafCovered).
+			p.onCond = append(p.onCond, c)
 		}
 		return true
 	}
 	return false
+}
+
+// columnPair recognises "a.x = b.y" and "a.x <> b.y" between two different
+// tables whose columns have the same hashable type and BINARY collation.
+func (p *joinPipe) columnPair(c ast.Expr) (pipeEdge, lexer.TokenType, bool) {
+	x, ok := c.(*ast.BinaryExpr)
+	if !ok || (x.Op != lexer.EQ && x.Op != lexer.NEQ) {
+		return pipeEdge{}, 0, false
+	}
+	a, aok := p.resolveCol(x.Left)
+	b, bok := p.resolveCol(x.Right)
+	if !aok || !bok || a.leaf == b.leaf {
+		return pipeEdge{}, 0, false
+	}
+	ta, tb := p.leaves[a.leaf].table, p.leaves[b.leaf].table
+	ca, _, _ := ta.Column(a.name)
+	cb, _, _ := tb.Column(b.name)
+	if ca.Type != cb.Type || columnCollation(ta, a.name) != "BINARY" || columnCollation(tb, b.name) != "BINARY" {
+		return pipeEdge{}, 0, false
+	}
+	switch ca.Type {
+	case catalog.Integer, catalog.Text, catalog.Real, catalog.Numeric:
+	default:
+		return pipeEdge{}, 0, false
+	}
+	return pipeEdge{a: a, b: b}, x.Op, true
+}
+
+// filterExpr is the WHERE terms that must become per-table filters: all but the
+// column <> column ones, which are checked on the tuple.
+func (p *joinPipe) filterExpr() ast.Expr {
+	if p.st.Where == nil {
+		return nil
+	}
+	moved := false
+	var rest []ast.Expr
+	for _, c := range splitConjuncts(p.st.Where) {
+		if e, op, ok := p.columnPair(c); ok && op == lexer.NEQ {
+			p.neqs = append(p.neqs, e)
+			moved = true
+			continue
+		}
+		rest = append(rest, c)
+	}
+	if !moved {
+		return p.st.Where
+	}
+	var out ast.Expr
+	for _, t := range rest {
+		if out == nil {
+			out = t
+		} else {
+			out = &ast.BinaryExpr{Left: out, Op: lexer.AND, Right: t}
+		}
+	}
+	return out
+}
+
+// computable reports whether e is a scalar expression the pipeline can
+// evaluate per tuple: columns that resolve to one table, constants, operators
+// and a few pure functions.
+func (p *joinPipe) computable(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.Ident, *ast.QualifiedIdent:
+		_, ok := p.resolveCol(x)
+		return ok
+	case *ast.NullLit, *ast.Param:
+		return true
+	case *ast.BinaryExpr:
+		return p.computable(x.Left) && p.computable(x.Right)
+	case *ast.UnaryExpr:
+		return p.computable(x.Expr)
+	case *ast.FuncCall:
+		if x.Name == nil || x.Distinct || x.Star || x.Filter != nil || x.Over != nil {
+			return false
+		}
+		switch funcCallName(x) {
+		case "json_extract", "upper", "lower", "length", "coalesce", "ifnull", "abs", "substr", "round", "typeof":
+		default:
+			return false
+		}
+		for _, a := range x.Args {
+			if !p.computable(a) {
+				return false
+			}
+		}
+		return true
+	}
+	return isConstantExpr(e)
 }
 
 // compileOutputs resolves the select list, GROUP BY and aggregate arguments to
@@ -320,9 +408,18 @@ func (p *joinPipe) compileOutputs(aggregated bool, args []any) bool {
 		for _, e := range p.exprs {
 			c, ok := p.resolveCol(e)
 			if !ok {
-				return false
+				p.computed = true
+				break
 			}
 			p.outs = append(p.outs, c)
+		}
+		if p.computed {
+			for _, e := range p.exprs {
+				if !p.computable(e) {
+					return false
+				}
+			}
+			p.outs, p.scratch, p.eb = nil, map[string]any{}, binder{args: args}
 		}
 		p.seen = map[string]struct{}{}
 		return true
@@ -346,6 +443,9 @@ func (p *joinPipe) compileOutputs(aggregated bool, args []any) bool {
 	}
 	agg := newAggState(p.s, st, p.cols, p.exprs, nil, args)
 	if agg == nil {
+		agg = p.distinctCountState(args)
+	}
+	if agg == nil {
 		return false
 	}
 	for _, call := range agg.calls {
@@ -361,6 +461,63 @@ func (p *joinPipe) compileOutputs(aggregated bool, args []any) bool {
 	}
 	p.agg = agg
 	return true
+}
+
+// distinctCountState accepts count(DISTINCT integer column), which the general
+// streaming aggregate declines; the pipeline tracks the seen values itself.
+func (p *joinPipe) distinctCountState(args []any) *aggState {
+	if p.st.Having != nil || len(p.st.OrderBy) > 0 {
+		return nil
+	}
+	var calls []*ast.FuncCall
+	var restore []*ast.FuncCall
+	for _, e := range p.exprs {
+		for _, c := range collectAggregateCalls(e) {
+			if c.Distinct {
+				if funcCallName(c) != "count" || c.Filter != nil || len(c.OrderBy) > 0 || len(c.Args) != 1 {
+					return nil
+				}
+				col, ok := p.resolveCol(c.Args[0])
+				if !ok {
+					return nil
+				}
+				if info, _, _ := p.leaves[col.leaf].table.Column(col.name); info.Type != catalog.Integer {
+					return nil
+				}
+				restore = append(restore, c)
+			}
+			calls = append(calls, c)
+		}
+	}
+	if len(restore) == 0 {
+		return nil
+	}
+	// Check every call is otherwise streamable, on copies so the shared AST
+	// is never written.
+	for _, c := range calls {
+		plain := *c
+		plain.Distinct = false
+		if !streamableCall(&plain) {
+			return nil
+		}
+	}
+	a := &aggState{s: p.s, st: p.st, cols: p.cols, exprs: p.exprs, args: args,
+		index: make(map[*ast.FuncCall]int, len(calls)), groups: map[string]*streamGroup{},
+		wb: new(binder), gb: new(binder), fb: new(binder)}
+	p.distinct = nil
+	for _, c := range calls {
+		if _, dup := a.index[c]; dup {
+			continue
+		}
+		a.index[c] = len(a.calls)
+		a.calls = append(a.calls, c)
+		var seen map[string]struct{}
+		if c.Distinct {
+			seen = map[string]struct{}{}
+		}
+		p.distinct = append(p.distinct, seen)
+	}
+	return a
 }
 
 func (p *joinPipe) indexable(leaf int, c pipeCol) bool {
@@ -423,6 +580,11 @@ func (p *joinPipe) plan() bool {
 		step := pipeStep{leaf: best, edge: e, probe: bestProbe}
 		used[bestEdge] = true
 		bound[best] = true
+		for _, q := range p.neqs {
+			if (q.a.leaf == best && bound[q.b.leaf]) || (q.b.leaf == best && bound[q.a.leaf]) {
+				step.neq = append(step.neq, q)
+			}
+		}
 		for ei, o := range p.edges {
 			if used[ei] {
 				continue
@@ -642,6 +804,22 @@ func (p *joinPipe) walk(i int, emit func() error) error {
 				break
 			}
 		}
+		for _, e := range st.neq {
+			if !ok {
+				break
+			}
+			a := cellOf(&p.leaves[e.a.leaf], p.tuple[e.a.leaf], e.a)
+			b := cellOf(&p.leaves[e.b.leaf], p.tuple[e.b.leaf], e.b)
+			if a == nil || b == nil {
+				ok = false
+				break
+			}
+			eq, err := pipeEqual(a, b)
+			if err != nil {
+				return err
+			}
+			ok = !eq
+		}
 		if !ok {
 			continue
 		}
@@ -685,8 +863,51 @@ func (p *joinPipe) emitAgg() error {
 			g.accs[i].n++
 			continue
 		}
-		if err := foldValue(&g.accs[i], name, cellOf(&p.leaves[ac.leaf], p.tuple[ac.leaf], ac)); err != nil {
+		v := cellOf(&p.leaves[ac.leaf], p.tuple[ac.leaf], ac)
+		if p.distinct != nil && p.distinct[i] != nil {
+			if v == nil {
+				continue
+			}
+			// keybuf holds the group key; extend it with the value.
+			n := len(p.keybuf)
+			p.keybuf = appendGroupKey(p.keybuf, v)
+			if _, dup := p.distinct[i][string(p.keybuf)]; !dup {
+				p.distinct[i][string(p.keybuf)] = struct{}{}
+				g.accs[i].n++
+			}
+			p.keybuf = p.keybuf[:n]
+			continue
+		}
+		if err := foldValue(&g.accs[i], name, v); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// emitComputed is emitRow for scalar expression outputs.
+func (p *joinPipe) emitComputed() error {
+	for i := range p.leaves {
+		l := &p.leaves[i]
+		fillRowContext(p.scratch, l.refName, l.ref, l.table, p.tuple[i], p.s.leafColumns[l.ref])
+	}
+	start := len(p.flat)
+	for _, e := range p.exprs {
+		v, err := evalExpr(e, p.scratch, &p.eb)
+		if err != nil {
+			return err
+		}
+		p.flat = append(p.flat, v)
+	}
+	if p.st.Distinct {
+		p.keybuf = p.keybuf[:0]
+		for _, v := range p.flat[start:] {
+			p.keybuf = appendGroupKey(p.keybuf, v)
+		}
+		if _, dup := p.seen[string(p.keybuf)]; dup {
+			p.flat = p.flat[:start]
+		} else {
+			p.seen[string(p.keybuf)] = struct{}{}
 		}
 	}
 	return nil
@@ -712,6 +933,9 @@ func (p *joinPipe) emitRow() error {
 func (p *joinPipe) run(args []any) (out [][]any, flat []any, cols []string, err error) {
 	p.tuple = make([]rowVersion, len(p.leaves))
 	emit := p.emitRow
+	if p.computed {
+		emit = p.emitComputed
+	}
 	if p.agg != nil {
 		emit = p.emitAgg
 	}

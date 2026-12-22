@@ -64,6 +64,14 @@ func TestJoinPipelineMatchesGeneralPath(t *testing.T) {
 		`SELECT r.pt, COUNT(*) FROM rx r JOIN rx r2 ON r2.pt = r.pt AND r2.dg_id = r.dg_id GROUP BY r.pt`,
 		`SELECT d.grp, SUM(r.dose) + 1, MAX(r.note) FROM rx r JOIN dr d ON d.id = r.dr_id GROUP BY d.grp ORDER BY d.grp DESC LIMIT 3`,
 		`SELECT d.name, r.note, COUNT(*) FROM rx r JOIN dr d ON d.id = r.dr_id WHERE r.note = 'n2' GROUP BY d.name, r.note`,
+		// ON filters, <> residuals, computed columns and count(DISTINCT).
+		`SELECT upper(d.name), r.dose * 2 + 1, coalesce(r.note, 'x') FROM rx r JOIN dr d ON d.id = r.dr_id AND d.grp IN (1, 2) WHERE r.dose > 20`,
+		`SELECT DISTINCT lower(d.name), r.dose + 1 FROM rx r JOIN dr d ON d.id = r.dr_id AND r.pt = 3`,
+		`SELECT json_extract('{"a":{"b":1}}', '$.a') , r.id FROM rx r JOIN dr d ON d.id = r.dr_id AND d.name = 'dr3'`,
+		`SELECT count(DISTINCT r2.id) FROM rx r JOIN dr d ON d.id = r.dr_id JOIN rx r2 ON r2.pt = r.pt WHERE r.id <> r2.id AND d.name = 'dr5'`,
+		`SELECT d.grp, count(DISTINCT r.pt), count(DISTINCT r.hs_id), count(*) FROM rx r JOIN dr d ON d.id = r.dr_id GROUP BY d.grp`,
+		`SELECT count(DISTINCT r.pt) FROM rx r JOIN dr d ON d.id = r.dr_id AND d.name = 'nobody' WHERE r.id <> d.id`,
+		`SELECT r.id, r2.id FROM rx r JOIN rx r2 ON r2.pt = r.pt AND r2.dg_id <> r.dg_id WHERE r.id = 5`,
 	}
 	run := func(q string) []string {
 		rows, err := d.Query(ctx, q)
@@ -93,7 +101,7 @@ func TestJoinPipelineMatchesGeneralPath(t *testing.T) {
 		if fmt.Sprint(fast) != fmt.Sprint(slow) {
 			t.Errorf("%s\n pipeline: %v\n general:  %v", q, fast, slow)
 		}
-		if len(fast) == 0 && q != queries[4] {
+		if len(fast) == 0 && q != queries[4] && q != queries[17] {
 			t.Logf("empty result: %s", q)
 		}
 	}

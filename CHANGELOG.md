@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Join pipeline accepts single-table `ON` filters, `<>` between tables,
+  scalar expressions in the select list and `count(DISTINCT integer)`:
+  graph two-hop-by-id 183µs -> 51µs, neighbours-by-id 42µs -> 23µs.
+- Single-column hash joins key on the value, not a formatted string.
+- Sambandha encodes the common fact-log record without reflection,
+  byte-identical to `json.Marshal`: insert 79 -> 63 allocs.
+
 ## 2.8.0 — remaining-floors pass (lower allocations everywhere)
 
 - Core planner: `WHERE pk IN (...)` probes the PK index directly

@@ -80,10 +80,13 @@ func collectLeaves(refs []ast.TableRef, out *[]joinLeaf, s *persistedState, opaq
 }
 
 // computeLeafFilters installs per-table filters derived from where.
-func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, args []any) {
+// after holds further conjuncts (ON terms) that filter their table but must not
+// seed the propagation below: they are usually unselective, and treating one as
+// the reason to collect another table's join keys scans the whole table.
+func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, args []any, after ...ast.Expr) {
 	s.leafKeep = nil
-	s.leafCovered = where == nil
-	if where == nil || len(s.outerRows) > 0 {
+	s.leafCovered = where == nil && len(after) == 0
+	if (where == nil && len(after) == 0) || len(s.outerRows) > 0 {
 		return
 	}
 	var leaves []joinLeaf
@@ -143,11 +146,11 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 	conds := make([][]leafCond, len(leaves))
 	handled := 0 // conjuncts turned into leaf conditions
 	flip := map[lexer.TokenType]lexer.TokenType{lexer.EQ: lexer.EQ, lexer.LT: lexer.GT, lexer.LTE: lexer.GTE, lexer.GT: lexer.LT, lexer.GTE: lexer.LTE}
-	for _, c := range splitConjuncts(where) {
+	add := func(c ast.Expr) {
 		switch x := c.(type) {
 		case *ast.BinaryExpr:
 			if _, ok := flip[x.Op]; !ok {
-				continue
+				return
 			}
 			if i, col, ok := resolve(x.Left); ok {
 				if v, ok := constant(x.Right); ok {
@@ -162,11 +165,11 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 			}
 		case *ast.InExpr:
 			if x.Not || x.Subq != nil || len(x.List) == 0 {
-				continue
+				return
 			}
 			i, col, ok := resolve(x.Expr)
 			if !ok {
-				continue
+				return
 			}
 			var vals []any
 			all := true
@@ -184,11 +187,11 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 			}
 		case *ast.BetweenExpr:
 			if x.Not {
-				continue
+				return
 			}
 			i, col, ok := resolve(x.Expr)
 			if !ok {
-				continue
+				return
 			}
 			lo, ok1 := constant(x.Lo)
 			hi, ok2 := constant(x.Hi)
@@ -198,7 +201,13 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 			}
 		}
 	}
-	s.leafCovered = handled == len(splitConjuncts(where))
+	var whereTerms []ast.Expr
+	if where != nil {
+		whereTerms = splitConjuncts(where)
+	}
+	for _, c := range whereTerms {
+		add(c)
+	}
 	// Propagate WHERE filters through plain inner-join equalities before row
 	// contexts are built. For example, d.name = ? plus d.id = rx.doctor_id
 	// becomes an indexed filter on rx.doctor_id. This prevents materialising a
@@ -260,6 +269,10 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 			}
 		}
 	}
+	for _, c := range after {
+		add(c)
+	}
+	s.leafCovered = handled == len(whereTerms)+len(after)
 	for i, lf := range leaves {
 		if len(conds[i]) == 0 {
 			continue
