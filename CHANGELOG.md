@@ -8,7 +8,34 @@
   instead of rebuilding every index. On 200k rows a single-row update went
   from 70ms to under 0.1ms (190ms to 0.3ms or less under `MemoryLimit`).
 
+### Added
+
+- `->` and `->>` JSON operators, with SQLite's rules: a `$` path, a bare object
+  label, or an array index (negative counts from the end). Paths also accept
+  `[#-N]`.
+- JSONB: `jsonb()`, `jsonb_array`, `jsonb_object`, `jsonb_extract`,
+  `jsonb_insert/replace/set/remove/patch` and the `jsonb_group_*` aggregates,
+  using SQLite's binary format. Every JSON function, `->`/`->>` and `json_each`
+  accept a JSONB blob; `json_valid(x, flags)` takes the flags argument.
+- `examples/json_documents`: JSON and blob queries end to end.
+
+### Fixed
+
+- `json_each` / `json_tree` over a column of an earlier table
+  (`FROM t, json_each(t.col)`, `JOIN`, `LEFT JOIN`) returned no rows because
+  its arguments were evaluated without the outer row. They now run once per
+  row.
+
+- `json_each` / `json_tree` return object members in document order (they
+  were sorted by key), quote odd keys in `fullkey` (`$."a b"`), and use
+  SQLite's `id`, `parent` and `path` values.
+- `json_each` over a column in `RIGHT` / `FULL` joins now behaves as SQLite
+  does instead of returning nothing.
+
 ### Fixed (reliability)
+
+- `LIKE`, `NOT LIKE`, `GLOB` and `like()` now treat BLOB operands as their
+  text bytes, like SQLite, instead of never matching.
 
 - Concurrent transactions could lose an update when one wrote a value that did
   not change, or when replay reached rows the transaction never saw. Both now

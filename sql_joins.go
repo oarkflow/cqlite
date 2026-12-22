@@ -89,6 +89,13 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 	if err != nil {
 		return nil, nil, err
 	}
+	if fn, ok := funcTableCorrelated(r.Right); ok && len(r.Using) == 0 && !r.Natural && r.Kind != ast.NaturalJoin {
+		rt, out, err := crossLateral(s, lr, fn, r.On, r.Kind == ast.LeftJoin || r.Kind == ast.FullJoin)
+		if err != nil {
+			return nil, nil, err
+		}
+		return append(lt, rt...), out, nil
+	}
 	narrowRightByKeys(s, r, lr, lt)
 	rt, rr, err := buildRefRows(s, r.Right)
 	if err != nil {
@@ -362,13 +369,83 @@ func buildValuesRows(s *persistedState, r *ast.ValuesTable) ([]*catalog.Table, [
 // buildFuncTableRows implements table-valued functions: json_each,
 // json_tree, generate_series and the pragma_* introspection functions.
 func buildFuncTableRows(s *persistedState, r *ast.FuncTable) ([]*catalog.Table, []rowContext, error) {
+	return buildFuncTableRowsFor(s, r, nil)
+}
+
+// funcTableCorrelated reports whether a table-valued function reads columns
+// of tables to its left, as in `FROM t, json_each(t.j)`.
+func funcTableCorrelated(ref ast.TableRef) (*ast.FuncTable, bool) {
+	r, ok := ref.(*ast.FuncTable)
+	if !ok {
+		return nil, false
+	}
+	found := false
+	for _, a := range r.Args {
+		walkExprNodes(a, func(e ast.Expr) {
+			switch e.(type) {
+			case *ast.Ident, *ast.QualifiedIdent:
+				found = true
+			}
+		})
+	}
+	return r, found
+}
+
+// crossLateral evaluates fn once per left row, with that row's values visible
+// to its arguments, and joins each result to it. onCond (optional) filters the
+// pairs; leftOuter keeps unmatched left rows with NULL-extended right columns.
+// As in SQLite, a function's rows are produced per left row, so RIGHT JOIN
+// acts as an inner join and FULL JOIN as a left join.
+func crossLateral(s *persistedState, left []rowContext, r *ast.FuncTable, on ast.Expr, leftOuter bool) ([]*catalog.Table, []rowContext, error) {
+	var tables []*catalog.Table
+	var out []rowContext
+	binderFor := &binder{args: s.stmtArgs, state: s}
+	for _, l := range left {
+		ts, rs, err := buildFuncTableRowsFor(s, r, l.Values)
+		if err != nil {
+			return nil, nil, err
+		}
+		if tables == nil {
+			tables = ts
+		}
+		matched := false
+		for _, rr := range rs {
+			row := mergeRows(l, rr)
+			if on != nil {
+				v, err := evalExprState(s, on, row.Values, binderFor)
+				if err != nil {
+					return nil, nil, err
+				}
+				if !truthy(v) {
+					continue
+				}
+			}
+			matched = true
+			out = append(out, row)
+		}
+		if !matched && leftOuter {
+			row := nullExtend(l, ts, nil)
+			out = append(out, row)
+		}
+	}
+	if tables == nil {
+		// No left rows: still describe the function's columns.
+		ts, _, err := buildFuncTableRowsFor(s, r, map[string]any{})
+		if err == nil {
+			tables = ts
+		}
+	}
+	return tables, out, nil
+}
+
+func buildFuncTableRowsFor(s *persistedState, r *ast.FuncTable, row map[string]any) ([]*catalog.Table, []rowContext, error) {
 	name := ""
 	if r.Name != nil && len(r.Name.Parts) > 0 {
 		name = strings.ToLower(r.Name.Parts[len(r.Name.Parts)-1].Unquoted)
 	}
 	args := make([]any, len(r.Args))
 	for i, e := range r.Args {
-		v, err := evalExprState(s, e, nil, &binder{args: s.stmtArgs, state: s})
+		v, err := evalExprState(s, e, row, &binder{args: s.stmtArgs, state: s})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -469,72 +546,164 @@ func jsonEachRows(args []any, tree bool) ([]string, [][]any, error) {
 	if len(args) < 1 || args[0] == nil {
 		return jsonEachCols, nil, nil
 	}
-	var doc any
-	dec := json.NewDecoder(strings.NewReader(sqliteText(args[0])))
-	dec.UseNumber()
-	if err := dec.Decode(&doc); err != nil {
+	doc, err := parseJSON(jsonDocArg(args[0]))
+	if err != nil {
 		return nil, nil, fmt.Errorf("malformed JSON")
 	}
-	root := doc
 	path := "$"
+	var steps []jsonStep
 	if len(args) >= 2 && args[1] != nil {
 		path = sqliteText(args[1])
-		v, ok := jsonPathGet(doc, path)
-		if !ok {
-			return jsonEachCols, nil, nil
+		jp, err := parseJSONPath(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("JSON path error near '%s'", path)
 		}
-		root = v
+		steps = jp.steps
+	}
+	// ids are byte offsets in the document's JSONB form, as in SQLite: a
+	// member's id is the offset of its key, an array element's its own offset.
+	root, rootKey, rootID, rootOff, ok := jsonLocate(doc, steps)
+	if !ok {
+		return jsonEachCols, nil, nil
+	}
+	parentPath := "$"
+	if len(steps) > 0 {
+		parentPath = jsonStepsPath(steps[:len(steps)-1])
 	}
 	var data [][]any
-	id := int64(0)
-	var walk func(key any, val any, parent int64, fullkey, p string, top bool)
-	emit := func(key any, val any, parent int64, fullkey, p string) int64 {
-		myID := id
-		id++
+	emit := func(key any, val any, id int64, parent any, fullkey, p string) {
 		typ, atom := jsonTypeAtom(val)
 		var value any
 		switch val.(type) {
-		case map[string]any, []any:
-			value = jsonRender(val)
+		case *jsonObject, []any:
+			value = encodeJSON(val)
 		default:
 			value = atom
 		}
-		data = append(data, []any{key, value, typ, atom, myID, parent, fullkey, p})
-		return myID
+		data = append(data, []any{key, value, typ, atom, id, parent, fullkey, p})
 	}
-	walk = func(key any, val any, parent int64, fullkey, p string, top bool) {
-		myID := emit(key, val, parent, fullkey, p)
-		if !tree && !top {
-			return
-		}
+	// children emits the members of a container whose value starts at off.
+	var children func(val any, off int64, parent any, fullkey string, recurse bool)
+	children = func(val any, off int64, parent any, fullkey string, recurse bool) {
 		switch x := val.(type) {
-		case map[string]any:
-			for _, k := range sortedJSONKeys(x) {
-				walk(k, x[k], myID, fullkey+"."+k, fullkey, false)
+		case *jsonObject:
+			pos := off + int64(jsonbHeaderLen(val))
+			for _, k := range x.keys {
+				v := x.m[k]
+				keySize := int64(len(encodeJSONB(k)))
+				fk := fullkey + jsonKeyStep(k)
+				emit(k, v, pos, parent, fk, fullkey)
+				if recurse {
+					children(v, pos+keySize, pos, fk, true)
+				}
+				pos += keySize + int64(len(encodeJSONB(v)))
 			}
 		case []any:
+			pos := off + int64(jsonbHeaderLen(val))
 			for i, el := range x {
-				walk(int64(i), el, myID, fmt.Sprintf("%s[%d]", fullkey, i), fullkey, false)
+				fk := fmt.Sprintf("%s[%d]", fullkey, i)
+				emit(int64(i), el, pos, parent, fk, fullkey)
+				if recurse {
+					children(el, pos, pos, fk, true)
+				}
+				pos += int64(len(encodeJSONB(el)))
 			}
 		}
 	}
 	if tree {
-		walk(nil, root, -1, path, "$", true)
+		emit(rootKey, root, rootID, nil, path, parentPath)
+		children(root, rootOff, rootID, path, true)
 	} else {
-		switch x := root.(type) {
-		case map[string]any:
-			for _, k := range sortedJSONKeys(x) {
-				emit(k, x[k], 0, path+"."+k, path)
-			}
-		case []any:
-			for i, el := range x {
-				emit(int64(i), el, 0, fmt.Sprintf("%s[%d]", path, i), path)
-			}
+		switch root.(type) {
+		case *jsonObject, []any:
+			children(root, rootOff, nil, path, false)
 		default:
-			emit(nil, root, 0, path, "$")
+			emit(nil, root, rootID, nil, path, path)
 		}
 	}
 	return jsonEachCols, data, nil
+}
+
+// jsonbHeaderLen is the size of the JSONB header of a container value.
+func jsonbHeaderLen(v any) int {
+	b := encodeJSONB(v)
+	if b[0]>>4 < 12 {
+		return 1
+	}
+	return 1 + 1<<(b[0]>>4-12)
+}
+
+// jsonLocate follows steps from the document root and returns the element,
+// its key (nil at the root), its id, and the offset where its value starts.
+func jsonLocate(doc any, steps []jsonStep) (val any, key any, id, off int64, ok bool) {
+	val, id, off = doc, 0, 0
+	for _, st := range steps {
+		pos := off + int64(jsonbHeaderLen(val))
+		switch c := val.(type) {
+		case *jsonObject:
+			found := false
+			for _, k := range c.keys {
+				ksz := int64(len(encodeJSONB(k)))
+				if k == st.key && !st.isIx {
+					val, key, id, off, found = c.m[k], k, pos, pos+ksz, true
+					break
+				}
+				pos += ksz + int64(len(encodeJSONB(c.m[k])))
+			}
+			if !found {
+				return nil, nil, 0, 0, false
+			}
+		case []any:
+			ix := st.idx
+			if st.fromEnd {
+				ix += len(c)
+			}
+			if !st.isIx || ix < 0 || ix >= len(c) {
+				return nil, nil, 0, 0, false
+			}
+			for _, el := range c[:ix] {
+				pos += int64(len(encodeJSONB(el)))
+			}
+			val, key, id, off = c[ix], int64(ix), pos, pos
+		default:
+			return nil, nil, 0, 0, false
+		}
+	}
+	return val, key, id, off, true
+}
+
+// jsonStepsPath renders steps as a canonical path.
+func jsonStepsPath(steps []jsonStep) string {
+	var b strings.Builder
+	b.WriteByte('$')
+	for _, st := range steps {
+		switch {
+		case st.fromEnd:
+			fmt.Fprintf(&b, "[#%d]", st.idx)
+		case st.isIx:
+			fmt.Fprintf(&b, "[%d]", st.idx)
+		default:
+			b.WriteString(jsonKeyStep(st.key))
+		}
+	}
+	return b.String()
+}
+
+// jsonKeyStep renders one object member of a path: .name, or ."a b" when the
+// name is not a plain identifier.
+func jsonKeyStep(k string) string {
+	plain := k != ""
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9') {
+			plain = false
+			break
+		}
+	}
+	if plain {
+		return "." + k
+	}
+	return "." + encodeJSON(k)
 }
 
 func jsonTypeAtom(val any) (string, any) {
@@ -546,6 +715,12 @@ func jsonTypeAtom(val any) (string, any) {
 			return "true", int64(1)
 		}
 		return "false", int64(0)
+	case int64:
+		return "integer", x
+	case int:
+		return "integer", int64(x)
+	case float64:
+		return "real", x
 	case json.Number:
 		if i, err := x.Int64(); err == nil {
 			return "integer", i
@@ -554,27 +729,12 @@ func jsonTypeAtom(val any) (string, any) {
 		return "real", f
 	case string:
 		return "text", x
-	case map[string]any:
+	case *jsonObject, map[string]any:
 		return "object", nil
 	case []any:
 		return "array", nil
 	}
 	return "null", nil
-}
-
-func sortedJSONKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	// SQLite json_each preserves document order; Go maps lose it, so sort
-	// for determinism (documented divergence for multi-key objects).
-	for i := 1; i < len(keys); i++ {
-		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
-			keys[j], keys[j-1] = keys[j-1], keys[j]
-		}
-	}
-	return keys
 }
 
 // deepIdent reports a schema-qualified column (db.table.col).

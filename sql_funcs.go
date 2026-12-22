@@ -850,9 +850,6 @@ func fnLike(args []any) (any, error) {
 	if args[0] == nil || args[1] == nil {
 		return nil, nil
 	}
-	if isBlob(args[0]) || isBlob(args[1]) {
-		return false, nil // SQLite: LIKE with a BLOB operand/pattern never matches
-	}
 	pat := stringifySQL(args[0])
 	s := stringifySQL(args[1])
 	esc := rune(0)

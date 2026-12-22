@@ -9,18 +9,58 @@ import (
 
 // callJSONFunc implements SQLite's JSON scalar functions.
 func callJSONFunc(name string, args []any) (any, bool, error) {
+	if strings.HasPrefix(name, "jsonb") {
+		return callJSONBFunc(name, args)
+	}
+	if strings.HasPrefix(name, "json") && name != "json_valid" && name != "json_array" &&
+		name != "json_object" && name != "json_quote" && len(args) > 0 {
+		// A BLOB holding JSONB is a document like any JSON text.
+		if _, ok := args[0].([]byte); ok {
+			args = append([]any{jsonDocArg(args[0])}, args[1:]...)
+		}
+		if name == "json_patch" && len(args) == 2 {
+			if _, ok := args[1].([]byte); ok {
+				args = []any{args[0], jsonDocArg(args[1])}
+			}
+		}
+	}
 	switch name {
 	case "json_valid":
-		if len(args) != 1 {
-			return nil, true, errors.New("json_valid expects 1 argument")
+		if len(args) < 1 || len(args) > 2 {
+			return nil, true, errors.New("json_valid expects 1 or 2 arguments")
 		}
 		if args[0] == nil {
 			return nil, true, nil
 		}
-		// json_valid() accepts only well-formed RFC 8259 JSON, even though
-		// json() and json_error_position() tolerate SQLite's JSON5 extensions.
-		if _, _, err := parseStrictJSON(stringifySQL(args[0])); err == nil {
-			return int64(1), true, nil
+		flags := int64(1)
+		if len(args) == 2 {
+			f, ok := asInt(args[1])
+			if !ok || f < 1 || f > 15 {
+				return nil, true, errors.New("FLAGS parameter to json_valid() must be between 1 and 15")
+			}
+			flags = f
+		}
+		// Text is checked as RFC 8259 JSON (flag 1) or JSON5 (flag 2); a BLOB
+		// is checked as JSONB (flags 4 and 8). json() and
+		// json_error_position() tolerate JSON5 regardless.
+		if b, isBlob := args[0].([]byte); isBlob {
+			if flags&12 != 0 {
+				if _, err := decodeJSONB(b); err == nil {
+					return int64(1), true, nil
+				}
+			}
+			return int64(0), true, nil
+		}
+		text := stringifySQL(args[0])
+		if flags&1 != 0 {
+			if _, _, err := parseStrictJSON(text); err == nil {
+				return int64(1), true, nil
+			}
+		}
+		if flags&2 != 0 {
+			if _, _, err := parseJSON5(text); err == nil {
+				return int64(1), true, nil
+			}
 		}
 		return int64(0), true, nil
 	case "json_error_position":
@@ -259,6 +299,8 @@ type jsonStep struct {
 	key  string
 	idx  int
 	isIx bool
+	// fromEnd marks a [#-N] step: idx is counted back from the array length.
+	fromEnd bool
 }
 
 // parseJSONPath parses SQLite's $.a.b[0] path syntax. The '#' terminator is
@@ -295,6 +337,14 @@ func parseJSONPath(p string) (jsonPath, error) {
 			p = p[end+1:]
 			if idxStr == "" {
 				return jsonPath{}, errors.New("empty JSON path index")
+			}
+			if rest, ok := strings.CutPrefix(idxStr, "#-"); ok {
+				n, err := strconv.Atoi(rest)
+				if err != nil || n < 1 {
+					return jsonPath{}, errors.New("bad JSON path index")
+				}
+				out.steps = append(out.steps, jsonStep{idx: -n, isIx: true, fromEnd: true})
+				continue
 			}
 			ix, err := strconv.Atoi(idxStr)
 			if err != nil {
@@ -452,10 +502,14 @@ func walkJSONPath(root any, path jsonPath) (any, bool) {
 			if !step.isIx {
 				return nil, false
 			}
-			if step.idx < 0 || step.idx >= len(c) {
+			ix := step.idx
+			if step.fromEnd {
+				ix += len(c)
+			}
+			if ix < 0 || ix >= len(c) {
 				return nil, false
 			}
-			cur = c[step.idx]
+			cur = c[ix]
 		default:
 			return nil, false
 		}

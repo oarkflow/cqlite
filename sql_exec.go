@@ -6570,6 +6570,15 @@ func buildRowSetWhere(s *persistedState, refs []ast.TableRef, where ast.Expr) ([
 		rows = []rowContext{{Values: vals}}
 	}
 	for _, ref := range refs {
+		if fn, ok := funcTableCorrelated(ref); ok {
+			ts, out, err := crossLateral(s, rows, fn, nil, false)
+			if err != nil {
+				return nil, nil, err
+			}
+			tables = append(tables, ts...)
+			rows = out
+			continue
+		}
 		ts, rs, err := buildRefRows(s, ref)
 		if err != nil {
 			return nil, nil, err
@@ -8685,14 +8694,6 @@ func evalExpr(expr ast.Expr, row map[string]any, b *binder) (any, error) {
 		if v == nil || pat == nil {
 			return nil, nil
 		}
-		if (isBlob(v) || isBlob(pat)) && e.Mode != ast.LikeRegexp && e.Mode != ast.LikeRegexpCI {
-			// SQLite: LIKE/GLOB with a BLOB operand/pattern never matches.
-			ok := false
-			if e.Not {
-				ok = true
-			}
-			return sqlBool(ok), nil
-		}
 		ok, err := matchPattern(e.Mode, e.Glob, sqliteText(v), sqliteText(pat), rune(escape))
 		if err != nil {
 			return nil, err
@@ -9023,6 +9024,9 @@ func evalBinaryCollate(left, right any, op lexer.TokenType, collate string) (any
 	}
 	if op == lexer.MATCH {
 		return nil, errors.New("unable to use function MATCH in the requested context")
+	}
+	if op == lexer.ARROW || op == lexer.DARROW2 {
+		return jsonArrow(left, right, op == lexer.DARROW2)
 	}
 	return nil, fmt.Errorf("unsupported binary operator: %s", op)
 }
@@ -10138,7 +10142,7 @@ func isAggregateCall(fn *ast.FuncCall) bool {
 // isAggregateFuncName reports whether a function name is an aggregate.
 func isAggregateFuncName(name string) bool {
 	switch name {
-	case "count", "sum", "total", "avg", "min", "max", "group_concat", "string_agg", "json_group_array", "json_group_object":
+	case "count", "sum", "total", "avg", "min", "max", "group_concat", "string_agg", "json_group_array", "json_group_object", "jsonb_group_array", "jsonb_group_object":
 		return true
 	}
 	return false
@@ -10436,8 +10440,15 @@ func evalAggregateExpr(s *persistedState, expr ast.Expr, group []rowContext, arg
 		group = kept
 	}
 	switch name {
-	case "json_group_array", "json_group_object":
-		if name == "json_group_array" {
+	case "json_group_array", "json_group_object", "jsonb_group_array", "jsonb_group_object":
+		toBlob := strings.HasPrefix(name, "jsonb")
+		out := func(text string) any {
+			if toBlob {
+				return jsonTextToJSONB(text)
+			}
+			return text
+		}
+		if name == "json_group_array" || name == "jsonb_group_array" {
 			if len(fn.Args) == 0 {
 				return nil, errors.New("json_group_array expects 1 argument")
 			}
@@ -10449,7 +10460,7 @@ func evalAggregateExpr(s *persistedState, expr ast.Expr, group []rowContext, arg
 				}
 				elems = append(elems, jsonValueRender(v))
 			}
-			return "[" + strings.Join(elems, ",") + "]", nil
+			return out("[" + strings.Join(elems, ",") + "]"), nil
 		}
 		if len(fn.Args) < 2 {
 			return nil, errors.New("json_group_object expects 2 arguments")
@@ -10466,7 +10477,7 @@ func evalAggregateExpr(s *persistedState, expr ast.Expr, group []rowContext, arg
 			}
 			pairs = append(pairs, jsonValueRender(sqliteText(k))+":"+jsonValueRender(v))
 		}
-		return "{" + strings.Join(pairs, ",") + "}", nil
+		return out("{" + strings.Join(pairs, ",") + "}"), nil
 	case "count":
 		if fn.Star {
 			return int64(len(group)), nil

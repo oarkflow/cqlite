@@ -13,6 +13,7 @@ func TestParityEdgeBattery(t *testing.T) {
 		`SELECT 'abc' LIKE 'a%c%', 'abc' LIKE '%%%', 'abc' LIKE 'a_c', 'ab' LIKE 'a_c'`,
 		`SELECT 'a_b' LIKE 'a!_b' ESCAPE '!', 'a!b' LIKE 'a!!b' ESCAPE '!', 'a%' LIKE 'a!' ESCAPE '!'`,
 		`SELECT 5 LIKE '5', 5.5 LIKE '5.%', x'41' LIKE 'A', 'A' LIKE x'61'`,
+		`SELECT x'41' NOT LIKE 'A', x'41' GLOB 'A', 'A' GLOB x'41', x'41' GLOB 'a', like(x'41','A'), x'4142' LIKE 'a%'`,
 		`SELECT 'abc' LIKE 'ABC' ESCAPE 'x', 'abc' LIKE 'a%' ESCAPE ''`,
 		`SELECT 'a]' GLOB 'a[]]', 'ab' GLOB 'a[!b]', 'ac' GLOB 'a[!b]', 'a-' GLOB 'a[a-]', 'a-' GLOB 'a[-a]', 'ab' GLOB 'a[^b]'`,
 		`SELECT 'abc' GLOB 'a[', 'a[' GLOB 'a[', 'abc' GLOB '', '' GLOB '', '' GLOB '*', '' GLOB '?'`,

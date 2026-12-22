@@ -28,6 +28,7 @@ time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 | relationships without JOINs (Sambandha) | `sambandha_complete`, `sambandha_checkout`, `sambandha_support`, `sambandha_traceability`; every query form incl. CTEs: `sambandha_queries`; GROUP BY and analytics: `sambandha_analytics`; erase personal data for good: `sambandha_privacy`; put contracts on existing SQL tables: `sambandha_legacy_sql`; reach a server over TCP and HTTP: `sambandha_remote` |
 | use it through `database/sql`, ORMs or `sqlx` | `database_sql` |
 | understand types and parameter binding | `data_types` |
+| query JSON documents and search blobs in SQL | `json_documents` |
 | know what is safe under concurrency | `concurrency`, `inventory` |
 | react to changes (events, queues, feeds) | `events`, `cdc`, `job_queue`, `live` |
 | keep rules in the database | `ledger`, `rls`, `sql_features` |
@@ -57,6 +58,12 @@ time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 - **data_types** (`go run ./examples/data_types`): sensor readings. The Go type
   that comes back for each stored kind of value (integers, floats, booleans as
   0/1, blobs, timestamps, JSON, NULL) and binding a whole struct as columns.
+- **json_documents** (`go run ./examples/json_documents`): support tickets with
+  JSON payloads and binary attachments. `->` and `->>`, paths and negative array
+  positions, `json_each` over a column (joined and left-joined back to its row),
+  `json_group_array`, `LIKE`/`GLOB` on blobs, object members in document order,
+  JSONB (`jsonb()`, `jsonb_set()`), and the JSON column type rejecting invalid
+  text.
 - **database_sql** (`go run ./examples/database_sql`): a notes repository over
   the standard library: prepared statements, `sql.Named`, a transaction,
   `sql.NullString`, `sql.ErrNoRows` and a connection pool with concurrent readers.

@@ -253,6 +253,7 @@ var builtinFunctionNameList = []string{
 	"abs", "avg", "changes", "char", "coalesce", "concat", "concat_ws",
 	"count", "date", "datetime", "glob", "group_concat", "hex", "ifnull",
 	"iif", "instr", "json", "json_array", "json_array_length",
+	"jsonb", "jsonb_array", "jsonb_extract", "jsonb_group_array", "jsonb_group_object", "jsonb_insert", "jsonb_object", "jsonb_patch", "jsonb_remove", "jsonb_replace", "jsonb_set",
 	"json_extract", "json_group_array", "json_group_object", "json_insert",
 	"json_object", "json_patch", "json_quote", "json_remove",
 	"json_replace", "json_set", "json_type", "json_valid", "julianday",
