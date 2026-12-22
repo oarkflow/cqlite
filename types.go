@@ -12,7 +12,7 @@ import (
 
 // Version is the cQlite release version. It is the single source of truth;
 // the CLI, server and backup manifest all report it.
-const Version = "2.7.0"
+const Version = "2.8.0"
 
 type SyncPolicy string
 

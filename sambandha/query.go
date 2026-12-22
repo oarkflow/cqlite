@@ -68,12 +68,40 @@ func (d *DB) step(n *Node, seg string) []any {
 	return out
 }
 
+// reverseNameMatches reports whether seg names the reverse of kind.role:
+// "prescriptions_as_doctor", "prescription_as_doctor", "prescriptions" or
+// "prescription" for Prescription.doctor. Allocation-free for ASCII (the
+// old form lower-cased and concatenated three strings per adjacency entry
+// scanned); non-ASCII falls back to the exact lower-casing comparison.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func reverseNameMatches(seg, kind, role string) bool {
-	seg = strings.ToLower(seg)
-	base := strings.ToLower(kind)
-	return seg == base+"s_as_"+strings.ToLower(role) ||
-		seg == base+"_as_"+strings.ToLower(role) ||
-		seg == base+"s" || seg == base
+	if !isASCII(seg) || !isASCII(kind) || !isASCII(role) {
+		segL, base := strings.ToLower(seg), strings.ToLower(kind)
+		return segL == base+"s_as_"+strings.ToLower(role) ||
+			segL == base+"_as_"+strings.ToLower(role) ||
+			segL == base+"s" || segL == base
+	}
+	if len(seg) < len(kind) || !strings.EqualFold(seg[:len(kind)], kind) {
+		return false
+	}
+	rest := seg[len(kind):]
+	switch {
+	case rest == "" || strings.EqualFold(rest, "s"):
+		return true
+	case len(rest) == len(role)+5 && strings.EqualFold(rest[:5], "s_as_"):
+		return strings.EqualFold(rest[5:], role)
+	case len(rest) == len(role)+4 && strings.EqualFold(rest[:4], "_as_"):
+		return strings.EqualFold(rest[4:], role)
+	}
+	return false
 }
 
 func (d *DB) evalExprOn(n *Node, e expr) bool {
@@ -437,7 +465,7 @@ func (d *DB) selectLocked(p *parser, st *state) ([]map[string]any, error) {
 
 	var rows []map[string]any
 	if hasAgg {
-		rows = d.groupRows(roots, items, groupBy, having != nil)
+		rows = d.groupRows(roots, items, groupBy, havingRootsMode(having))
 		renameGroupKeys(rows, items, groupBy)
 		if having != nil {
 			// having evaluated per group via aggregate substitution:
@@ -445,7 +473,12 @@ func (d *DB) selectLocked(p *parser, st *state) ([]map[string]any, error) {
 			var kept []map[string]any
 			for _, r := range rows {
 				grp, _ := r["__roots"].([]*Node)
-				if d.evalHaving(grp, having) {
+				count := int64(-1)
+				if rep, ok := r["__rep"].(*Node); ok {
+					grp = []*Node{rep}
+					count, _ = r["__count"].(int64)
+				}
+				if d.evalHaving(grp, count, having) {
 					kept = append(kept, r)
 				}
 			}
@@ -453,6 +486,8 @@ func (d *DB) selectLocked(p *parser, st *state) ([]map[string]any, error) {
 		}
 		for _, r := range rows {
 			delete(r, "__roots")
+			delete(r, "__rep")
+			delete(r, "__count")
 		}
 	} else if len(items) == 1 && items[0].Path != nil && items[0].Nested == nil && !items[0].Why && distinct {
 		key := itemKey(items[0])
@@ -982,13 +1017,13 @@ func (d *DB) nestedValue(root *Node, ni *nestedItem) any {
 	return out
 }
 
-func (d *DB) groupRows(roots []*Node, items []selectItem, groupBy []pathExpr, needRoots bool) []map[string]any {
+func (d *DB) groupRows(roots []*Node, items []selectItem, groupBy []pathExpr, rootsMode int) []map[string]any {
 	if !d.noColumnar {
 		if len(groupBy) == 0 {
-			if rows, ok := d.aggregateColumnar(roots, items, needRoots); ok {
+			if rows, ok := d.aggregateColumnar(roots, items, rootsMode > 0); ok {
 				return rows
 			}
-		} else if rows, ok := d.groupRowsColumnar(roots, items, groupBy, needRoots); ok {
+		} else if rows, ok := d.groupRowsColumnar(roots, items, groupBy, rootsMode); ok {
 			return rows
 		}
 	}
@@ -1117,27 +1152,69 @@ func arith(a float64, op string, b float64) float64 {
 	return 0
 }
 
-func (d *DB) evalHaving(grp []*Node, e expr) bool {
+// havingRootsMode: 0 no HAVING, 1 representative+count suffices
+// (COUNT(*) and path predicates), 2 every member node is needed.
+func havingRootsMode(e expr) int {
+	if e == nil {
+		return 0
+	}
+	switch x := e.(type) {
+	case binExpr:
+		if havingRootsMode(x.L) == 2 || havingRootsMode(x.R) == 2 {
+			return 2
+		}
+		return 1
+	case cmpExpr:
+		for _, o := range [2]any{x.L, x.R} {
+			switch v := o.(type) {
+			case aggCall:
+				if !v.Star && v.Path != nil {
+					return 2
+				}
+			case aggArith:
+				return 2
+			case pathExpr:
+			default:
+				// literals are fine; anything else (subqueries) is not
+				// evaluated from a representative
+				switch o.(type) {
+				case nil, string, int64, int, float64, bool, Decimal:
+				default:
+					return 2
+				}
+			}
+		}
+		return 1
+	}
+	return 2
+}
+
+func (d *DB) evalHaving(grp []*Node, count int64, e expr) bool {
 	switch x := e.(type) {
 	case binExpr:
 		switch x.Op {
 		case "AND":
-			return d.evalHaving(grp, x.L) && d.evalHaving(grp, x.R)
+			return d.evalHaving(grp, count, x.L) && d.evalHaving(grp, count, x.R)
 		case "OR":
-			return d.evalHaving(grp, x.L) || d.evalHaving(grp, x.R)
+			return d.evalHaving(grp, count, x.L) || d.evalHaving(grp, count, x.R)
 		case "NOT":
-			return !d.evalHaving(grp, x.L)
+			return !d.evalHaving(grp, count, x.L)
 		}
 	case cmpExpr:
-		lv := d.havingOperand(grp, x.L)
-		rv := d.havingOperand(grp, x.R)
+		lv := d.havingOperand(grp, count, x.L)
+		rv := d.havingOperand(grp, count, x.R)
 		return compareVals(lv, rv, x.Op)
 	}
 	return false
 }
-func (d *DB) havingOperand(grp []*Node, o any) any {
+func (d *DB) havingOperand(grp []*Node, count int64, o any) any {
 	switch x := o.(type) {
-	case aggCall, aggArith:
+	case aggCall:
+		if count >= 0 && (x.Star || x.Fn == "COUNT" && x.Path == nil) {
+			return count
+		}
+		return d.evalAgg(grp, x)
+	case aggArith:
 		return d.evalAgg(grp, x)
 	case pathExpr:
 		if len(grp) > 0 {
@@ -1468,7 +1545,7 @@ func (d *DB) groupRowsFast(roots []*Node, items []selectItem, groupBy []pathExpr
 				row[itemKey(it)] = scaledDecimal(a.sums[i])
 			case "AVG":
 				if a.counts[i] > 0 {
-					row[itemKey(it)] = ratDecimal(big.NewRat(a.sums[i], a.counts[i]*1000000))
+					row[itemKey(it)] = scaledAvgDecimal(a.sums[i], a.counts[i])
 				}
 			case "MIN":
 				if a.hasMM[i] {
@@ -1577,21 +1654,152 @@ func toScaled(v any) (int64, bool) {
 	}
 	return 0, false
 }
+
+// scaledDecimal renders micro-units (v/1e6) in one allocation: digits are
+// built in a stack buffer instead of FormatInt+Sprintf+concatenation.
 func scaledDecimal(v int64) Decimal {
-	neg := v < 0
-	if neg {
+	var buf [32]byte
+	b := buf[:0]
+	if v < 0 {
+		b = append(b, '-')
 		v = -v
 	}
 	whole, frac := v/1000000, v%1000000
-	s := strconv.FormatInt(whole, 10)
+	b = strconv.AppendInt(b, whole, 10)
 	if frac != 0 {
-		fs := strings.TrimRight(fmt.Sprintf("%06d", frac), "0")
-		s += "." + fs
+		b = append(b, '.')
+		var f [6]byte
+		for i := 5; i >= 0; i-- {
+			f[i] = byte('0' + frac%10)
+			frac /= 10
+		}
+		end := 6
+		for f[end-1] == '0' {
+			end--
+		}
+		b = append(b, f[:end]...)
 	}
+	return Decimal(string(b))
+}
+
+// scaledAvgDecimal renders sum/(count*1e6) exactly as
+// ratDecimal(big.NewRat(sum, count*1000000)) does, in one allocation for
+// the common cases instead of big.Rat arithmetic per group:
+//   - an exact scaled quotient is scaledDecimal;
+//   - a decimal expansion that terminates within 15 significant digits is
+//     the exact string ratDecimal returns (its float round-trip check
+//     passes on the exact decimal);
+//   - a non-terminating expansion always takes ratDecimal's
+//     FloatString(20) branch (a shortest-float string is a terminating
+//     decimal, never equal to a non-terminating rational), so the digits
+//     are generated directly, rounded half away from zero at 20 places.
+//
+// Anything else (long terminating expansions, overflow territory) falls
+// back to the big.Rat path.
+func scaledAvgDecimal(sum, count int64) Decimal {
+	if count <= 0 || sum == math.MinInt64 {
+		return ratDecimal(big.NewRat(sum, count*1000000))
+	}
+	if sum%count == 0 {
+		return scaledDecimal(sum / count)
+	}
+	neg := sum < 0
+	a := sum
 	if neg {
-		s = "-" + s
+		a = -a
 	}
-	return Decimal(s)
+	q, r := a/count, a%count // scaled units and remainder: value = (q + r/count)/1e6
+	whole, fracUnits := q/1000000, q%1000000
+	// Decimal digits after the point: 6 from fracUnits, then the expansion
+	// of r/count. Generate expansion digits 1..15 (decimal places 7..21)
+	// plus a sticky bit for anything beyond.
+	var exp [15]byte
+	rem := r
+	terminated := false
+	for i := range exp {
+		rem *= 10
+		exp[i] = byte('0' + rem/count)
+		rem %= count
+		if rem == 0 {
+			terminated = true
+			// zero-fill the rest (already zero bytes, not '0')
+			for j := i + 1; j < len(exp); j++ {
+				exp[j] = '0'
+			}
+			break
+		}
+	}
+	var buf [64]byte
+	b := buf[:0]
+	if neg {
+		b = append(b, '-')
+	}
+	if terminated {
+		// Exact expansion: whole.fracUnits(6) + exp up to its last non-zero.
+		last := len(exp) - 1
+		for last >= 0 && exp[last] == '0' {
+			last--
+		}
+		sig := 0
+		for w := whole; w > 0; w /= 10 {
+			sig++
+		}
+		fracDigits := 6 + last + 1
+		if sig+fracDigits > 15 {
+			return ratDecimal(big.NewRat(sum, count*1000000))
+		}
+		b = strconv.AppendInt(b, whole, 10)
+		b = append(b, '.')
+		var f [6]byte
+		fu := fracUnits
+		for i := 5; i >= 0; i-- {
+			f[i] = byte('0' + fu%10)
+			fu /= 10
+		}
+		b = append(b, f[:]...)
+		if last >= 0 {
+			b = append(b, exp[:last+1]...)
+		}
+		for len(b) > 0 && b[len(b)-1] == '0' {
+			b = b[:len(b)-1]
+		}
+		if len(b) > 0 && b[len(b)-1] == '.' {
+			b = b[:len(b)-1]
+		}
+		return Decimal(string(b))
+	}
+	// Non-terminating: 20 decimal places, rounded half away from zero.
+	// Places 1..6 are fracUnits, 7..20 are exp[0..13]; exp[14] and the
+	// sticky remainder decide rounding.
+	var digits [20]byte
+	fu := fracUnits
+	for i := 5; i >= 0; i-- {
+		digits[i] = byte('0' + fu%10)
+		fu /= 10
+	}
+	copy(digits[6:], exp[:14])
+	roundUp := exp[14] > '5' || (exp[14] == '5' && rem > 0)
+	// exp[14]=='5' with rem==0 cannot happen here (that would terminate),
+	// but a tie rounds away from zero either way.
+	if exp[14] == '5' {
+		roundUp = true
+	}
+	if roundUp {
+		i := 19
+		for i >= 0 && digits[i] == '9' {
+			digits[i] = '0'
+			i--
+		}
+		if i < 0 {
+			whole++
+		} else {
+			digits[i]++
+		}
+	}
+	b = strconv.AppendInt(b, whole, 10)
+	b = append(b, '.')
+	b = append(b, digits[:]...)
+	return Decimal(string(b))
 }
 
 // parseCount reads a LIMIT or OFFSET operand: an integer literal or a bound
@@ -1649,12 +1857,18 @@ func renameGroupKeys(rows []map[string]any, items []selectItem, groupBy []pathEx
 // columnNames lists the result keys of a select list in the order written, so a
 // client can print columns in that order (result rows are maps).
 func columnNames(items []selectItem) []string {
-	seen := map[string]bool{}
-	var cols []string
+	// Item lists are short: linear dedup beats a map allocation per query.
+	cols := make([]string, 0, len(items))
 	for _, it := range items {
 		k := itemKey(it)
-		if !seen[k] {
-			seen[k] = true
+		seen := false
+		for _, c := range cols {
+			if c == k {
+				seen = true
+				break
+			}
+		}
+		if !seen {
 			cols = append(cols, k)
 		}
 	}

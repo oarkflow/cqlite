@@ -238,15 +238,21 @@ func TestGatherLimitAndErrorLeaveNoPartialState(t *testing.T) {
 	}
 }
 
-func TestBareIdent(t *testing.T) {
-	for name, want := range map[string]bool{
-		"customers": true, "_x9": true, "T2": true,
-		"order": false, "select": false, "values": false, "group": false,
-		"my table": false, "9lives": false, "a-b": false, "": false,
-		"café": false, `a"b`: false,
-	} {
-		if got := bareIdent(name); got != want {
-			t.Errorf("bareIdent(%q) = %v, want %v", name, got, want)
-		}
+// A blob in a gathered result must not alias the shard's stored blob:
+// mutating it cannot corrupt the shard (bulk transfer copies blobs even
+// though it reuses text/scalar values).
+func TestGatherBlobResultDoesNotAliasShard(t *testing.T) {
+	ctx := context.Background()
+	ddl := `CREATE TABLE blobs (id INTEGER PRIMARY KEY, b BLOB, s TEXT)`
+	r := gatherRouter(t, 2, 0)
+	if err := r.CreateTable(ctx, ddl, TableSpec{Key: "id"}); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, r, `INSERT INTO blobs VALUES (1, x'010203', 'a'), (2, x'0405', 'b')`)
+	got := q(t, r, `SELECT b FROM blobs WHERE id IN (SELECT id FROM blobs) ORDER BY id`)
+	got[0][0].([]byte)[0] = 99
+	again := q(t, r, `SELECT b FROM blobs WHERE id = 1`)
+	if b := again[0][0].([]byte); len(b) != 3 || b[0] != 1 {
+		t.Fatalf("shard blob corrupted through gathered result: %v", b)
 	}
 }

@@ -130,16 +130,17 @@ func (d *DB) DisableHistory(ctx context.Context, table string) error {
 	return nil
 }
 
-func (d *DB) historyTables() map[string]string {
+// historyTableFor returns the history table for a (lower-case) table
+// name, by direct catalog lookup instead of building a map of every
+// history table per QueryAsOf call.
+func (d *DB) historyTableFor(name string) (string, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	out := map[string]string{}
-	for name := range d.state.Catalog.Tables {
-		if strings.HasPrefix(name, "_cq_hist_") {
-			out[strings.TrimPrefix(name, "_cq_hist_")] = name
-		}
+	t, ok := d.state.Catalog.Tables["_cq_hist_"+name]
+	if !ok {
+		return "", false
 	}
-	return out
+	return t.Name, true
 }
 
 // QueryAsOf runs a SELECT with every history-enabled table it mentions showing
@@ -149,19 +150,18 @@ func (d *DB) QueryAsOf(ctx context.Context, ts time.Time, sql string, args ...an
 		return nil, errors.New("QueryAsOf only runs SELECT statements")
 	}
 	toks := scanSQL(sql)
-	hist := d.historyTables()
 	// Fast path: one history table mentioned once as the FROM table of a
 	// plain SELECT. Point the query at the history table directly and put
 	// the validity interval in its WHERE clause, so a key lookup uses the
 	// history index instead of materialising a shadow CTE of every version
 	// live at ts. Anything else keeps the CTE rewrite below.
-	if text, ok := d.inlineAsOf(sql, toks, hist, ts); ok {
+	if text, ok := d.inlineAsOf(sql, toks, ts); ok {
 		return d.Query(ctx, text, args...)
 	}
 	var ctes []string
 	seen := map[string]bool{}
 	for _, tk := range toks {
-		if _, ok := hist[tk.name]; ok && !seen[tk.name] {
+		if histName, ok := d.historyTableFor(tk.name); ok && !seen[tk.name] {
 			seen[tk.name] = true
 			t, err := d.userTable(tk.name)
 			if err != nil {
@@ -173,7 +173,7 @@ func (d *DB) QueryAsOf(ctx context.Context, ts time.Time, sql string, args ...an
 			}
 			us := ts.UnixMicro()
 			ctes = append(ctes, fmt.Sprintf(`%s AS (SELECT %s FROM %s WHERE _valid_from <= %d AND (_valid_to IS NULL OR _valid_to > %d))`,
-				quoteIdent(t.Name), strings.Join(cols, ", "), quoteIdent(hist[tk.name]), us, us))
+				quoteIdent(t.Name), strings.Join(cols, ", "), quoteIdent(histName), us, us))
 		}
 	}
 	return d.Query(ctx, addCTEs(sql, toks, ctes), args...)
@@ -184,7 +184,7 @@ func (d *DB) QueryAsOf(ctx context.Context, ts time.Time, sql string, args ...an
 // joins, subqueries, set operations, a * projection (the history table has
 // bookkeeping columns), references to those bookkeeping columns or to
 // rowid, and columns the history table kept after the table dropped them.
-func (d *DB) inlineAsOf(sql string, toks []secTok, hist map[string]string, ts time.Time) (string, bool) {
+func (d *DB) inlineAsOf(sql string, toks []secTok, ts time.Time) (string, bool) {
 	if len(toks) == 0 || toks[0].up != "SELECT" {
 		return "", false
 	}
@@ -204,7 +204,7 @@ func (d *DB) inlineAsOf(sql string, toks []secTok, hist map[string]string, ts ti
 			}
 			fromIdx = i
 		}
-		if _, ok := hist[t.name]; ok {
+		if _, ok := d.historyTableFor(t.name); ok {
 			mentions++
 			tbl, tblIdx = t.name, i
 		}
@@ -225,27 +225,29 @@ func (d *DB) inlineAsOf(sql string, toks []secTok, hist map[string]string, ts ti
 	}
 	// Columns present in the history table but no longer in the table must
 	// stay invisible, as they are through the CTE.
-	t, err := d.userTable(tbl)
-	if err != nil {
+	histName, _ := d.historyTableFor(tbl)
+	_, liveCols, ok := d.tableColumnNames(tbl)
+	if !ok {
 		return "", false
 	}
-	ht, err := d.userTable(hist[tbl])
-	if err != nil {
+	_, histCols, ok := d.tableColumnNames(histName)
+	if !ok {
 		return "", false
 	}
-	live := make(map[string]bool, len(t.Columns))
-	for _, c := range t.Columns {
-		live[strings.ToLower(c.Name)] = true
-	}
-	extra := map[string]bool{}
-	for _, c := range ht.Columns {
-		if !live[strings.ToLower(c.Name)] {
-			extra[strings.ToLower(c.Name)] = true
+	// Column lists are short: linear scans instead of two maps per query.
+	for _, hc := range histCols {
+		live := false
+		for _, lc := range liveCols {
+			if strings.EqualFold(hc, lc) {
+				live = true
+				break
+			}
 		}
-	}
-	if len(extra) > 0 {
+		if live {
+			continue
+		}
 		for _, tk := range toks {
-			if extra[tk.name] {
+			if strings.EqualFold(tk.name, hc) {
 				return "", false
 			}
 		}
@@ -284,7 +286,7 @@ func (d *DB) inlineAsOf(sql string, toks []secTok, hist map[string]string, ts ti
 	}
 	us := ts.UnixMicro()
 	pred := fmt.Sprintf("_valid_from <= %d AND (_valid_to IS NULL OR _valid_to > %d)", us, us)
-	edits := []sqlEdit{{toks[tblIdx].pos, toks[tblIdx].end, quoteIdent(hist[tbl])}}
+	edits := []sqlEdit{{toks[tblIdx].pos, toks[tblIdx].end, quoteIdent(histName)}}
 	if whereIdx >= 0 {
 		edits = append(edits,
 			sqlEdit{toks[whereIdx].end, toks[whereIdx].end, " (" + pred + ") AND ("},

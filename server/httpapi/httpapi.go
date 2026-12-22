@@ -317,20 +317,30 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	out := rows.Values
-	if rows.Width > 0 { // flat layout: materialize row slices
-		out = [][]any{}
-		for row, ok := rows.Next(); ok; row, ok = rows.Next() {
-			out = append(out, append([]any(nil), row...))
-		}
-	} else if out == nil {
-		out = [][]any{}
-	}
+	out := rowsSlice(rows)
 	cols := rows.Columns
 	if cols == nil {
 		cols = []string{}
 	}
 	writeJSON(w, http.StatusOK, queryResponse{Columns: cols, Rows: out})
+}
+
+// rowsSlice returns result rows as [][]any without copying values: flat
+// rows are disjoint segments of Rows.Flat, so only the slice headers are
+// built (one allocation), not a copy per row.
+func rowsSlice(rows *cqlite.Rows) [][]any {
+	if rows.Width > 0 {
+		n := len(rows.Flat) / rows.Width
+		out := make([][]any, n)
+		for i := range out {
+			out[i] = rows.Flat[i*rows.Width : (i+1)*rows.Width : (i+1)*rows.Width]
+		}
+		return out
+	}
+	if rows.Values == nil {
+		return [][]any{}
+	}
+	return rows.Values
 }
 
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {

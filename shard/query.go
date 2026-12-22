@@ -919,82 +919,40 @@ func rowKey(row []any) string {
 
 // ---- gather fallback ----
 
-// bareIdent reports whether name can be written unquoted in an INSERT and
-// still parse as that table: a plain ASCII identifier that is not a keyword.
-// The unquoted form matters for speed (see gather); anything else is quoted
-// and takes the general insert path, with identical results.
-func bareIdent(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || i > 0 && '0' <= c && c <= '9' {
-			continue
-		}
-		return false
-	}
-	toks := lexAll(name)
-	return len(toks) == 1 && toks[0].Type == lexer.IDENT && string(toks[0].Raw) == name
-}
-
+// gather pulls every referenced table into an ephemeral scratch database
+// and runs the statement there. The scratch database is pure in-memory
+// state (no temporary files, WAL, transaction clone or checkpoint), the
+// pulled rows move as the flat []any the shard query already produced,
+// and each source chunk is stored with one bulk positioned insert, which
+// copies retained text/blob bytes into shared slabs instead of cloning
+// per value. Rows are inserted in the same pulled order as before (shard
+// order, then each shard's SELECT * order) into the same scratch schema
+// (column types and collations, an INTEGER PRIMARY KEY kept, other
+// constraints dropped), so results, coercion and duplicate-key errors
+// are unchanged; only the allocation cost differs. Any error discards
+// the scratch database whole, so a failed gather leaves no partial state.
 func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*TableSpec) (*cqlite.Rows, error) {
-	scratch, err := cqlite.Open(":memory:", cqlite.Options{Synchronous: "OFF"}) // throwaway: no durability needed
-	if err != nil {
-		return nil, err
-	}
+	scratch := cqlite.NewScratchDB()
 	defer scratch.Close()
 	for _, spec := range refs {
 		if _, err := scratch.Exec(ctx, "CREATE TABLE "+quoteIdent(spec.Name)+" ("+strings.Join(spec.ColDefs, ", ")+")"); err != nil {
 			return nil, err
 		}
 	}
-	// The gathered rows live in one transaction that is never committed:
-	// the query runs inside it and rollback discards it. Committing (the
-	// old shape) paid WAL encoding of every row plus a checkpoint of the
-	// whole scratch database on Close, all for a database that is thrown
-	// away. Rows go in one simple INSERT at a time: a multi-row VALUES
-	// list takes the core's general insert path (a row map, validation
-	// and expression evaluation per row, ~9 allocs/row), while
-	// INSERT INTO t VALUES (?, ...) takes its fast positioned path
-	// (~2 allocs/row) and its transaction log coalesces the run. The
-	// scratch schema carries no constraints beyond an INTEGER PRIMARY
-	// KEY (see CreateTable), so both paths store exactly the same rows,
-	// in the same pulled order, with the same coercion and the same
-	// duplicate-key errors. A table whose name needs quoting, or with
-	// no integer primary key, still inserts row by row through the
-	// general path, which measured cheaper than multi-row VALUES too.
-	tx, err := scratch.Begin(ctx, cqlite.TxOptions{})
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
 	total := 0
 	for _, spec := range refs {
 		sources := r.allShards()
 		if spec.Reference {
 			sources = []int{r.anyShard()}
 		}
-		pulled := make([][][]any, len(sources))
+		pulled := make([]*cqlite.Rows, len(sources))
 		errs := make([]error, len(sources))
 		var wg sync.WaitGroup
 		for i, s := range sources {
 			wg.Add(1)
 			go func(i, s int) {
 				defer wg.Done()
-				rows, err := r.shards[s].Query(ctx, "SELECT * FROM "+quoteIdent(spec.Name))
-				if err != nil {
-					errs[i] = err
-					return
-				}
-				if rows.Width > 0 { // flat layout: materialize row slices
-					for row, ok := rows.Next(); ok; row, ok = rows.Next() {
-						pulled[i] = append(pulled[i], append([]any(nil), row...))
-					}
-					return
-				}
-				// Already materialized; share the row slices (read-only here).
-				pulled[i] = rows.Values
+				pulled[i], errs[i] = r.shards[s].Query(ctx, "SELECT * FROM "+quoteIdent(spec.Name))
 			}(i, s)
 		}
 		wg.Wait()
@@ -1003,29 +961,27 @@ func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*Tab
 				return nil, e
 			}
 		}
-		name := quoteIdent(spec.Name)
-		if bareIdent(spec.Name) {
-			name = spec.Name
-		}
-		insert := "INSERT INTO " + name + " VALUES (" +
-			strings.TrimSuffix(strings.Repeat("?, ", len(spec.Columns)), ", ") + ")"
 		for _, rows := range pulled {
-			for _, row := range rows {
-				if total++; total > r.cfg.GatherLimit {
-					return nil, fmt.Errorf("shard: the query needs more than %d rows gathered to the router; add a shard-key predicate or raise GatherLimit", r.cfg.GatherLimit)
-				}
-				if total&0xFFF == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				if _, err := tx.Exec(ctx, insert, row...); err != nil {
-					return nil, err
-				}
+			flat, width, count, err := flatRows(rows, len(spec.Columns))
+			if err != nil {
+				return nil, err
+			}
+			total += count
+			if total > r.cfg.GatherLimit {
+				return nil, fmt.Errorf("shard: the query needs more than %d rows gathered to the router; add a shard-key predicate or raise GatherLimit", r.cfg.GatherLimit)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if count == 0 {
+				continue
+			}
+			if _, err := scratch.BulkInsertOwned(ctx, spec.Name, flat, width); err != nil {
+				return nil, err
 			}
 		}
 	}
-	rows, err := tx.Query(ctx, sql, args...)
+	rows, err := scratch.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1041,4 +997,24 @@ func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*Tab
 		out = append(out, append([]any(nil), row...))
 	}
 	return isql.NewRows(append([]string(nil), rows.Columns...), out), nil
+}
+
+// flatRows returns a query result as flat row-major values for a bulk
+// insert. Flat results pass through untouched; materialized row slices
+// are packed into one slab.
+func flatRows(rows *cqlite.Rows, width int) (flat []any, w int, count int, err error) {
+	if rows.Width > 0 {
+		return rows.Flat, rows.Width, len(rows.Flat) / rows.Width, nil
+	}
+	if len(rows.Values) == 0 {
+		return nil, width, 0, nil
+	}
+	flat = make([]any, 0, len(rows.Values)*width)
+	for _, row := range rows.Values {
+		if len(row) != width {
+			return nil, 0, 0, fmt.Errorf("shard: pulled row has %d values, table has %d columns", len(row), width)
+		}
+		flat = append(flat, row...)
+	}
+	return flat, width, len(rows.Values), nil
 }

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/oarkflow/cqlite/internal/catalog"
 )
 
 // ---------------------------------------------------------------------------
@@ -421,6 +423,318 @@ func (d *DB) queryClaimIDs(ctx context.Context, q string, args []any, won map[in
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Direct system-table writes
+//
+// The claim/ack hot paths write only the engine's own _cq_* tables, whose
+// schema EnableEvents/EnableChangeLog created. Running those writes
+// through the SQL executor costs tens of allocations per row (statement
+// clone, expression evaluation per scanned row, RETURNING capture,
+// index-key strings). When the table still has exactly the created
+// shape — same columns and primary key, no triggers, checks, foreign
+// keys, generated or unique columns, no unique indexes — the same
+// compare-and-set writes are done directly on the state under the
+// writer lock (mutateDirect), which is the same atomicity the SQL
+// statements had. Any deviation, and any statement observer (see
+// directAllowed), keeps the SQL path.
+// ---------------------------------------------------------------------------
+
+var errDirectNotApplicable = errors.New("direct system-table write not applicable")
+
+var (
+	deliveriesCols = []string{"grp", "event_id", "attempts", "claimed_until", "done", "dead", "last_error"}
+	deliveriesPK   = []string{"grp", "event_id"}
+	groupsCols     = []string{"grp", "topic", "low"}
+	groupsPK       = []string{"grp", "topic"}
+)
+
+// directSysTable returns the catalog entry and data for a system table
+// whose shape is exactly cols/pk with nothing else for the executor to
+// enforce. indexCols lists the columns declared indexes may cover
+// (inserts maintain them; updates here never change those columns).
+func directSysTable(s *persistedState, name string, cols, pk, indexCols []string) (*catalog.Table, *tableData, bool) {
+	tbl, ok := s.Catalog.Table(name)
+	if !ok {
+		return nil, nil, false
+	}
+	data := s.Tables[tbl.Name]
+	if data == nil || len(data.lazyRecords) > 0 || data.lazyPath != "" {
+		return nil, nil, false
+	}
+	if len(tbl.Columns) != len(cols) || len(tbl.Checks) > 0 || len(tbl.ForeignKeys) > 0 {
+		return nil, nil, false
+	}
+	for i, c := range tbl.Columns {
+		if c.Name != cols[i] || c.Generated != "" || c.Check != "" || c.References != nil || c.Unique {
+			return nil, nil, false
+		}
+	}
+	gotPK := pkColumns(tbl)
+	if len(gotPK) != len(pk) {
+		return nil, nil, false
+	}
+	for i := range pk {
+		if gotPK[i] != pk[i] {
+			return nil, nil, false
+		}
+	}
+	for _, idx := range tbl.Indexes {
+		if idx.Partial || idx.Expression != "" || idx.Where != "" {
+			return nil, nil, false
+		}
+		if idx.Unique {
+			// A unique index on exactly the primary key (the one a
+			// composite PRIMARY KEY creates) enforces nothing beyond
+			// the key check the direct write already does.
+			if len(idx.Columns) != len(pk) {
+				return nil, nil, false
+			}
+			for _, c := range idx.Columns {
+				found := false
+				for _, pc := range pk {
+					if c == pc {
+						found = true
+					}
+				}
+				if !found {
+					return nil, nil, false
+				}
+			}
+		}
+		for _, c := range idx.Columns {
+			allowed := false
+			for _, ac := range indexCols {
+				if c == ac {
+					allowed = true
+				}
+			}
+			if !allowed {
+				return nil, nil, false
+			}
+		}
+	}
+	if tableHasAnyTrigger(s, name) {
+		return nil, nil, false
+	}
+	return tbl, data, true
+}
+
+// directShapeOK is directSysTable as a pre-check under the read lock, so
+// a non-applicable schema never pays for mutateDirect's clone. The
+// authoritative check runs again inside the mutation.
+func (d *DB) directShapeOK(name string, cols, pk, indexCols []string) bool {
+	if !d.directAllowed() {
+		return false
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	_, _, ok := directSysTable(&d.state, name, cols, pk, indexCols)
+	return ok
+}
+
+func sysCol(row rowVersion, idx int, name string) any {
+	if idx < len(row.Pos) {
+		return row.Pos[idx]
+	}
+	return row.Values[name]
+}
+
+// sysSetCols replaces the row at pos with a copy carrying the given
+// column updates (index/value pairs), keeping whichever of Pos/Values
+// the row had. It writes through Rows.Set rather than Mut: Mut clones
+// the row's Pos and Values on first write to a shared chunk and, after
+// a few rows, materialises private copies for every shared row in the
+// chunk — hundreds of map clones for a 64-row ack. Set copies only the
+// rows actually updated (Pos from the table arena, Values cloned).
+func sysSetCols(data *tableData, pos int, cols []string, updates ...any) {
+	old := data.Rows.At(pos)
+	row := old
+	if len(old.Pos) == len(cols) {
+		pos2 := data.positionArena.alloc(len(cols))
+		copy(pos2, old.Pos)
+		row.Pos = pos2
+	} else if old.Values != nil {
+		pos2 := data.positionArena.alloc(len(cols))
+		for i, c := range cols {
+			pos2[i] = old.Values[c]
+		}
+		row.Pos = pos2
+	}
+	if old.Values != nil {
+		row.Values = cloneValues(old.Values)
+	}
+	for i := 0; i+1 < len(updates); i += 2 {
+		idx := updates[i].(int)
+		if idx < len(row.Pos) {
+			row.Pos[idx] = updates[i+1]
+		}
+		if row.Values != nil {
+			row.Values[cols[idx]] = updates[i+1]
+		}
+	}
+	data.Rows.Set(pos, row)
+}
+
+// sysSetPos replaces the row at pos with posVals as its Pos, keeping a
+// cloned Values map in step when the row had one. Like sysSetCols it
+// writes through Rows.Set, so no shared-chunk materialisation.
+func sysSetPos(data *tableData, pos int, cols []string, posVals []any) {
+	old := data.Rows.At(pos)
+	row := old
+	row.Pos = posVals
+	if old.Values != nil {
+		row.Values = cloneValues(old.Values)
+		for i, c := range cols {
+			if i < len(posVals) {
+				row.Values[c] = posVals[i]
+			}
+		}
+	}
+	data.Rows.Set(pos, row)
+}
+
+// findDelivery returns the position of the live (grp, eventID) delivery
+// row, or -1. It probes the event_id index when present (verifying the
+// row, as every index consumer does) and scans otherwise.
+func findDelivery(tbl *catalog.Table, data *tableData, grp string, eventID int64) int {
+	match := func(pos int) bool {
+		if pos < 0 || pos >= data.Rows.Len() {
+			return false
+		}
+		row := data.Rows.At(pos)
+		return row.Deleted == 0 &&
+			strVal(sysCol(row, 0, "grp")) == grp &&
+			toInt64(sysCol(row, 1, "event_id")) == eventID
+	}
+	if data.indexes != nil {
+		for _, idx := range tbl.Indexes {
+			if len(idx.Columns) == 1 && idx.Columns[0] == "event_id" && data.indexes[idx.Name] != nil {
+				found := -1
+				var small [24]byte
+				data.eachIndexPositionBytes(idx.Name, appendRuntimeKey(small[:0], eventID), func(pos int) bool {
+					if match(pos) {
+						found = pos
+						return false
+					}
+					return true
+				})
+				return found
+			}
+		}
+	}
+	for pos := 0; pos < data.Rows.Len(); pos++ {
+		if match(pos) {
+			return pos
+		}
+	}
+	return -1
+}
+
+// claimCand is one claim candidate: a fresh event (no delivery row) or an
+// expired claim to take over, with the attempts count the scan observed.
+type claimCand struct {
+	id       int64
+	attempts int64
+	fresh    bool
+}
+
+// directClaim applies one claim round — park exhausted, insert fresh,
+// take over expired — as a single direct mutation, filling won with the
+// event ids this worker claimed. handled=false keeps the SQL path. The
+// guards are the SQL statements' guards, evaluated under the writer
+// lock, so exactly one racing worker wins each message.
+func (d *DB) directClaim(ctx context.Context, group string, cands, park []claimCand, until, now int64, won map[int64]bool) (handled bool, err error) {
+	if !d.directShapeOK("_cq_deliveries", deliveriesCols, deliveriesPK, deliveriesPK) {
+		return false, nil
+	}
+	_, err = d.mutateDirect(ctx, func(s *persistedState) (bool, error) {
+		tbl, data, ok := directSysTable(s, "_cq_deliveries", deliveriesCols, deliveriesPK, deliveriesPK)
+		if !ok {
+			return false, errDirectNotApplicable
+		}
+		changed := false
+		for _, c := range park {
+			pos := findDelivery(tbl, data, group, c.id)
+			if pos < 0 {
+				continue
+			}
+			row := data.Rows.At(pos)
+			if toInt64(sysCol(row, 4, "done")) == 0 && toInt64(sysCol(row, 2, "attempts")) == c.attempts {
+				sysSetCols(data, pos, deliveriesCols, 5, int64(1))
+				changed = true
+			}
+		}
+		for _, c := range cands {
+			if c.fresh {
+				if findDelivery(tbl, data, group, c.id) >= 0 {
+					continue // another worker claimed it first
+				}
+				rowid := tbl.NextRowID
+				tbl.NextRowID++
+				posVals := data.positionArena.alloc(len(deliveriesCols))
+				posVals[0], posVals[1], posVals[2], posVals[3] = group, c.id, int64(1), until
+				posVals[4], posVals[5], posVals[6] = int64(0), int64(0), nil
+				data.stageRow(tbl, rowVersion{
+					RowID:   rowid,
+					Pos:     posVals,
+					Values:  map[string]any{"grp": group, "event_id": c.id, "attempts": int64(1), "claimed_until": until, "done": int64(0), "dead": int64(0), "last_error": nil},
+					Created: s.NextTx,
+				})
+				won[c.id] = true
+				changed = true
+				continue
+			}
+			pos := findDelivery(tbl, data, group, c.id)
+			if pos < 0 {
+				continue
+			}
+			row := data.Rows.At(pos)
+			if toInt64(sysCol(row, 4, "done")) != 0 || toInt64(sysCol(row, 5, "dead")) != 0 ||
+				toInt64(sysCol(row, 3, "claimed_until")) > now ||
+				toInt64(sysCol(row, 2, "attempts")) != c.attempts {
+				continue
+			}
+			sysSetCols(data, pos, deliveriesCols, 2, c.attempts+1, 3, until)
+			won[c.id] = true
+			changed = true
+		}
+		return changed, nil
+	})
+	if errors.Is(err, errDirectNotApplicable) {
+		return false, nil
+	}
+	return true, err
+}
+
+// directDeliveriesUpdate applies update to each listed delivery row of
+// group that guard accepts, in one direct mutation, returning how many
+// rows changed. handled=false keeps the SQL path.
+func (d *DB) directDeliveriesUpdate(ctx context.Context, group string, ids []int64,
+	guard func(row rowVersion) bool, update func(data *tableData, pos int)) (n int, handled bool, err error) {
+	if !d.directShapeOK("_cq_deliveries", deliveriesCols, deliveriesPK, deliveriesPK) {
+		return 0, false, nil
+	}
+	_, err = d.mutateDirect(ctx, func(s *persistedState) (bool, error) {
+		tbl, data, ok := directSysTable(s, "_cq_deliveries", deliveriesCols, deliveriesPK, deliveriesPK)
+		if !ok {
+			return false, errDirectNotApplicable
+		}
+		for _, id := range ids {
+			pos := findDelivery(tbl, data, group, id)
+			if pos < 0 || (guard != nil && !guard(data.Rows.At(pos))) {
+				continue
+			}
+			update(data, pos)
+			n++
+		}
+		return n > 0, nil
+	})
+	if errors.Is(err, errDirectNotApplicable) {
+		return 0, false, nil
+	}
+	return n, true, err
+}
+
 // claim takes the next deliverable message of topic for group, or nil.
 //
 // Claims are compare-and-set statements on the delivery row, so they are
@@ -553,6 +867,36 @@ func (d *DB) claimN(ctx context.Context, topic, group string, opts ConsumeOption
 				}
 				cands = append(cands, candidate{e: e, attempts: attempts, fresh: !claimed})
 			}
+			if len(cands) == 0 && len(park) == 0 {
+				break
+			}
+			won := make(map[int64]bool, len(cands))
+			// One direct mutation for the whole round when the
+			// deliveries table has its created shape; the SQL
+			// statements below are the fallback.
+			{
+				dc := make([]claimCand, len(cands))
+				for j, c := range cands {
+					dc[j] = claimCand{id: c.e.id, attempts: c.attempts, fresh: c.fresh}
+				}
+				dp := make([]claimCand, len(park))
+				for j, c := range park {
+					dp[j] = claimCand{id: c.e.id, attempts: c.attempts}
+				}
+				handled, err := d.directClaim(ctx, group, dc, dp, until, now, won)
+				if err != nil {
+					return out, err
+				}
+				if handled {
+					for _, c := range cands {
+						if !won[c.e.id] {
+							continue
+						}
+						out = append(out, &Message{ID: c.e.id, Topic: topic, Key: c.e.key, Payload: json.RawMessage(c.e.payload), TS: c.e.ts, Attempts: int(c.attempts) + 1})
+					}
+					continue
+				}
+			}
 			if len(park) > 0 {
 				var q strings.Builder
 				q.WriteString(`UPDATE _cq_deliveries SET dead = 1 WHERE grp = ? AND done = 0 AND (`)
@@ -571,7 +915,6 @@ func (d *DB) claimN(ctx context.Context, topic, group string, opts ConsumeOption
 			if len(cands) == 0 {
 				break
 			}
-			won := make(map[int64]bool, len(cands))
 			// Fresh claims: one multi-row insert; RETURNING names the winners.
 			fresh := 0
 			for _, c := range cands {
@@ -645,6 +988,27 @@ func (d *DB) groupLow(ctx context.Context, group, topic string) (int64, error) {
 }
 
 func (d *DB) groupLowExists(ctx context.Context, group, topic string) (low int64, exists bool, err error) {
+	// Direct read of the groups table (refreshed first, as queryLocal
+	// does) instead of a full statement per claim scan.
+	if d.directShapeOK("_cq_groups", groupsCols, groupsPK, groupsPK) {
+		if err := d.refreshIfWALChanged(ctx); err != nil {
+			return 0, false, err
+		}
+		d.mu.RLock()
+		if _, data, ok := directSysTable(&d.state, "_cq_groups", groupsCols, groupsPK, groupsPK); ok && len(data.Pending) == 0 {
+			for pos := 0; pos < data.Rows.Len(); pos++ {
+				row := data.Rows.At(pos)
+				if row.Deleted == 0 && strVal(sysCol(row, 0, "grp")) == group && strVal(sysCol(row, 1, "topic")) == topic {
+					low = toInt64(sysCol(row, 2, "low"))
+					d.mu.RUnlock()
+					return low, true, nil
+				}
+			}
+			d.mu.RUnlock()
+			return 0, false, nil
+		}
+		d.mu.RUnlock()
+	}
 	rows, err := d.Query(ctx, `SELECT low FROM _cq_groups WHERE grp = ? AND topic = ?`, group, topic)
 	if err != nil {
 		return 0, false, err
@@ -663,11 +1027,98 @@ func (d *DB) groupLowExists(ctx context.Context, group, topic string) (low int64
 // retried event from every consumer for good. The check and the write are one
 // statement, so there is no gap for that to slip through. exists says the
 // group row is already there, so the insert-or-ignore can be skipped.
+var (
+	eventsCols = []string{"id", "topic", "ekey", "payload", "ts", "available_at"}
+	eventsPK   = []string{"id"}
+)
+
+// directSetGroupLow is setGroupLowExists as one direct mutation: the
+// finished-prefix verification and the mark advance happen under the
+// writer lock, so a concurrent RetryDeadLetter either committed first
+// (the event reads unfinished and the mark stops short) or goes second
+// (and moves the mark back) — the transaction path's guarantee without
+// the transaction. handled=false keeps the transaction path.
+func (d *DB) directSetGroupLow(ctx context.Context, group, topic string, low int64) bool {
+	if !d.directShapeOK("_cq_groups", groupsCols, groupsPK, groupsPK) ||
+		!d.directShapeOK("_cq_deliveries", deliveriesCols, deliveriesPK, deliveriesPK) ||
+		!d.directShapeOK("_cq_events", eventsCols, eventsPK, []string{"topic", "id"}) {
+		return false
+	}
+	_, err := d.mutateDirect(ctx, func(s *persistedState) (bool, error) {
+		gtbl, gdata, ok1 := directSysTable(s, "_cq_groups", groupsCols, groupsPK, groupsPK)
+		_, ddata, ok2 := directSysTable(s, "_cq_deliveries", deliveriesCols, deliveriesPK, deliveriesPK)
+		_, edata, ok3 := directSysTable(s, "_cq_events", eventsCols, eventsPK, []string{"topic", "id"})
+		if !ok1 || !ok2 || !ok3 {
+			return false, errDirectNotApplicable
+		}
+		pos := -1
+		var cur int64
+		for i := 0; i < gdata.Rows.Len(); i++ {
+			row := gdata.Rows.At(i)
+			if row.Deleted == 0 && strVal(sysCol(row, 0, "grp")) == group && strVal(sysCol(row, 1, "topic")) == topic {
+				pos, cur = i, toInt64(sysCol(row, 2, "low"))
+				break
+			}
+		}
+		if cur >= low {
+			return false, nil
+		}
+		// Every event of the topic in (cur, low] must be finished.
+		var want []int64
+		for i := 0; i < edata.Rows.Len(); i++ {
+			row := edata.Rows.At(i)
+			if row.Deleted != 0 || strVal(sysCol(row, 1, "topic")) != topic {
+				continue
+			}
+			if id := toInt64(sysCol(row, 0, "id")); id > cur && id <= low {
+				want = append(want, id)
+			}
+		}
+		if len(want) > 0 {
+			finished := make(map[int64]bool, len(want))
+			for i := 0; i < ddata.Rows.Len(); i++ {
+				row := ddata.Rows.At(i)
+				if row.Deleted != 0 || strVal(sysCol(row, 0, "grp")) != group {
+					continue
+				}
+				if id := toInt64(sysCol(row, 1, "event_id")); id > cur && id <= low &&
+					(toInt64(sysCol(row, 4, "done")) == 1 || toInt64(sysCol(row, 5, "dead")) == 1) {
+					finished[id] = true
+				}
+			}
+			for _, id := range want {
+				if !finished[id] {
+					return false, nil
+				}
+			}
+		}
+		if pos < 0 {
+			rowid := gtbl.NextRowID
+			gtbl.NextRowID++
+			posVals := gdata.positionArena.alloc(len(groupsCols))
+			posVals[0], posVals[1], posVals[2] = group, topic, low
+			gdata.stageRow(gtbl, rowVersion{
+				RowID:   rowid,
+				Pos:     posVals,
+				Values:  map[string]any{"grp": group, "topic": topic, "low": low},
+				Created: s.NextTx,
+			})
+		} else {
+			sysSetCols(gdata, pos, groupsCols, 2, low)
+		}
+		return true, nil
+	})
+	return !errors.Is(err, errDirectNotApplicable)
+}
+
 func (d *DB) setGroupLow(ctx context.Context, group, topic string, low int64) {
 	d.setGroupLowExists(ctx, group, topic, low, false)
 }
 
 func (d *DB) setGroupLowExists(ctx context.Context, group, topic string, low int64, exists bool) {
+	if d.directSetGroupLow(ctx, group, topic, low) {
+		return
+	}
 	// Verify and advance in one transaction: every event of the topic in
 	// (cur, low] must have a finished delivery. RetryDeadLetter runs in a
 	// transaction too, so a concurrent retry either commits first (this
@@ -758,6 +1209,14 @@ func (d *DB) Consume(ctx context.Context, topic, group string, opts ConsumeOptio
 		if len(ackIDs) == 0 {
 			return nil
 		}
+		if _, handled, err := d.directDeliveriesUpdate(ctx, group, ackIDs, nil, func(data *tableData, pos int) {
+			sysSetCols(data, pos, deliveriesCols, 4, int64(1), 6, nil)
+		}); handled {
+			if err == nil {
+				ackIDs = ackIDs[:0]
+			}
+			return err
+		}
 		ph := make([]string, len(ackIDs))
 		args := make([]any, 0, len(ackIDs)+1)
 		args = append(args, group)
@@ -806,7 +1265,14 @@ func (d *DB) Consume(ctx context.Context, topic, group string, opts ConsumeOptio
 			}
 			if herr := handler(ctx, *msg); herr != nil {
 				retryAt := nowMicros() + (opts.Backoff << min(msg.Attempts-1, 16)).Microseconds()
-				if _, err := d.Exec(ctx, `UPDATE _cq_deliveries SET claimed_until = ?, last_error = ? WHERE grp = ? AND event_id = ?`, retryAt, herr.Error(), group, msg.ID); err != nil && ctx.Err() == nil {
+				_, handled, derr := d.directDeliveriesUpdate(ctx, group, []int64{msg.ID}, nil, func(data *tableData, pos int) {
+					sysSetCols(data, pos, deliveriesCols, 3, retryAt, 6, herr.Error())
+				})
+				if !handled {
+					_, derr = d.Exec(ctx, `UPDATE _cq_deliveries SET claimed_until = ?, last_error = ? WHERE grp = ? AND event_id = ?`, retryAt, herr.Error(), group, msg.ID)
+				}
+				if derr != nil && ctx.Err() == nil {
+					err := derr
 					flushAcks(ctx)
 					d.releaseClaims(ctx, group, msgs[i+1:])
 					return err
@@ -838,6 +1304,19 @@ func (d *DB) Consume(ctx context.Context, topic, group string, opts ConsumeOptio
 // releaseClaims makes claimed-but-unhandled messages visible again at once.
 func (d *DB) releaseClaims(ctx context.Context, group string, msgs []*Message) {
 	if len(msgs) == 0 {
+		return
+	}
+	ids := make([]int64, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.ID
+	}
+	if _, handled, _ := d.directDeliveriesUpdate(context.Background(), group, ids,
+		func(row rowVersion) bool {
+			return toInt64(sysCol(row, 4, "done")) == 0 && toInt64(sysCol(row, 5, "dead")) == 0
+		},
+		func(data *tableData, pos int) {
+			sysSetCols(data, pos, deliveriesCols, 3, int64(0))
+		}); handled {
 		return
 	}
 	ph := make([]string, len(msgs))
@@ -1199,6 +1678,14 @@ func (d *DB) Poll(ctx context.Context, topic, group string, opts ConsumeOptions)
 
 // Ack marks a polled message as processed for group.
 func (d *DB) Ack(ctx context.Context, group string, id int64) error {
+	if n, handled, err := d.directDeliveriesUpdate(ctx, group, []int64{id}, nil, func(data *tableData, pos int) {
+		sysSetCols(data, pos, deliveriesCols, 4, int64(1), 6, nil)
+	}); handled {
+		if err == nil && n == 0 {
+			return fmt.Errorf("message %d was not claimed by group %q", id, group)
+		}
+		return err
+	}
 	res, err := d.Exec(ctx, `UPDATE _cq_deliveries SET done = 1, last_error = NULL WHERE grp = ? AND event_id = ?`, group, id)
 	if err == nil && res.RowsAffected == 0 {
 		return fmt.Errorf("message %d was not claimed by group %q", id, group)
@@ -1209,8 +1696,19 @@ func (d *DB) Ack(ctx context.Context, group string, id int64) error {
 // Nack reports a failed polled message: it becomes visible again after delay
 // (immediately when zero) and counts toward the dead-letter limit.
 func (d *DB) Nack(ctx context.Context, group string, id int64, reason string, delay time.Duration) error {
+	until := nowMicros() + delay.Microseconds()
+	if n, handled, err := d.directDeliveriesUpdate(ctx, group, []int64{id},
+		func(row rowVersion) bool { return toInt64(sysCol(row, 4, "done")) == 0 },
+		func(data *tableData, pos int) {
+			sysSetCols(data, pos, deliveriesCols, 3, until, 6, reason)
+		}); handled {
+		if err == nil && n == 0 {
+			return fmt.Errorf("message %d is not pending for group %q", id, group)
+		}
+		return err
+	}
 	res, err := d.Exec(ctx, `UPDATE _cq_deliveries SET claimed_until = ?, last_error = ? WHERE grp = ? AND event_id = ? AND done = 0`,
-		nowMicros()+delay.Microseconds(), reason, group, id)
+		until, reason, group, id)
 	if err == nil && res.RowsAffected == 0 {
 		return fmt.Errorf("message %d is not pending for group %q", id, group)
 	}
@@ -1252,6 +1750,171 @@ func decodeLogMap(raw any) map[string]any {
 		return nil // decodeJSONMap into a map fails for non-objects too
 	}
 	return m
+}
+
+// decodeLogPKVals extracts only the pk fields of a log row image, in pk
+// order, without building the row map: localStamps reads the whole
+// destination log per batch and needs nothing else. ok=false means the
+// image is not a plain JSON object this parser accepts, and the caller
+// falls back to decodeLogMap (identical result, more allocation).
+func decodeLogPKVals(raw any, pk []string) ([]any, bool) {
+	var s string
+	switch x := raw.(type) {
+	case string:
+		s = x
+	case []byte:
+		s = string(x)
+	default:
+		return nil, false
+	}
+	if s == "" {
+		return nil, false
+	}
+	p := &logJSONParser{s: s}
+	p.ws()
+	if p.i >= len(p.s) || p.s[p.i] != '{' {
+		return nil, false
+	}
+	p.i++
+	vals := make([]any, len(pk))
+	p.ws()
+	if p.i < len(p.s) && p.s[p.i] == '}' {
+		p.i++
+		return vals, true
+	}
+	for {
+		p.ws()
+		k, ok := p.str()
+		if !ok {
+			return nil, false
+		}
+		p.ws()
+		if p.i >= len(p.s) || p.s[p.i] != ':' {
+			return nil, false
+		}
+		p.i++
+		p.ws()
+		slot := -1
+		for i, c := range pk {
+			if c == k {
+				slot = i
+			}
+		}
+		if slot >= 0 {
+			v, ok := p.value(1)
+			if !ok {
+				return nil, false
+			}
+			vals[slot] = v
+		} else if !p.skipValue(1) {
+			return nil, false
+		}
+		p.ws()
+		if p.i >= len(p.s) {
+			return nil, false
+		}
+		if p.s[p.i] == ',' {
+			p.i++
+			continue
+		}
+		if p.s[p.i] == '}' {
+			p.i++
+			return vals, true
+		}
+		return nil, false
+	}
+}
+
+// skipValue advances past one JSON value without building it.
+func (p *logJSONParser) skipValue(depth int) bool {
+	if depth > 100 || p.i >= len(p.s) {
+		return false
+	}
+	switch c := p.s[p.i]; {
+	case c == '{':
+		p.i++
+		p.ws()
+		if p.i < len(p.s) && p.s[p.i] == '}' {
+			p.i++
+			return true
+		}
+		for {
+			p.ws()
+			if _, ok := p.str(); !ok {
+				return false
+			}
+			p.ws()
+			if p.i >= len(p.s) || p.s[p.i] != ':' {
+				return false
+			}
+			p.i++
+			p.ws()
+			if !p.skipValue(depth + 1) {
+				return false
+			}
+			p.ws()
+			if p.i >= len(p.s) {
+				return false
+			}
+			if p.s[p.i] == ',' {
+				p.i++
+				continue
+			}
+			if p.s[p.i] == '}' {
+				p.i++
+				return true
+			}
+			return false
+		}
+	case c == '[':
+		p.i++
+		p.ws()
+		if p.i < len(p.s) && p.s[p.i] == ']' {
+			p.i++
+			return true
+		}
+		for {
+			p.ws()
+			if !p.skipValue(depth + 1) {
+				return false
+			}
+			p.ws()
+			if p.i >= len(p.s) {
+				return false
+			}
+			if p.s[p.i] == ',' {
+				p.i++
+				continue
+			}
+			if p.s[p.i] == ']' {
+				p.i++
+				return true
+			}
+			return false
+		}
+	case c == '"':
+		_, ok := p.str()
+		return ok
+	case c == 't':
+		if strings.HasPrefix(p.s[p.i:], "true") {
+			p.i += 4
+			return true
+		}
+	case c == 'f':
+		if strings.HasPrefix(p.s[p.i:], "false") {
+			p.i += 5
+			return true
+		}
+	case c == 'n':
+		if strings.HasPrefix(p.s[p.i:], "null") {
+			p.i += 4
+			return true
+		}
+	default:
+		_, ok := p.number(depth)
+		return ok
+	}
+	return false
 }
 
 type logJSONParser struct {

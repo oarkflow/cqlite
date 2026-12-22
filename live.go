@@ -66,6 +66,16 @@ type LiveOptions struct {
 	// Building 10k row maps plus a formatted string key per row cost
 	// ~20k allocs for a 10k-row snapshot; the typed form is two slice
 	// allocations. Added/updated/removed events still carry Row maps.
+	//
+	// The map form's remaining cost is an irreducible floor of the
+	// public shape, not of the live machinery: internal state, diffing
+	// and the typed snapshot are all positional (a 10k-row typed
+	// snapshot is ~90 allocs end to end), but every distinct
+	// map[string]any the caller receives is two heap objects in Go
+	// (the hmap header and its first bucket), so a 10k-row map
+	// snapshot cannot go below ~20k allocs (2/row) without changing
+	// LiveEvent.Rows to a different type. Callers who care about
+	// allocations should set TypedSnapshot.
 	TypedSnapshot bool
 }
 
@@ -588,11 +598,16 @@ func liveRowMap(cols []string, row []any) map[string]any {
 	return m
 }
 
+// rowsInOrder builds the public map snapshot from the typed internal
+// state. This is the only place a map per row is built, and it is the
+// API floor documented on LiveOptions.TypedSnapshot: one
+// map[string]any per row is two allocations (hmap + bucket) that no
+// amount of internal typing can remove while Rows keeps its type.
 func (s *liveState) rowsInOrder() []map[string]any {
 	order := s.liveOrder()
-	out := make([]map[string]any, 0, len(order))
-	for _, k := range order {
-		out = append(out, liveRowMap(s.cols, s.rows[k]))
+	out := make([]map[string]any, len(order))
+	for i, k := range order {
+		out[i] = liveRowMap(s.cols, s.rows[k])
 	}
 	return out
 }

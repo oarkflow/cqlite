@@ -294,7 +294,18 @@ func (t *table) blockBytes(i int) ([]byte, error) {
 // decodeBlock parses raw block bytes into entries whose key/val slices point
 // into buf (zero-copy: one allocation for the entry slice).
 func decodeBlock(buf []byte) []entry {
-	out := make([]entry, 0, len(buf)/24+1)
+	return decodeBlockInto(buf, nil)
+}
+
+// decodeBlockInto is decodeBlock reusing the caller's entry slice: a scan
+// over many blocks allocates the slice once, not once per block. Entries
+// from the previous block are overwritten, so callers must copy anything
+// they retain before advancing (Iterator and compaction both do).
+func decodeBlockInto(buf []byte, reuse []entry) []entry {
+	out := reuse[:0]
+	if cap(out) < len(buf)/24+1 {
+		out = make([]entry, 0, len(buf)/24+1)
+	}
 	for len(buf) > 0 {
 		kl, n := binary.Uvarint(buf)
 		if n <= 0 {
@@ -326,6 +337,14 @@ func (t *table) readBlock(i int) ([]entry, error) {
 		return nil, err
 	}
 	return decodeBlock(buf), nil
+}
+
+func (t *table) readBlockInto(i int, reuse []entry) ([]entry, error) {
+	buf, err := t.blockBytes(i)
+	if err != nil {
+		return nil, err
+	}
+	return decodeBlockInto(buf, reuse), nil
 }
 
 // get returns the newest version of key with seq <= snap. It scans the raw
@@ -410,7 +429,7 @@ func (it *tableIter) advanceBlock() {
 		it.valid = false
 		return
 	}
-	es, err := it.t.readBlock(it.blk)
+	es, err := it.t.readBlockInto(it.blk, it.es)
 	if err != nil {
 		it.err, it.valid = err, false
 		return

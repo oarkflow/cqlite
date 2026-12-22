@@ -43,6 +43,8 @@ type parsedShape struct {
 	table string
 	eq    []string
 	rng   []string
+	cols  []string // eq + first range column, derived once with the parse
+	key   string   // workload group key, derived once with the parse
 }
 
 var statsRegistry sync.Map // *DB -> *queryStats
@@ -124,7 +126,7 @@ func (d *DB) workload(minCount int64) ([]*demand, error) {
 		sql string
 		st  stmtStat
 	}
-	var all []rec
+	all := make([]rec, 0, len(q.stmts))
 	for k, s := range q.stmts {
 		if s.count >= minCount {
 			all = append(all, rec{k, *s})
@@ -140,6 +142,13 @@ func (d *DB) workload(minCount int64) ([]*demand, error) {
 		if !cached {
 			table, pc := wherePredicates(r.sql)
 			shape = parsedShape{table: table, eq: pc.eq, rng: pc.rng}
+			if table != "" && len(pc.eq)+len(pc.rng) > 0 {
+				shape.cols = append([]string(nil), pc.eq...)
+				if len(pc.rng) > 0 {
+					shape.cols = append(shape.cols, pc.rng[0])
+				}
+				shape.key = strings.ToLower(table) + "|" + strings.Join(shape.cols, ",")
+			}
 			q.mu.Lock()
 			if q.parsed == nil {
 				q.parsed = map[string]parsedShape{}
@@ -156,28 +165,39 @@ func (d *DB) workload(minCount int64) ([]*demand, error) {
 		// application's to index and the engine manages them itself. This is the
 		// shared workload, so neither the recommendations nor the automatic
 		// indexer ever touch them.
-		if strings.HasPrefix(strings.ToLower(table), "_cq_") {
+		if len(table) >= 4 && strings.EqualFold(table[:4], "_cq_") {
 			continue
 		}
-		cols := append([]string(nil), shape.eq...)
-		if len(shape.rng) > 0 {
-			cols = append(cols, shape.rng[0]) // equality columns first, then one range column
-		}
-		name, _, _, exists := d.tableIndexMeta(table)
+		// cols/key were derived once with the cached parse; copying them
+		// per recorded shape per call was ~4 allocations x shapes.
+		name, exists := d.tableRealName(table)
 		if !exists {
 			continue
 		}
-		key := strings.ToLower(table) + "|" + strings.Join(cols, ",")
-		g := groups[key]
+		g := groups[shape.key]
 		if g == nil {
-			g = &demand{table: name, cols: cols}
-			groups[key] = g
+			// Copy cols once per group: recommendations expose the slice,
+			// and the cached shape must stay immutable.
+			g = &demand{table: name, cols: append([]string(nil), shape.cols...)}
+			groups[shape.key] = g
 			out = append(out, g)
 		}
 		g.n += r.st.count
 		g.dur += r.st.total
 	}
 	return out, nil
+}
+
+// tableRealName returns a table's real (catalog) name and whether it
+// exists, without allocating its primary-key column list.
+func (d *DB) tableRealName(name string) (string, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	t, ok := d.state.Catalog.Table(name)
+	if !ok {
+		return "", false
+	}
+	return t.Name, true
 }
 
 // tableIndexMeta returns a table's real name, primary-key columns and

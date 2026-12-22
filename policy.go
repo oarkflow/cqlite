@@ -384,6 +384,27 @@ type secTok struct {
 	depth    int // parenthesis depth before the token
 }
 
+// upperToken/lowerToken are strings.ToUpper/ToLower without allocating
+// when the token is already in that case (most SQL keywords and
+// identifiers are), which was two allocations per token per rewrite.
+func upperToken(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' || s[i] >= 0x80 {
+			return strings.ToUpper(s)
+		}
+	}
+	return s
+}
+
+func lowerToken(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' || s[i] >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
 func scanSQL(sql string) []secTok {
 	lx := lexer.NewString(sql)
 	out := make([]secTok, 0, len(sql)/4+2)
@@ -394,7 +415,7 @@ func scanSQL(sql string) []secTok {
 			break
 		}
 		raw := sql[int(t.Pos) : int(t.Pos)+len(t.Raw)]
-		tk := secTok{up: strings.ToUpper(raw), name: strings.ToLower(strings.Trim(raw, "\"`[]")), pos: int(t.Pos), end: int(t.Pos) + len(raw), depth: depth}
+		tk := secTok{up: upperToken(raw), name: lowerToken(strings.Trim(raw, "\"`[]")), pos: int(t.Pos), end: int(t.Pos) + len(raw), depth: depth}
 		switch raw {
 		case "(":
 			depth++
@@ -1147,9 +1168,17 @@ func evalRowPredicate(pred string, row map[string]any) (bool, error) {
 		return false, err
 	}
 	defer giveBack()
-	norm := make(map[string]any, len(row))
-	for k, v := range row {
-		norm[catalog.Normalize(k)] = v
+	// Row maps from the change log already carry normalized keys: only
+	// build the normalized copy when some key actually changes.
+	norm := row
+	for k := range row {
+		if catalog.Normalize(k) != k {
+			norm = make(map[string]any, len(row))
+			for k2, v2 := range row {
+				norm[catalog.Normalize(k2)] = v2
+			}
+			break
+		}
 	}
 	v, err := evalExpr(expr, norm, &binder{})
 	if err != nil {

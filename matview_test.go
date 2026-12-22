@@ -96,3 +96,44 @@ func TestAggregateViewIsIncremental(t *testing.T) {
 		t.Fatalf("totals: %s", got)
 	}
 }
+
+// The arithmetic-UPDATE fold must match a from-scratch GROUP BY through
+// NULL sums, count(col), float sums, a NULL group key, and a group that
+// is deleted to zero and recreated.
+func TestAggregateViewFoldEquivalence(t *testing.T) {
+	d, ctx := memDB(t)
+	d.Exec(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v REAL, w INTEGER)`)
+	d.Exec(ctx, `INSERT INTO t VALUES (1,'a',1.5,NULL),(2,'a',NULL,3),(3,NULL,2.25,4),(4,'b',NULL,NULL)`)
+	if err := d.EnableChangeLog(ctx, "t"); err != nil {
+		t.Fatal(err)
+	}
+	err := d.CreateAggregateView(ctx, AggregateView{Name: "av", Source: "t", GroupBy: []string{"g"},
+		Aggregates: []AggSpec{{Func: "count", As: "n"}, {Func: "count", Column: "v", As: "nv"}, {Func: "sum", Column: "v", As: "sv"}, {Func: "sum", Column: "w", As: "sw"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(step string) {
+		t.Helper()
+		if _, err := d.ApplyAggregateViews(ctx); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		got := fmt.Sprint(mustRows(t, d, ctx, `SELECT g, n, nv, sv, sw FROM av ORDER BY g`))
+		want := fmt.Sprint(mustRows(t, d, ctx, `SELECT g, count(*), count(v), sum(v), sum(w) FROM t GROUP BY g ORDER BY g`))
+		if got != want {
+			t.Fatalf("%s: av=%s want=%s", step, got, want)
+		}
+	}
+	check("initial")
+	d.Exec(ctx, `UPDATE t SET v = NULL WHERE id = 1`) // sum goes NULL-ward
+	d.Exec(ctx, `UPDATE t SET v = 10.5 WHERE id = 2`) // and back
+	d.Exec(ctx, `DELETE FROM t WHERE g = 'b'`)        // group to zero: row deleted
+	check("delete group")
+	d.Exec(ctx, `INSERT INTO t VALUES (5,'b',7.5,1)`) // recreated from empty
+	d.Exec(ctx, `UPDATE t SET g = 'a' WHERE id = 3`)  // NULL group empties
+	d.Exec(ctx, `UPDATE t SET w = NULL WHERE id = 5`)
+	check("recreate")
+	d.Exec(ctx, `DELETE FROM t`)
+	check("empty")
+	d.Exec(ctx, `INSERT INTO t VALUES (6,NULL,NULL,NULL)`)
+	check("null group null sums")
+}

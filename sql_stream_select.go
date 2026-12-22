@@ -6,8 +6,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/oarkflow/cqlite/internal/catalog"
+	isql "github.com/oarkflow/cqlite/internal/sql"
 	"github.com/oarkflow/cqlite/internal/sqlparser/ast"
 )
 
@@ -24,6 +26,54 @@ var errStopScan = errors.New("stop scan")
 
 // streamingDisabled forces the materialising executor (tests compare the two).
 var streamingDisabled bool
+
+// floatArena boxes float64 results into any without a heap allocation
+// per value: scores are written into a shared []float64 block and the
+// interface value points at its slot in the block. A slot is never
+// written again once boxed (the arena only moves forward, into a fresh
+// block when full), so a boxed value cannot change under its holder,
+// and the interface data word keeps the whole block alive for as long
+// as any row referencing it lives — the same retention the flat carve
+// blocks already have. This is the standard arena-boxing construction;
+// the type word is taken from a prototype float64 interface value.
+type floatArena struct {
+	block []float64
+	used  int
+}
+
+type ifaceWords struct {
+	typ  unsafe.Pointer
+	data unsafe.Pointer
+}
+
+var float64IfaceType = func() unsafe.Pointer {
+	var proto any = float64(0)
+	return (*ifaceWords)(unsafe.Pointer(&proto)).typ
+}()
+
+// reserve pre-sizes the first block when the number of scores is
+// known up front (a no-WHERE scan evaluates one per table row), so
+// the block is exact instead of the next power-of-two-ish chunk.
+func (a *floatArena) reserve(n int) {
+	if a.block == nil && n > 0 {
+		a.block = make([]float64, n)
+	}
+}
+
+func (a *floatArena) box(f float64) any {
+	if a.used == len(a.block) {
+		a.block = make([]float64, 4096)
+		a.used = 0
+	}
+	a.block[a.used] = f
+	slot := &a.block[a.used]
+	a.used++
+	var v any
+	words := (*ifaceWords)(unsafe.Pointer(&v))
+	words.typ = float64IfaceType
+	words.data = unsafe.Pointer(slot)
+	return v
+}
 
 type streamRow struct {
 	out  []any
@@ -52,20 +102,37 @@ type selectStream struct {
 	// flat is the current block result rows are carved from, so keeping
 	// a row costs no per-row slice allocation; a new block is allocated
 	// when the current one fills. Segments are cap-limited.
-	flat     []any
-	flatUsed int
+	flat      []any
+	flatUsed  int
+	carveSize int
+	// flatAll is the whole result when there is no ORDER BY: rows are
+	// appended width values at a time and handed back as one flat
+	// block, with no per-row streamRow or [][]any header slice.
+	flatAll []any
+	// arena boxes typed float scores (search functions) without a
+	// per-row heap box.
+	arena floatArena
 }
 
 // carve returns a cap-limited n-value segment of the flat block,
-// allocating a fresh block when the current one has no room.
+// allocating a fresh block when the current one has no room. Blocks
+// grow geometrically from a small first block (carveSize, set by
+// streamingSelect; exact for top-k) up to 8192 values: an indexed
+// lookup returning a handful of ORDER BY rows must not allocate a
+// full 128KB block, while a large sorted scan still ends up carving
+// from full-size blocks with only the last block partly wasted.
 func (h *selectStream) carve(n int) []any {
 	if len(h.flat)-h.flatUsed < n {
-		size := 8192
+		size := h.carveSize
+		if size <= 0 {
+			size = 64
+		}
 		if n > size {
 			size = n
 		}
 		h.flat = make([]any, size)
 		h.flatUsed = 0
+		h.carveSize = min(size*2, 8192)
 	}
 	seg := h.flat[h.flatUsed : h.flatUsed+n : h.flatUsed+n]
 	h.flatUsed += n
@@ -187,6 +254,51 @@ func streamingSelect(s *persistedState, st *ast.SelectStmt, args []any) (*select
 	h.wb, h.pb, h.tb = new(binder), new(binder), new(binder)
 	h.scratch = make([]any, len(exprs))
 	h.keys = make([]any, len(st.OrderBy))
+	// Size the result storage from the table when the result size is
+	// predictable: with no WHERE every live row is kept, and a top-k
+	// heap never holds more than keep rows. With a WHERE the kept
+	// count is unknown, so start small and let append grow.
+	tableRows := s.Tables[catalog.Normalize(name)].Rows.Len()
+	if len(st.OrderBy) == 0 {
+		hint := 0
+		if st.Where == nil {
+			hint = tableRows
+		}
+		if keep >= 0 && int64(hint) > keep {
+			hint = int(keep)
+		}
+		if hint > 1<<20 {
+			hint = 1 << 20
+		}
+		h.flatAll = make([]any, 0, hint*len(exprs))
+	} else if h.top {
+		hint := keep
+		if int64(tableRows) < hint {
+			hint = int64(tableRows)
+		}
+		if hint > 0 {
+			h.rows = make([]streamRow, 0, hint)
+		}
+		// Only keep rows are ever carved; a full 8192-value block
+		// for a LIMIT 10 result is pure waste.
+		h.carveSize = int(min(keep*int64(len(exprs)+len(st.OrderBy)), 8192))
+	} else if len(st.OrderBy) > 0 {
+		// Kept count unknown (indexed WHERE may match a handful of
+		// rows): start with a few rows' worth and let carve grow.
+		h.carveSize = min(max((len(exprs)+len(st.OrderBy))*8, 64), 8192)
+	}
+	if st.Where == nil {
+		for _, expr := range exprs {
+			if _, _, ok := isSearchFloatCall(expr); ok {
+				n := tableRows
+				if keep >= 0 && len(st.OrderBy) == 0 && int64(n) > keep {
+					n = int(keep)
+				}
+				h.arena.reserve(n)
+				break
+			}
+		}
+	}
 	return h, simple
 }
 
@@ -206,6 +318,12 @@ func (h *selectStream) termValue(item ast.OrderByItem, out []any, ctx map[string
 		}
 	}
 	*h.tb = binder{args: h.args}
+	if f, isNull, handled, err := evalSearchFloatExpr(h.s, expr, ctx, h.tb); handled && err == nil {
+		if isNull {
+			return nil
+		}
+		return h.arena.box(f)
+	}
 	v, _ := evalExprState(h.s, expr, ctx, h.tb)
 	return v
 }
@@ -221,6 +339,17 @@ func (h *selectStream) add(vals map[string]any, _ bool) error {
 	}
 	for i, expr := range h.exprs {
 		*h.pb = h.bind // restart positional binding for every row
+		if f, isNull, handled, err := evalSearchFloatExpr(h.s, expr, vals, h.pb); handled {
+			if err != nil {
+				return err
+			}
+			if isNull {
+				h.scratch[i] = nil
+			} else {
+				h.scratch[i] = h.arena.box(f)
+			}
+			continue
+		}
 		v, err := evalExprState(h.s, expr, vals, h.pb)
 		if err != nil {
 			return err
@@ -233,10 +362,19 @@ func (h *selectStream) add(vals map[string]any, _ bool) error {
 	seq := h.seq
 	h.seq++
 	if len(h.st.OrderBy) == 0 {
-		out := h.carve(len(h.scratch))
-		copy(out, h.scratch)
-		h.rows = append(h.rows, streamRow{out: out, seq: seq})
-		if h.keep >= 0 && int64(len(h.rows)) >= h.keep {
+		// Manual doubling growth: append's ~1.25x growth for large
+		// slices allocates ~5x the final result size cumulatively.
+		if len(h.flatAll)+len(h.scratch) > cap(h.flatAll) {
+			ncap := max(cap(h.flatAll)*2, 256)
+			for ncap < len(h.flatAll)+len(h.scratch) {
+				ncap *= 2
+			}
+			grown := make([]any, len(h.flatAll), ncap)
+			copy(grown, h.flatAll)
+			h.flatAll = grown
+		}
+		h.flatAll = append(h.flatAll, h.scratch...)
+		if h.keep >= 0 && int64(h.seq) >= h.keep {
 			return errStopScan // no ORDER BY: the first keep rows are the answer
 		}
 		return nil
@@ -283,4 +421,78 @@ func (h *selectStream) finish() [][]any {
 		out[i] = h.rows[i].out
 	}
 	return out
+}
+
+// finishFlat returns the no-ORDER-BY result as one flat block,
+// applying DISTINCT and LIMIT/OFFSET in the same order the [][]any
+// path did (distinct first, then limit).
+func (h *selectStream) finishFlat() (*Rows, error) {
+	flat := h.flatAll
+	width := len(h.cols)
+	if h.st.Distinct && width > 0 {
+		flat = distinctFlatKeepFirst(width, flat)
+	}
+	flat, err := flatLimitStmt(flat, width, h.st.Limit, h.args, h.st)
+	if err != nil {
+		return nil, err
+	}
+	return isql.NewFlatRows(h.cols, flat), nil
+}
+
+func distinctFlatKeepFirst(width int, flat []any) []any {
+	seen := make(map[string]struct{}, len(flat)/width)
+	out := flat[:0]
+	for i := 0; i+width <= len(flat); i += width {
+		row := flat[i : i+width]
+		k := rowKey(width, row)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, row...)
+	}
+	return out
+}
+
+// flatLimitStmt is applyLimit for a flat block, with positional
+// parameters resolved by their place in the statement (applyFlatLimit
+// binds from zero, which is wrong when the LIMIT placeholder is not
+// the first parameter).
+func flatLimitStmt(flat []any, width int, lim *ast.LimitClause, args []any, st *ast.SelectStmt) ([]any, error) {
+	if lim == nil || width <= 0 {
+		return flat, nil
+	}
+	rowCount := int64(len(flat) / width)
+	count := rowCount
+	offset := int64(0)
+	if lim.Count != nil {
+		start := countPositionalParamsBefore(st, lim.Count.Pos())
+		v, err := evalExpr(lim.Count, nil, &binder{args: args, pos: start})
+		if err != nil {
+			return nil, err
+		}
+		count, _ = asInt(v)
+	}
+	if lim.Offset != nil {
+		start := countPositionalParamsBefore(st, lim.Offset.Pos())
+		v, err := evalExpr(lim.Offset, nil, &binder{args: args, pos: start})
+		if err != nil {
+			return nil, err
+		}
+		offset, _ = asInt(v)
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if count < 0 {
+		count = rowCount
+	}
+	if offset > rowCount {
+		return nil, nil
+	}
+	end := rowCount
+	if count < end-offset {
+		end = offset + count
+	}
+	return flat[int(offset)*width : int(end)*width], nil
 }

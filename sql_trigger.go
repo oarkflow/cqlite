@@ -319,15 +319,31 @@ type triggerContext struct {
 // The returned bool reports whether the row change should proceed.
 func fireTriggers(s *persistedState, table, event string, before bool, updateOf []string, ctx triggerContext) (proceed bool, err error) {
 	proceed = true
-	trigs := s.Catalog.TriggersFor(table, event)
-	if len(trigs) == 0 {
-		return true, nil
+	// Collect the matching triggers in firing order (name order, as
+	// Catalog.TriggersFor) without its sorted-names slice: this runs
+	// per row change. The common case is one trigger, kept on the stack.
+	table = catalog.Normalize(table)
+	type namedTrigger struct {
+		name string
+		tr   *catalog.Trigger
 	}
-	for _, tr := range trigs {
-		isBefore := tr.Timing == "before"
-		if before != isBefore {
+	var small [4]namedTrigger
+	trigs := small[:0]
+	for name, tr := range s.Catalog.Triggers {
+		if tr.Table != table || tr.Event != event || before != (tr.Timing == "before") {
 			continue
 		}
+		// Insertion sort by name; trigger counts per table are tiny.
+		i := len(trigs)
+		trigs = append(trigs, namedTrigger{name, tr})
+		for i > 0 && trigs[i-1].name > name {
+			trigs[i] = trigs[i-1]
+			i--
+		}
+		trigs[i] = namedTrigger{name, tr}
+	}
+	for _, nt := range trigs {
+		tr := nt.tr
 		if event == "update" && len(tr.UpdateOf) > 0 && !updateOfTouches(tr.UpdateOf, updateOf) {
 			continue
 		}
@@ -484,8 +500,9 @@ func insteadOfTrigger(s *persistedState, name, event string) bool {
 	if _, isView := s.Catalog.View(name); !isView {
 		return false
 	}
-	for _, tr := range s.Catalog.TriggersFor(name, event) {
-		if tr.Timing == "instead_of" {
+	norm := catalog.Normalize(name)
+	for _, tr := range s.Catalog.Triggers {
+		if tr.Table == norm && tr.Event == event && tr.Timing == "instead_of" {
 			return true
 		}
 	}
@@ -495,8 +512,7 @@ func insteadOfTrigger(s *persistedState, name, event string) bool {
 // fireInsteadOf runs the INSTEAD OF triggers for a view row change and returns
 // the number of rows the statement should report as affected.
 func fireInsteadOf(s *persistedState, name, event string, oldRow, newRow map[string]any) (int64, error) {
-	trigs := s.Catalog.TriggersFor(name, event)
-	if len(trigs) == 0 {
+	if !tableHasTriggers(s, name, event) {
 		return 0, fmt.Errorf("no INSTEAD OF %s trigger on view %s", event, name)
 	}
 	_, err := fireTriggers(s, name, event, false, nil, rowTriggerContext(oldRow, newRow))
@@ -521,6 +537,21 @@ func tableHasTriggers(s *persistedState, table, event string) bool {
 	table = catalog.Normalize(table)
 	for _, tr := range s.Catalog.Triggers {
 		if tr.Table == table && tr.Event == event {
+			return true
+		}
+	}
+	return false
+}
+
+// tableHasAnyTrigger reports whether any trigger is attached to a table,
+// for direct-write gates that must not bypass trigger firing.
+func tableHasAnyTrigger(s *persistedState, table string) bool {
+	if s == nil || s.Catalog.Triggers == nil {
+		return false
+	}
+	table = catalog.Normalize(table)
+	for _, tr := range s.Catalog.Triggers {
+		if tr.Table == table {
 			return true
 		}
 	}

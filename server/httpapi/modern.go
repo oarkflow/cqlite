@@ -407,15 +407,7 @@ func (s *Server) hAsOf(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	out := rows.Values
-	if rows.Width > 0 {
-		out = [][]any{}
-		for row, more := rows.Next(); more; row, more = rows.Next() {
-			out = append(out, append([]any(nil), row...))
-		}
-	} else if out == nil {
-		out = [][]any{}
-	}
+	out := rowsSlice(rows)
 	cols := rows.Columns
 	if cols == nil {
 		cols = []string{}
@@ -700,10 +692,7 @@ func (s *Server) hBranchQuery(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		out := [][]any{}
-		for row, more := rows.Next(); more; row, more = rows.Next() {
-			out = append(out, append([]any(nil), row...))
-		}
+		out := rowsSlice(rows)
 		ok(w, map[string]any{"columns": rows.Columns, "rows": out})
 		return nil
 	})

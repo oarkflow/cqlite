@@ -131,6 +131,22 @@ func pkColumns(t *catalog.Table) []string {
 	return out
 }
 
+// tableColumnNames returns a table's real name and column names (one
+// allocation) without cloning the whole catalog entry like userTable.
+func (d *DB) tableColumnNames(name string) (string, []string, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	t, ok := d.state.Catalog.Table(name)
+	if !ok {
+		return "", nil, false
+	}
+	cols := make([]string, len(t.Columns))
+	for i, c := range t.Columns {
+		cols[i] = c.Name
+	}
+	return t.Name, cols, true
+}
+
 func (d *DB) tableExists(name string) bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()

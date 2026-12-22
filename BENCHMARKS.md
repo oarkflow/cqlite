@@ -675,3 +675,52 @@ core flat []any scan materialization. `WHERE pk IN (...)` with
 mostly-absent values and concurrent RETURNING capture were found
 unsafe/slow in core; RETURNING is fixed (serialized), IN-absent is
 avoided by sync and remains a core planner item.
+
+## Remaining-floors pass — 2026-12-22 (shared VM, Go 1.25.5)
+
+Before/after `-benchmem`; allocs/B exact, ns/op directional.
+Baselines are v2.7.0 numbers (worker-measured where noted).
+
+| Benchmark | Before allocs/B | After allocs/B |
+|---|---:|---:|
+| PK IN params, 128 absent ids | 1,280,051 / 10.25 MB | **178 / 9.1 KB** |
+| PK IN literals, 128 absent | 189 / 23.3 KB (~178ms) | 190 / 25.7 KB (**0.12ms**) |
+| IN-subquery scan 24k rows | 27,812 | **110** |
+| SearchTextScan5k (SQL) | 5,059 / 1.50 MB | **42 / 210 KB** |
+| SearchSimilarity32dScan5k | 5,059 / 1.51 MB | **43 / 212 KB** |
+| SearchHybridTop10of5k | 15,079 | **76** |
+| graph filter-count | 27 / 1.13 MB | 54 / **145 KB** |
+| shard GatherFallback | 112,102 / 21.0 MB | **28,762 / 10.1 MB** |
+| SyncReplicate1000Changes | 51,985 / 5.69 MB | **10,748 / 1.81 MB** |
+| EventsConsume1Worker | 37,815 / 3.36 MB | **7,559 / 1.58 MB** |
+| BranchDiffAndMerge | 42,255 / 7.51 MB | **7,683 / 6.31 MB** |
+| ImportCSV10k (probe) | 47,455 | **359** |
+| LiveSnapshot10k map / typed | 20,085 / 89 | 20,085 (API floor) / **89** |
+| TemporalHistoryOfRow | 86 / 140 KB | 86 / **10.4 KB** |
+| ClusterExecSingleNode | 185 / 156 KB | 183 / **23.7 KB** |
+| CoreInsertAutocommit | 11 / 1,049 B | **7 / 759 B** |
+| sambandha MultiHop | 542 | **95** |
+| lsm Scan1000 | 1,052 | **53** |
+| columnar group-by-two | 439 / 722 KB | **172 / 35 KB** |
+| AdvisorRecommend500Shapes | 2,038 | **61** |
+| ViewAggregateIncrementalApply | 2,533 | **561** |
+
+Solutions: PK IN direct index probes + literal memo; IN-subquery
+probes/cached candidate set; typed float search evaluation with
+shared arena; typed column scan API for graph; bulk positioned
+insert (`BulkInsert`/`BulkInsertOwned`) + ephemeral `ScratchDB`
+for shard gather/CSV; direct positioned sync/events apply with
+strict gates and SQL fallback; encoded branch base snapshot with
+encoded-compare diff; geometric WAL/log chunk growth (a fixed
+128 KiB chunk was the cluster-write byte floor); arena/SoA/pooling
+in sambandha/lsm/columnar.
+
+Irreducible floors, honestly: live map snapshot 2 allocs/row and
+sambandha aggregate ~4 allocs/group are result-API shape
+(`map[string]any`); sambandha insert/path parse per statement +
+hash-chained fact-log durability; search bytes are the result
+itself; shard gather remaining allocs are the final query;
+sync/events remainder is log-image decode/encode + index
+maintenance; matview refresh bound by core GROUP BY scan + tx
+clone; tiny query 11 allocs (literal/scalar + marker stat).
+Rerun ns/op on target hardware.

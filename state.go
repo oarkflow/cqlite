@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/oarkflow/cqlite/internal/btree"
@@ -229,7 +230,15 @@ func newState() persistedState {
 
 func (s persistedState) clone() persistedState {
 	out := persistedState{
-		Catalog:       catalog.New(),
+		// Sized maps. Views/VirtualTables/Triggers must be non-nil:
+		// catalog Create* methods have value receivers, so a lazily
+		// allocated map would be lost and CREATE VIEW would vanish.
+		Catalog: catalog.Catalog{
+			Tables:        make(map[string]*catalog.Table, len(s.Catalog.Tables)),
+			Views:         make(map[string]*catalog.View, len(s.Catalog.Views)),
+			VirtualTables: make(map[string]*catalog.VirtualTable, len(s.Catalog.VirtualTables)),
+			Triggers:      make(map[string]*catalog.Trigger, len(s.Catalog.Triggers)),
+		},
 		Tables:        make(map[string]*tableData, len(s.Tables)),
 		NextTx:        s.NextTx,
 		Pragmas:       s.Pragmas,
@@ -249,7 +258,6 @@ func (s persistedState) clone() persistedState {
 		out.Catalog.Views[name] = &cp
 	}
 	if len(s.Catalog.VirtualTables) > 0 {
-		out.Catalog.VirtualTables = make(map[string]*catalog.VirtualTable, len(s.Catalog.VirtualTables))
 		for name, vt := range s.Catalog.VirtualTables {
 			cp := *vt
 			cp.Columns = append([]string(nil), vt.Columns...)
@@ -264,7 +272,6 @@ func (s persistedState) clone() persistedState {
 		}
 	}
 	if len(s.Catalog.Triggers) > 0 {
-		out.Catalog.Triggers = make(map[string]*catalog.Trigger, len(s.Catalog.Triggers))
 		for name, trg := range s.Catalog.Triggers {
 			cp := *trg
 			cp.UpdateOf = append([]string(nil), trg.UpdateOf...)
@@ -762,12 +769,11 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 	// state's slice (transaction snapshot), and copyRow relies on the flag
 	// to copy-on-write. Clearing it here leaked uncommitted updates into
 	// the source state and made delta-WAL diffs miss changes.
-	idxs := runtimeIndexes(schema)
-	for _, idx := range idxs {
+	forEachRuntimeIndex(schema, func(idx catalog.Index) {
 		if len(idx.Columns) > 0 {
 			t.indexes[idx.Name] = t.newTree()
 		}
-	}
+	})
 	for i, row := range t.Rows.All() {
 		t.Rows.Ref(i).ensurePositioned(schema)
 		row = t.Rows.At(i)
@@ -777,12 +783,11 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 		if row.Deleted != 0 {
 			continue
 		}
-		for _, idx := range idxs {
-			if len(idx.Columns) == 0 {
-				continue
+		forEachRuntimeIndex(schema, func(idx catalog.Index) {
+			if len(idx.Columns) > 0 {
+				t.addIndexPosition(schema, idx, i)
 			}
-			t.addIndexPosition(schema, idx, i)
-		}
+		})
 	}
 }
 
@@ -901,11 +906,21 @@ func (t *tableData) addRuntime(schema *catalog.Table, pos int) {
 	if row.Deleted != 0 {
 		return
 	}
-	for _, idx := range runtimeIndexes(schema) {
-		if len(idx.Columns) == 0 {
-			continue
+	// forEachRuntimeIndex inlined: a closure here escapes per row.
+	for _, idx := range schema.Indexes {
+		if len(idx.Columns) > 0 {
+			t.addIndexPosition(schema, idx, pos)
 		}
-		t.addIndexPosition(schema, idx, pos)
+	}
+	for _, c := range schema.Columns {
+		if idx, ok := uniqueColumnIndex(schema, c); ok {
+			t.addIndexPosition(schema, idx, pos)
+		}
+	}
+	for _, idx := range schema.Indexes {
+		if sh, ok := uniqueIndexShadow(schema, idx); ok {
+			t.addIndexPosition(schema, sh, pos)
+		}
 	}
 }
 
@@ -970,7 +985,35 @@ func uniqueColumnIndex(t *catalog.Table, col catalog.Column) (catalog.Index, boo
 	}
 	// Expression carries the collation for indexRuntimeKey; these indexes are
 	// never stored in the catalog, so it is not mistaken for an expression index.
-	return catalog.Index{Name: uniqueColumnPrefix + col.Name, Columns: []string{col.Name}, Unique: true, Expression: col.Collation}, true
+	return catalog.Index{Name: runtimeIndexName(uniqueColumnPrefix, col.Name), Columns: singleColumnSlice(col.Name), Unique: true, Expression: col.Collation}, true
+}
+
+// singleColumnSlices interns []string{name} for uniqueColumnIndex, which
+// runs per inserted row. Callers only read the slice (appending would
+// reallocate: cap == len).
+var singleColumnSlices sync.Map // string -> []string
+
+func singleColumnSlice(name string) []string {
+	if v, ok := singleColumnSlices.Load(name); ok {
+		return v.([]string)
+	}
+	actual, _ := singleColumnSlices.LoadOrStore(name, []string{name})
+	return actual.([]string)
+}
+
+// runtimeIndexNames interns runtime-only index names: uniqueColumnIndex
+// and uniqueIndexShadow run per inserted row (through addRuntime), and
+// concatenating the name allocated a string every time. The cache is
+// bounded by the distinct index/column names a process ever sees.
+var runtimeIndexNames sync.Map // [2]string{prefix, name} -> string
+
+func runtimeIndexName(prefix, name string) string {
+	key := [2]string{prefix, name}
+	if v, ok := runtimeIndexNames.Load(key); ok {
+		return v.(string)
+	}
+	actual, _ := runtimeIndexNames.LoadOrStore(key, prefix+name)
+	return actual.(string)
 }
 
 // uniqueIndexPrefix names the runtime-only twin of a declared UNIQUE index. The
@@ -983,11 +1026,57 @@ func uniqueIndexShadow(t *catalog.Table, idx catalog.Index) (catalog.Index, bool
 	if !idx.Unique || len(idx.Columns) == 0 || idx.Expression != "" {
 		return catalog.Index{}, false
 	}
-	colls := make([]string, len(idx.Columns))
+	// Expression holds one collation per column, comma separated. The
+	// common all-default case needs no slice or join: indexRuntimeKeyFrom
+	// reads empty collations back out of the commas.
+	expr := ""
 	for i, c := range idx.Columns {
-		colls[i] = strings.ToUpper(columnCollation(t, c))
+		coll := columnCollation(t, c)
+		if coll == "" {
+			continue
+		}
+		colls := make([]string, len(idx.Columns))
+		for j, c2 := range idx.Columns {
+			colls[j] = strings.ToUpper(columnCollation(t, c2))
+		}
+		_ = i
+		expr = strings.Join(colls, ",")
+		break
 	}
-	return catalog.Index{Name: uniqueIndexPrefix + idx.Name, Columns: idx.Columns, Unique: true, Expression: strings.Join(colls, ",")}, true
+	if expr == "" && len(idx.Columns) > 1 {
+		// Literal commas: strings.Repeat would allocate per call, and
+		// this runs per inserted row through forEachRuntimeIndex.
+		switch len(idx.Columns) {
+		case 2:
+			expr = ","
+		case 3:
+			expr = ",,"
+		case 4:
+			expr = ",,,"
+		default:
+			expr = strings.Repeat(",", len(idx.Columns)-1)
+		}
+	}
+	return catalog.Index{Name: runtimeIndexName(uniqueIndexPrefix, idx.Name), Columns: idx.Columns, Unique: true, Expression: expr}, true
+}
+
+// forEachRuntimeIndex visits the table's declared indexes plus the
+// runtime-only ones, in runtimeIndexes order, without building the slice:
+// addRuntime runs it per inserted row.
+func forEachRuntimeIndex(t *catalog.Table, fn func(catalog.Index)) {
+	for _, ix := range t.Indexes {
+		fn(ix)
+	}
+	for _, c := range t.Columns {
+		if ix, ok := uniqueColumnIndex(t, c); ok {
+			fn(ix)
+		}
+	}
+	for _, ix := range t.Indexes {
+		if sh, ok := uniqueIndexShadow(t, ix); ok {
+			fn(sh)
+		}
+	}
 }
 
 // runtimeIndexes is the table's declared indexes plus the runtime-only ones.
@@ -1211,7 +1300,10 @@ func (t *tableData) addIndexPosition(schema *catalog.Table, idx catalog.Index, p
 		tr = t.newTree()
 		t.indexes[idx.Name] = tr
 	}
-	key := []byte(indexRuntimeKeyRow(idx, schema, t.Rows.At(pos)))
+	// Build the key in a stack buffer; only a brand-new tree entry needs
+	// an owned copy, the append-to-existing path just probes with it.
+	var small [64]byte
+	key := appendIndexRuntimeKeyRow(small[:0], idx, schema, t.Rows.At(pos))
 	var prefix [8]byte
 	var suffix [8]byte
 	found := false
@@ -1230,7 +1322,12 @@ func (t *tableData) addIndexPosition(schema *catalog.Table, idx catalog.Index, p
 	if found && tr.AppendValue(key, prefix[:], suffix[:]) {
 		return
 	}
-	tr.PutOwned(key, encodeIndexPositions([]int{pos}))
+	owned := make([]byte, len(key))
+	copy(owned, key)
+	var positions [16]byte
+	binary.LittleEndian.PutUint64(positions[:8], 1)
+	binary.LittleEndian.PutUint64(positions[8:], uint64(pos))
+	tr.PutOwned(owned, append([]byte(nil), positions[:]...))
 }
 
 func (t *tableData) lookupIndexPositions(indexName, key string) []int {
@@ -1329,6 +1426,73 @@ func indexRuntimeKeyFrom(idx catalog.Index, value func(string) any) string {
 		key[start], key[start+1], key[start+2], key[start+3] = byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
 	}
 	return string(key)
+}
+
+// appendValueEqualityKey is valueEqualityKey appended to dst.
+func appendValueEqualityKey(dst []byte, collation string, v any) []byte {
+	if f, ok := asFloat(v); ok {
+		if f == 0 {
+			f = 0 // -0 == 0
+		}
+		dst = append(dst, "n:"...)
+		return strconv.AppendFloat(dst, f, 'g', -1, 64)
+	}
+	switch x := v.(type) {
+	case nil:
+		return append(dst, "z:"...)
+	case string:
+		switch strings.ToUpper(collation) {
+		case "NOCASE":
+			x = strings.ToLower(x)
+		case "RTRIM":
+			x = strings.TrimRight(x, " ")
+		}
+		dst = append(dst, "s:"...)
+		return append(dst, x...)
+	case []byte:
+		dst = append(dst, "x:"...)
+		return append(dst, x...)
+	}
+	dst = append(dst, "o:"...)
+	return append(dst, fmt.Sprintf("%#v", v)...)
+}
+
+// appendIndexRuntimeKeyRow is indexRuntimeKeyRow appended to dst, so the
+// per-insert index maintenance builds no intermediate string.
+func appendIndexRuntimeKeyRow(dst []byte, idx catalog.Index, schema *catalog.Table, row rowVersion) []byte {
+	value := func(col string) any { return row.value(schema, col) }
+	if strings.HasPrefix(idx.Name, uniqueColumnPrefix) && len(idx.Columns) == 1 {
+		return appendValueEqualityKey(dst, idx.Expression, value(idx.Columns[0]))
+	}
+	if strings.HasPrefix(idx.Name, uniqueIndexPrefix) {
+		// Expression holds one collation per column, comma separated;
+		// walk it without splitting into a slice.
+		expr := idx.Expression
+		for i, c := range idx.Columns {
+			if i > 0 {
+				dst = append(dst, 0)
+			}
+			coll := expr
+			if j := strings.IndexByte(expr, ','); j >= 0 {
+				coll, expr = expr[:j], expr[j+1:]
+			} else {
+				expr = ""
+			}
+			dst = appendValueEqualityKey(dst, coll, value(c))
+		}
+		return dst
+	}
+	if len(idx.Columns) == 1 {
+		return appendRuntimeKey(dst, value(idx.Columns[0]))
+	}
+	for _, col := range idx.Columns {
+		start := len(dst)
+		dst = append(dst, 0, 0, 0, 0)
+		dst = appendRuntimeKey(dst, value(col))
+		n := uint32(len(dst) - start - 4)
+		dst[start], dst[start+1], dst[start+2], dst[start+3] = byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
+	}
+	return dst
 }
 
 // compositeKeyPart appends one column's key, preceded by its 4-byte length.

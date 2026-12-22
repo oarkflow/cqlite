@@ -566,7 +566,7 @@ func (s *Server) handleRequest(ctx context.Context, f frame, send func(frame), s
 		if !ok {
 			break
 		}
-		chunk = append(chunk, append([]any(nil), row...))
+		chunk = append(chunk, row) // Next rows are disjoint segments, encoded before reuse
 		if len(chunk) == rowsPerChunk {
 			if !flush() {
 				return

@@ -3639,6 +3639,7 @@ func rowConflictsForReplace(s *persistedState, t *catalog.Table, existing, incom
 }
 
 func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, error) {
+	defer withLitMemo(s)()
 	defer withStmtArgs(s, args)()
 	if st.With != nil {
 		// WITH ... INSERT/UPDATE/DELETE: the CTEs are visible to the
@@ -3935,6 +3936,7 @@ func prefilterWhere(s *persistedState, t *catalog.Table, data *tableData, positi
 }
 
 func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, error) {
+	defer withLitMemo(s)()
 	defer withStmtArgs(s, args)()
 	if st.With != nil {
 		// WITH ... INSERT/UPDATE/DELETE: the CTEs are visible to the
@@ -4603,19 +4605,27 @@ func execNoFromSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows,
 	return isql.NewFlatRows(names, flat), true, nil
 }
 
+// withLitMemo installs a per-statement literal memo: a literal
+// evaluated once (an IN-list probe, say) is not re-boxed for every
+// row the WHERE is re-applied to. Restores the previous memo, so
+// nested statements (triggers, subqueries) cannot clear an outer one.
+func withLitMemo(s *persistedState) func() {
+	prev := s.litMemo
+	s.litMemo = make(map[*ast.Literal]any)
+	return func() { s.litMemo = prev }
+}
+
 func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error) {
 	if rows, ok, err := execJoinPipeline(s, st, args); ok || err != nil {
 		return rows, err
 	}
 	stream, streamRef := streamingAggregate(s, st, args)
-	defer func() { s.litMemo = nil }()
+	defer withLitMemo(s)()
 	var rowStream *selectStream
 	if stream != nil {
-		s.litMemo = make(map[*ast.Literal]any)
 		s.scanSink = func(vals map[string]any) error { return stream.add(vals, false) }
 		s.scanSinkRef = streamRef
 	} else if rowStream, streamRef = streamingSelect(s, st, args); rowStream != nil {
-		s.litMemo = make(map[*ast.Literal]any)
 		s.scanSink = func(vals map[string]any) error { return rowStream.add(vals, false) }
 		s.scanSinkRef = streamRef
 	}
@@ -4637,6 +4647,9 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 				}
 				return nil, err
 			}
+		}
+		if len(st.OrderBy) == 0 {
+			return rowStream.finishFlat()
 		}
 		out := rowStream.finish()
 		if st.Distinct {
@@ -4732,6 +4745,15 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 	// ordinals and aliases, then rows are reordered together with their input
 	// contexts so ORDER BY can also reference columns that are not selected.
 	out := make([][]any, 0, len(filtered))
+	var arena floatArena // typed search scores, boxed without per-row allocs
+	if winVals == nil {
+		for _, expr := range exprs {
+			if _, _, ok := isSearchFloatCall(expr); ok {
+				arena.reserve(len(filtered))
+				break
+			}
+		}
+	}
 	for i, row := range filtered {
 		values := make([]any, len(exprs))
 		rowBind := bind // restart positional binding for every row
@@ -4740,6 +4762,11 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 			var err error
 			if winVals != nil {
 				v, err = evalExprWithWindows(s, expr, row.Values, winVals, i, &rowBind)
+			} else if f, isNull, handled, ferr := evalSearchFloatExpr(s, expr, row.Values, &rowBind); handled {
+				err = ferr
+				if !isNull && err == nil {
+					v = arena.box(f)
+				}
 			} else {
 				v, err = evalExprState(s, expr, row.Values, &rowBind)
 			}
@@ -5783,6 +5810,14 @@ func candidatePositions(s *persistedState, table string, data *tableData, where 
 		if rcol, start, end, rok, rerr := indexedRangePredicate(where, args); rerr == nil && rok {
 			return rangeCandidatePositions(s, table, data, rcol, start, end)
 		}
+		// pk IN (...): probe each value (UPDATE/DELETE ... WHERE pk IN
+		// is the sync delete shape). Candidates are a superset; the
+		// caller still evaluates the whole WHERE on them.
+		if t, tok := s.Catalog.Table(table); tok {
+			if pos, ok := pkInListConjunctPositions(s, t, data, where, args); ok {
+				return pos
+			}
+		}
 		return nil
 	}
 	t, _ := s.Catalog.Table(table)
@@ -6508,6 +6543,13 @@ func buildRowSetForSelect(s *persistedState, st *ast.SelectStmt, args []any) ([]
 							t, _ := s.Catalog.Table(name)
 							return t, rows, true, err
 						}
+					} else if _, _, ok := inListColumn(e); ok {
+						// pk IN (...): direct probes per value instead of
+						// scanning and re-evaluating the list per row.
+						if rows, used, err := buildInListRows(s, simple, e, args); used || err != nil {
+							t, _ := s.Catalog.Table(name)
+							return t, rows, true, err
+						}
 					}
 					return nil, nil, false, nil
 				}
@@ -6566,10 +6608,21 @@ func selectedLeafColumns(s *persistedState, st *ast.SelectStmt) map[*ast.SimpleT
 					}
 					qualified[alias][col] = struct{}{}
 				}
-			case *ast.SubqueryExpr, *ast.ExistsExpr, *ast.SelectStmt:
+			case *ast.SubqueryExpr:
+				// An uncorrelated subquery reads no outer columns, so
+				// the outer row context can still be narrowed; a
+				// correlated one may reference any outer column.
+				if !s.subqueryIsUncorrelated(x.Subq) {
+					unsafe = true
+				}
+			case *ast.ExistsExpr:
+				if !s.subqueryIsUncorrelated(x.Subq) {
+					unsafe = true
+				}
+			case *ast.SelectStmt:
 				unsafe = true
 			case *ast.InExpr:
-				if x.Subq != nil {
+				if x.Subq != nil && !s.subqueryIsUncorrelated(x.Subq) {
 					unsafe = true
 				}
 			case *ast.FuncCall:
@@ -7351,7 +7404,7 @@ func viewRowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row []a
 			v = row[i]
 		}
 		vals[col.Name] = v
-		vals[alias+"."+col.Name] = v
+		vals[qualifiedKey(alias, col.Name)] = v
 	}
 	return rowContext{Values: vals}
 }
@@ -7376,6 +7429,32 @@ func rowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row rowVers
 
 var rowidAliasNames = [...]string{"rowid", "_rowid_", "oid"}
 
+// Qualified row-context keys ("alias.col") are the same strings for
+// every row of every scan; concatenating them per row was several
+// allocations per row on star/unsafe scans. Cache them process-wide:
+// the key space is bounded by (alias, column) pairs in schemas.
+var qualifiedKeyCache = struct {
+	sync.RWMutex
+	m map[[2]string]string
+}{m: map[[2]string]string{}}
+
+func qualifiedKey(alias, col string) string {
+	k := [2]string{alias, col}
+	qualifiedKeyCache.RLock()
+	v, ok := qualifiedKeyCache.m[k]
+	qualifiedKeyCache.RUnlock()
+	if ok {
+		return v
+	}
+	v = alias + "." + col
+	qualifiedKeyCache.Lock()
+	if len(qualifiedKeyCache.m) < 65536 {
+		qualifiedKeyCache.m[k] = v
+	}
+	qualifiedKeyCache.Unlock()
+	return v
+}
+
 // fillRowContext writes the keys of one row into vals. It is the body of
 // rowToContext, split out so a scan can reuse one scratch map to test a row
 // before deciding to keep it.
@@ -7399,7 +7478,7 @@ func fillRowContext(vals map[string]any, name string, r *ast.SimpleTable, t *cat
 		// Qualified keys use the alias only: with a self-join the table
 		// name would collide between the two instances.
 		if use&leafQualifiedKey != 0 {
-			vals[alias+"."+col.Name] = v
+			vals[qualifiedKey(alias, col.Name)] = v
 		}
 	}
 	var rid any // boxed lazily, once, only if a rowid alias is wanted
@@ -7415,7 +7494,7 @@ func fillRowContext(vals map[string]any, name string, r *ast.SimpleTable, t *cat
 			vals[rowidName] = rid
 		}
 		if use&leafQualifiedKey != 0 {
-			vals[alias+"."+rowidName] = rid
+			vals[qualifiedKey(alias, rowidName)] = rid
 		}
 	}
 }
@@ -9072,21 +9151,7 @@ func callScalarFuncDirect(name string, a0, a1, a2, a3 any, n int) (value any, ha
 // name must win: unless the registry still holds the original function,
 // handled is false and the caller takes the slice path.
 func callSearchFuncDirect(name string, a0, a1, a2, a3 any, n int) (value any, handled bool, err error) {
-	var orig ScalarFunc
-	switch name {
-	case "text_score":
-		orig = fnTextScore
-	case "similarity":
-		orig = fnSimilarity
-	case "hybrid_score":
-		orig = fnHybridScore
-	case "fuzzy_match":
-		orig = fnFuzzyMatch
-	case "levenshtein":
-		orig = fnLevenshtein
-	}
-	registered, ok := userFuncs.Load(name)
-	if !ok || reflect.ValueOf(registered.(ScalarFunc)).Pointer() != reflect.ValueOf(orig).Pointer() {
+	if !searchFuncIsOriginal(name) {
 		return nil, false, nil
 	}
 	switch name {
@@ -9555,6 +9620,9 @@ func evalExprState(s *persistedState, expr ast.Expr, row map[string]any, b *bind
 	}
 	switch e := expr.(type) {
 	case *ast.BinaryExpr:
+		if v, handled, err := evalSearchComparison(s, e, row, b); handled {
+			return v, err
+		}
 		left, err := evalExprState(s, e.Left, row, b)
 		if err != nil {
 			return nil, err
@@ -9794,6 +9862,12 @@ func evalInExprState(s *persistedState, e *ast.InExpr, row map[string]any, b *bi
 		} else if len(subCols) != want {
 			return nil, fmt.Errorf("sub-select returns %d columns - expected %d", len(subCols), want)
 		}
+		if !in.probeIsRow {
+			if found, sawNull, count, ok := s.inSubqueryLookup(e, flat, width, vals, v, in.collate); ok {
+				in.found, in.sawNull, in.count = found, sawNull, count
+				goto inDone
+			}
+		}
 		if width > 0 {
 			for i := 0; i+width <= len(flat); i += width {
 				if err := in.considerSubrow(flat[i : i+width]); err != nil {
@@ -9818,6 +9892,7 @@ func evalInExprState(s *persistedState, e *ast.InExpr, row map[string]any, b *bi
 			}
 		}
 	}
+inDone:
 	if in.count == 0 {
 		return sqlBool(e.Not), nil
 	}

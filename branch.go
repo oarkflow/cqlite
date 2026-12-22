@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/oarkflow/cqlite/internal/catalog"
+	"github.com/oarkflow/cqlite/internal/pager"
 )
 
 // Branches.
@@ -47,6 +49,17 @@ type Branch struct {
 	// snapshot through it still refreshes if the base files change.
 	baseMu sync.Mutex
 	baseDB *DB
+	// baseSnaps caches decoded/encoded base table snapshots between
+	// Diff and Merge, keyed by table name and valid only for
+	// baseSnapGen (the base handle's applied tx + schema version at
+	// capture). A Diff followed by a Merge previously re-snapshotted
+	// the base (and, before the handle cache, re-decoded it); the
+	// snapshot rows are never mutated by diff/merge, so sharing the
+	// slab is safe. Cleared when the base advances (closeBase) or
+	// when a WAL refresh shows the base files changed underneath.
+	baseSnaps   map[string]*tableSnap
+	baseSnapGen [2]uint64
+	baseSnapOK  bool
 }
 
 // openBase returns the cached read-only base handle, opening it on
@@ -74,6 +87,56 @@ func (b *Branch) closeBase() {
 		b.baseDB.Close()
 		b.baseDB = nil
 	}
+	b.baseSnaps = nil
+	b.baseSnapOK = false
+}
+
+// baseGeneration identifies the base snapshot the cached table
+// snapshots were taken from: the applied transaction and the schema
+// version. Either changing means the base files were replaced or
+// written since the cache was filled.
+func baseGeneration(base *DB) [2]uint64 {
+	base.mu.RLock()
+	defer base.mu.RUnlock()
+	return [2]uint64{base.applied, uint64(base.state.Pragmas.SchemaVer)}
+}
+
+// snapshotBaseTable snapshots one base table, reusing the cached
+// snapshot when the base generation is unchanged. The WAL is
+// refreshed first so a base changed on disk is never served stale.
+func (b *Branch) snapshotBaseTable(ctx context.Context, name string) (*tableSnap, error) {
+	base, err := b.openBase()
+	if err != nil {
+		return nil, err
+	}
+	if err := base.refreshIfWALChanged(ctx); err != nil {
+		return nil, err
+	}
+	gen := baseGeneration(base)
+	b.baseMu.Lock()
+	if b.baseSnapOK && b.baseSnapGen == gen {
+		if snap, ok := b.baseSnaps[name]; ok {
+			b.baseMu.Unlock()
+			return snap, nil
+		}
+	}
+	b.baseMu.Unlock()
+	snap, err := snapshotTable(ctx, base, name)
+	if err != nil {
+		return nil, err
+	}
+	// Only cache if the base did not move while snapshotting.
+	if baseGeneration(base) == gen {
+		b.baseMu.Lock()
+		if !b.baseSnapOK || b.baseSnapGen != gen {
+			b.baseSnaps = make(map[string]*tableSnap)
+			b.baseSnapGen = gen
+			b.baseSnapOK = true
+		}
+		b.baseSnaps[name] = snap
+		b.baseMu.Unlock()
+	}
+	return snap, nil
 }
 
 const branchesDDL = `CREATE TABLE IF NOT EXISTS _cq_branches (name TEXT PRIMARY KEY, dir TEXT NOT NULL, created INTEGER, expires INTEGER)`
@@ -387,8 +450,153 @@ type tableSnap struct {
 	idx  string // index signature (names, columns, uniqueness)
 	sig  string // column signature: ALTER TABLE does not rewrite the stored CREATE text
 	pk   []string
-	rows map[any][]any
+	rows map[any]snapRow
 	cols []string
+	// schema is the catalog table the snapshot was taken from, kept
+	// for decoding encoded rows on demand and for re-encoding
+	// positional rows for the encoded compare. It is a copy
+	// (userTable), so later DDL on the source does not mutate it.
+	schema *catalog.Table
+	// colIDs are the stable column IDs in cols order. Encoded rows
+	// are only byte-comparable across snapshots whose column IDs
+	// (and column order) agree.
+	colIDs []uint32
+	// encoded: rows carry enc (the stored row-codec bytes) instead
+	// of pos, because the table was still lazily loaded and decoding
+	// every row just to compare it was the dominant Diff cost
+	// (~24k allocs for a 5k-row base: a Pos slice, a string and
+	// several boxed scalars per row, plus runtime-tree rebuild).
+	// Unchanged rows are recognised by re-encoding the other side's
+	// row into a reusable buffer and comparing bytes; only rows
+	// whose bytes differ are decoded, and then compared with the
+	// exact positional semantics, so the fast path can only ever
+	// prove equality, never difference.
+	encoded bool
+	// hasMeta: rows carry their stored rowid/created, so a positional
+	// row can be re-encoded byte-identically to its stored form.
+	// False for SELECT snapshots, which do not see either.
+	hasMeta bool
+}
+
+// snapRow is one snapshot row: positional values, or the encoded
+// stored bytes when the snapshot is encoded (pos is then nil until
+// decoded on demand by materialize).
+type snapRow struct {
+	pos     []any
+	enc     []byte
+	rowid   int64
+	created uint64
+}
+
+// materialize returns the row's positional values, decoding the
+// encoded form if needed. The decoded slice is not retained in the
+// snapshot (changed rows are few; retaining would need a write to a
+// possibly cached, shared snapshot).
+func (snap *tableSnap) materialize(r snapRow) []any {
+	if r.pos != nil {
+		return r.pos
+	}
+	if r.enc == nil {
+		return nil
+	}
+	row, err := decodeRowVersionLazy(snap.schema, r.enc)
+	if err != nil {
+		// Unreachable for snapshots built by fillEncoded, which
+		// structurally validates every encoded row before accepting
+		// it (so corruption is reported at snapshot time, as the
+		// decode-everything path reported it). Keep a defined
+		// result rather than a panic if that ever changes.
+		return make([]any, len(snap.cols))
+	}
+	pos := row.Pos
+	if len(pos) < len(snap.cols) {
+		full := make([]any, len(snap.cols))
+		copy(full, pos)
+		for i := len(pos); i < len(snap.cols); i++ {
+			full[i] = row.value(snap.schema, snap.cols[i])
+		}
+		return full
+	}
+	return pos
+}
+
+// materializeBatch returns positional values for a batch of rows,
+// decoding encoded rows into shared slabs (one Pos slab, one value
+// arena) instead of a Pos slice, a string and several boxed scalars
+// per row. Changed rows are the only ones ever decoded, but a merge
+// with hundreds of them still paid ~5 allocs/row for the decode
+// alone. Rows already positional are returned as-is. Encoded rows
+// were structurally validated by fillEncoded, so the decode here
+// cannot fail; it mirrors decodeRowVersionV2 exactly (column-ID
+// mapping, unknown IDs skipped, last value wins).
+func (snap *tableSnap) materializeBatch(rows []snapRow) [][]any {
+	out := make([][]any, len(rows))
+	enc := 0
+	for _, r := range rows {
+		if r.pos == nil && r.enc != nil {
+			enc++
+		}
+	}
+	if enc == 0 {
+		for i, r := range rows {
+			out[i] = r.pos
+		}
+		return out
+	}
+	width := len(snap.cols)
+	slab := make([]any, enc*width)
+	arena := newValueArena(enc * width)
+	off := 0
+	for i, r := range rows {
+		if r.pos != nil || r.enc == nil {
+			out[i] = r.pos
+			continue
+		}
+		dst := slab[off : off+width : off+width]
+		off += width
+		out[i] = dst
+		rest := r.enc[len(rowCodecV2Magic):]
+		next := func() uint64 {
+			v, n := binary.Uvarint(rest)
+			rest = rest[n:]
+			return v
+		}
+		nextZ := func() int64 {
+			v, n := binary.Varint(rest)
+			rest = rest[n:]
+			return v
+		}
+		nextZ() // rowid
+		next()  // created
+		next()  // deleted
+		count := next()
+		for j := uint64(0); j < count; j++ {
+			colID := next()
+			tag := rest[0]
+			rest = rest[1:]
+			var v any
+			switch tag {
+			case rowValueNull:
+			case rowValueInteger:
+				v = arena.int64(nextZ())
+			case rowValueReal:
+				v = arena.float64(math.Float64frombits(binary.LittleEndian.Uint64(rest[:8])))
+				rest = rest[8:]
+			case rowValueText, rowValueBlob:
+				n := next()
+				if tag == rowValueText {
+					v = arena.text(rest[:n])
+				} else {
+					v = arena.blob(rest[:n])
+				}
+				rest = rest[n:]
+			}
+			if idx, ok := snap.schema.ColumnByID(uint32(colID)); ok && idx < width {
+				dst[idx] = v
+			}
+		}
+	}
+	return out
 }
 
 func userTables(d *DB) []string {
@@ -410,12 +618,15 @@ func snapshotTable(ctx context.Context, d *DB, name string) (*tableSnap, error) 
 	if err != nil {
 		return nil, err
 	}
-	snap := &tableSnap{sql: normalizeSQLText(t.SQL), pk: pkColumns(t)}
+	t.EnsureColumnIDs()
+	snap := &tableSnap{sql: normalizeSQLText(t.SQL), pk: pkColumns(t), schema: t}
 	var sig strings.Builder
 	snap.cols = make([]string, len(t.Columns))
+	snap.colIDs = make([]uint32, len(t.Columns))
 	generated := false
 	for i, c := range t.Columns {
 		snap.cols[i] = c.Name
+		snap.colIDs[i] = c.ID
 		if c.Generated != "" {
 			generated = true
 		}
@@ -469,6 +680,15 @@ func snapshotTable(ctx context.Context, d *DB, name string) (*tableSnap, error) 
 // fillDirect snapshots from the row store. ok is false when the direct
 // path does not apply (explicit transaction, virtual table) and the
 // caller should use fillQuery.
+//
+// A table that is still lazily loaded (checkpoint records not yet
+// decoded, no pending or materialised rows) is snapshotted in its
+// encoded form when its primary key is the integer rowid alias: the
+// key is the record key, so no row needs decoding to index it, and
+// the diff compares encoded bytes before decoding anything (see
+// tableSnap.encoded). This also skips ensureRuntime, whose decode of
+// every row plus runtime-tree rebuild was the dominant Diff cost.
+// Anything else falls through to the materialising path below.
 func (snap *tableSnap) fillDirect(ctx context.Context, d *DB, name string, t *catalog.Table, pkPos []int) (bool, error) {
 	if err := d.checkOpen(); err != nil {
 		return false, err
@@ -485,6 +705,17 @@ func (snap *tableSnap) fillDirect(ctx context.Context, d *DB, name string, t *ca
 	if err := d.refreshIfWALChanged(ctx); err != nil {
 		return false, err
 	}
+	d.mu.RLock()
+	if _, isVT := hasVirtualTables(&d.state, name); isVT {
+		d.mu.RUnlock()
+		return false, nil
+	}
+	data := d.state.Tables[catalog.Normalize(name)]
+	if ok, err := snap.fillEncoded(d, t, data); ok || err != nil {
+		d.mu.RUnlock()
+		return ok, err
+	}
+	d.mu.RUnlock()
 	for {
 		d.mu.RLock()
 		if !d.state.hasDeferredRuntime() {
@@ -499,7 +730,7 @@ func (snap *tableSnap) fillDirect(ctx context.Context, d *DB, name string, t *ca
 	if _, isVT := hasVirtualTables(&d.state, name); isVT {
 		return false, nil
 	}
-	data := d.state.Tables[catalog.Normalize(name)]
+	data = d.state.Tables[catalog.Normalize(name)]
 	width := len(snap.cols)
 	hint := 0
 	if data != nil {
@@ -509,7 +740,8 @@ func (snap *tableSnap) fillDirect(ctx context.Context, d *DB, name string, t *ca
 			}
 		}
 	}
-	snap.rows = make(map[any][]any, hint)
+	snap.rows = make(map[any]snapRow, hint)
+	snap.hasMeta = true
 	var seen map[string]int
 	if len(snap.pk) == 0 {
 		seen = make(map[string]int, hint)
@@ -535,10 +767,142 @@ func (snap *tableSnap) fillDirect(ctx context.Context, d *DB, name string, t *ca
 			}
 			var k any
 			k, keyBuf = snap.rowKey(dst, pkPos, seen, keyBuf)
-			snap.rows[k] = dst
+			snap.rows[k] = snapRow{pos: dst, rowid: row.RowID, created: row.Created}
 		}
 	}
 	return true, nil
+}
+
+// fillEncoded snapshots a lazily loaded table in encoded form. The
+// caller holds d.mu (read). ok is false when the table is not in the
+// narrow shape this handles; the caller then materialises as before.
+// Eligibility: integer primary key that is the rowid alias (so the
+// record key is the snapshot key), no pending/materialised rows to
+// merge with the checkpoint records, no memory-limit spilling (the
+// encoded records are retained), and every record a structurally
+// valid row-codec-v2 row. A segment tombstone or a legacy encoding
+// also declines: those need the general loader's merging.
+func (snap *tableSnap) fillEncoded(d *DB, t *catalog.Table, data *tableData) (bool, error) {
+	if data == nil || d.mgr != nil || t.WithoutRowID || len(snap.pk) != 1 ||
+		integerPrimaryKeyColumn(t) != snap.pk[0] ||
+		len(data.Pending) != 0 || data.Rows.Len() != 0 ||
+		(len(data.lazyRecords) == 0 && data.lazyPath == "") {
+		return false, nil
+	}
+	records := data.lazyRecords
+	if len(records) == 0 {
+		pg, err := pager.OpenWithOptions(data.lazyPath, data.lazyPageSize, data.lazyOpts)
+		if err != nil {
+			return false, err
+		}
+		records, err = pg.ReadRecords()
+		closeErr := pg.Close()
+		if err != nil {
+			return false, err
+		}
+		if closeErr != nil {
+			return false, closeErr
+		}
+	}
+	rows := make(map[any]snapRow, len(records))
+	// Map keys are arena-boxed rowids: boxing each int64 key into
+	// the map allocated once per row, which was most of what the
+	// encoded snapshot still cost. The slab is retained by the key
+	// interfaces and never mutated.
+	keys := make([]int64, 0, len(records))
+	for _, rec := range records {
+		if string(rec.Values) == segmentTombstone {
+			return false, nil
+		}
+		rowid, created, deleted, ok := validateEncodedRow(rec.Values)
+		if !ok {
+			return false, nil
+		}
+		if deleted != 0 {
+			continue
+		}
+		keys = append(keys, rowid)
+		rows[boxInt64At(keys, len(keys)-1)] = snapRow{enc: rec.Values, rowid: rowid, created: created}
+	}
+	snap.rows = rows
+	snap.encoded = true
+	snap.hasMeta = true
+	return true, nil
+}
+
+// validateEncodedRow structurally validates one row-codec-v2 row
+// without allocating (the same bounds/tag checks decodeRowVersionV2
+// makes), returning its header. ok is false for any other encoding
+// or a corrupt row, in which case the caller uses the general path
+// and its error reporting.
+func validateEncodedRow(data []byte) (rowid int64, created, deleted uint64, ok bool) {
+	if !bytes.HasPrefix(data, []byte(rowCodecV2Magic)) {
+		return 0, 0, 0, false
+	}
+	rest := data[len(rowCodecV2Magic):]
+	next := func() (uint64, bool) {
+		v, n := binary.Uvarint(rest)
+		if n <= 0 {
+			return 0, false
+		}
+		rest = rest[n:]
+		return v, true
+	}
+	nextZ := func() (int64, bool) {
+		v, n := binary.Varint(rest)
+		if n <= 0 {
+			return 0, false
+		}
+		rest = rest[n:]
+		return v, true
+	}
+	if rowid, ok = nextZ(); !ok {
+		return 0, 0, 0, false
+	}
+	if created, ok = next(); !ok {
+		return 0, 0, 0, false
+	}
+	if deleted, ok = next(); !ok {
+		return 0, 0, 0, false
+	}
+	count, ok := next()
+	if !ok || count > 100000 {
+		return 0, 0, 0, false
+	}
+	for i := uint64(0); i < count; i++ {
+		if _, ok := next(); !ok { // column ID
+			return 0, 0, 0, false
+		}
+		if len(rest) < 1 {
+			return 0, 0, 0, false
+		}
+		tag := rest[0]
+		rest = rest[1:]
+		switch tag {
+		case rowValueNull:
+		case rowValueInteger:
+			if _, ok := nextZ(); !ok {
+				return 0, 0, 0, false
+			}
+		case rowValueReal:
+			if len(rest) < 8 {
+				return 0, 0, 0, false
+			}
+			rest = rest[8:]
+		case rowValueText, rowValueBlob:
+			n, ok := next()
+			if !ok || n > uint64(len(rest)) {
+				return 0, 0, 0, false
+			}
+			rest = rest[n:]
+		default:
+			return 0, 0, 0, false
+		}
+	}
+	if len(rest) != 0 {
+		return 0, 0, 0, false
+	}
+	return rowid, created, deleted, true
 }
 
 // fillQuery is the SELECT * snapshot, for tables the direct path
@@ -564,7 +928,7 @@ func (snap *tableSnap) fillQuery(ctx context.Context, d *DB, t *catalog.Table, p
 	if rows.Width > 0 {
 		hint = len(rows.Flat) / rows.Width
 	}
-	snap.rows = make(map[any][]any, hint)
+	snap.rows = make(map[any]snapRow, hint)
 	var seen map[string]int
 	if len(snap.pk) == 0 {
 		seen = make(map[string]int, hint)
@@ -595,7 +959,7 @@ func (snap *tableSnap) fillQuery(ctx context.Context, d *DB, t *catalog.Table, p
 		}
 		var k any
 		k, keyBuf = snap.rowKey(row, pkPos, seen, keyBuf)
-		snap.rows[k] = row
+		snap.rows[k] = snapRow{pos: row}
 	}
 	return nil
 }
@@ -739,8 +1103,20 @@ func (snap *tableSnap) publicKey(key any, row []any) string {
 			break
 		}
 	}
-	buf := appendJSONValue([]byte{'['}, v)
-	return string(append(buf, ']'))
+	var stack [64]byte
+	buf := appendJSONValue(stack[:0], v)
+	// Rebuild with brackets in the stack buffer when it fits, so
+	// the common integer/text key costs only the string itself.
+	if len(buf)+2 <= len(stack) {
+		copy(stack[1:], buf)
+		stack[0] = '['
+		stack[len(buf)+1] = ']'
+		return string(stack[:len(buf)+2])
+	}
+	out := make([]byte, 0, len(buf)+2)
+	out = append(out, '[')
+	out = append(out, buf...)
+	return string(append(out, ']'))
 }
 
 func normalizeSQLText(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -1158,8 +1534,65 @@ func sameSnapRow(a *tableSnap, ra []any, b *tableSnap, rb []any) bool {
 	return sameRow(rowMap(a.cols, ra), rowMap(b.cols, rb))
 }
 
+// encodedComparable reports whether rows from a and b can be
+// compared by encoded bytes: same columns in the same order with the
+// same stable column IDs, so re-encoding a positional row produces
+// exactly the bytes its stored form would have.
+func encodedComparable(a, b *tableSnap) bool {
+	return a.schema != nil && b.schema != nil &&
+		slices.Equal(a.cols, b.cols) && slices.Equal(a.colIDs, b.colIDs)
+}
+
+// encodedEqual reports whether two snapshot rows are provably equal
+// from their encoded forms. Byte equality proves the rows equal
+// (same rowid, created, column IDs, tags and payloads); byte
+// inequality proves nothing on its own (created may differ, INTEGER
+// 1 and REAL 1.0 encode differently but compare equal, a blob and
+// its base64 text likewise), so it reports undecided and the caller
+// batch-decodes the candidates and compares positionally with the
+// exact semantics sameSnapRow has always had. Positional rows on
+// both sides are decided here directly. buf is a reusable encode
+// buffer.
+func encodedEqual(a *tableSnap, ra snapRow, b *tableSnap, rb snapRow, buf *[]byte) (equal, decided bool) {
+	if ra.enc == nil && rb.enc == nil {
+		return sameSnapRow(a, ra.pos, b, rb.pos), true
+	}
+	if !encodedComparable(a, b) {
+		return false, false
+	}
+	switch {
+	case ra.enc != nil && rb.enc != nil:
+		if bytes.Equal(ra.enc, rb.enc) {
+			return true, true
+		}
+	case ra.enc != nil && b.hasMeta:
+		if enc, err := appendRowVersionV2((*buf)[:0], b.schema,
+			rowVersion{RowID: rb.rowid, Created: rb.created, Pos: rb.pos}); err == nil {
+			*buf = enc
+			if bytes.Equal(enc, ra.enc) {
+				return true, true
+			}
+		}
+	case rb.enc != nil && a.hasMeta:
+		if enc, err := appendRowVersionV2((*buf)[:0], a.schema,
+			rowVersion{RowID: ra.rowid, Created: ra.created, Pos: ra.pos}); err == nil {
+			*buf = enc
+			if bytes.Equal(enc, rb.enc) {
+				return true, true
+			}
+		}
+	}
+	return false, false
+}
+
 // Diff compares two databases table by table (a is the older side).
 func Diff(ctx context.Context, a, b *DB) (DiffResult, error) {
+	return diffDBs(ctx, a, b, nil)
+}
+
+// diffDBs is Diff with an optional snapshot source for the a side
+// (the branch base cache); nil snapshots a directly.
+func diffDBs(ctx context.Context, a, b *DB, snapA func(context.Context, string) (*tableSnap, error)) (DiffResult, error) {
 	var res DiffResult
 	ta, tb := userTables(a), userTables(b)
 	inA, inB := map[string]bool{}, map[string]bool{}
@@ -1192,11 +1625,16 @@ func Diff(ctx context.Context, a, b *DB) (DiffResult, error) {
 		var sa, sb *tableSnap
 		var err error
 		if inA[n] {
-			if sa, err = snapshotTable(ctx, a, n); err != nil {
+			if snapA != nil {
+				sa, err = snapA(ctx, n)
+			} else {
+				sa, err = snapshotTable(ctx, a, n)
+			}
+			if err != nil {
 				return res, err
 			}
 		} else {
-			sa = &tableSnap{rows: map[any][]any{}}
+			sa = &tableSnap{rows: map[any]snapRow{}}
 		}
 		if sb, err = snapshotTable(ctx, b, n); err != nil {
 			return res, err
@@ -1213,14 +1651,19 @@ func Diff(ctx context.Context, a, b *DB) (DiffResult, error) {
 
 // snapChange is a RowChange plus its typed snapshot key, so Merge can
 // look the row up in the target snapshot without re-deriving a string
-// key. RowChange.Key carries the public JSON form.
+// key. RowChange.Key carries the public JSON form. beforePos/afterPos
+// are the changed row's positional values (decoded if the snapshot
+// was encoded); Merge compares and applies from those and only
+// builds the public maps for conflicts.
 type snapChange struct {
-	key any
-	ch  RowChange
+	key       any
+	ch        RowChange
+	beforePos []any
+	afterPos  []any
 }
 
 func diffSnaps(table string, a, b *tableSnap) []RowChange {
-	internal := diffSnapsInternal(table, a, b)
+	internal := diffSnapsInternal(table, a, b, true)
 	if len(internal) == 0 {
 		return nil
 	}
@@ -1232,26 +1675,75 @@ func diffSnaps(table string, a, b *tableSnap) []RowChange {
 }
 
 // diffSnapsInternal compares two snapshots. Only changed rows are
-// materialised (public key string, Before/After maps); unchanged rows
-// cost one map lookup and a positional compare. Changes are sorted by
-// public key, as the string-keyed form sorted all keys.
-func diffSnapsInternal(table string, a, b *tableSnap) []snapChange {
-	var out []snapChange
+// materialised (public key string, positional values decoded in one
+// batch, and - when materialize is set - the Before/After maps the
+// public Diff returns); unchanged rows cost one map lookup and, for
+// an encoded snapshot, one re-encode into a reusable buffer plus a
+// byte compare, with no decode. Changes are sorted by public key,
+// as the string-keyed form sorted all keys.
+func diffSnapsInternal(table string, a, b *tableSnap, materialize bool) []snapChange {
+	type raw struct {
+		key    any
+		op     string
+		before snapRow
+		after  snapRow
+	}
+	var raws []raw
+	var buf []byte
 	for k, ra := range a.rows {
 		rb, okb := b.rows[k]
 		switch {
 		case !okb:
-			out = append(out, snapChange{k, RowChange{Table: table, Op: "delete", Key: a.publicKey(k, ra), Before: rowMap(a.cols, ra)}})
-		case !sameSnapRow(a, ra, b, rb):
-			out = append(out, snapChange{k, RowChange{Table: table, Op: "update", Key: a.publicKey(k, ra), Before: rowMap(a.cols, ra), After: rowMap(b.cols, rb)}})
+			raws = append(raws, raw{key: k, op: "delete", before: ra})
+		default:
+			if equal, decided := encodedEqual(a, ra, b, rb, &buf); !decided || !equal {
+				raws = append(raws, raw{key: k, op: "update", before: ra, after: rb})
+			}
 		}
 	}
 	for k, rb := range b.rows {
 		if _, oka := a.rows[k]; !oka {
-			out = append(out, snapChange{k, RowChange{Table: table, Op: "insert", Key: b.publicKey(k, rb), After: rowMap(b.cols, rb)}})
+			raws = append(raws, raw{key: k, op: "insert", after: rb})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ch.Key < out[j].ch.Key })
+	if len(raws) == 0 {
+		return nil
+	}
+	befores := make([]snapRow, len(raws))
+	afters := make([]snapRow, len(raws))
+	for i, r := range raws {
+		befores[i] = r.before
+		afters[i] = r.after
+	}
+	beforePos := a.materializeBatch(befores)
+	afterPos := b.materializeBatch(afters)
+	out := make([]snapChange, 0, len(raws))
+	for i, r := range raws {
+		if r.op == "update" && sameSnapRow(a, beforePos[i], b, afterPos[i]) {
+			continue // encoded bytes differed, values did not
+		}
+		ch := RowChange{Table: table, Op: r.op}
+		switch r.op {
+		case "insert":
+			ch.Key = b.publicKey(r.key, afterPos[i])
+			if materialize {
+				ch.After = rowMap(b.cols, afterPos[i])
+			}
+		case "delete":
+			ch.Key = a.publicKey(r.key, beforePos[i])
+			if materialize {
+				ch.Before = rowMap(a.cols, beforePos[i])
+			}
+		default:
+			ch.Key = a.publicKey(r.key, beforePos[i])
+			if materialize {
+				ch.Before = rowMap(a.cols, beforePos[i])
+				ch.After = rowMap(b.cols, afterPos[i])
+			}
+		}
+		out = append(out, snapChange{key: r.key, ch: ch, beforePos: beforePos[i], afterPos: afterPos[i]})
+	}
+	slices.SortFunc(out, func(x, y snapChange) int { return strings.Compare(x.ch.Key, y.ch.Key) })
 	return out
 }
 
@@ -1265,7 +1757,7 @@ func (b *Branch) Diff(ctx context.Context, against *DB) (DiffResult, error) {
 	if err != nil {
 		return DiffResult{}, err
 	}
-	return Diff(ctx, base, b.DB)
+	return diffDBs(ctx, base, b.DB, b.snapshotBaseTable)
 }
 
 // ConflictPolicy decides what Merge does when both sides changed a row.
@@ -1316,6 +1808,17 @@ func (b *Branch) MergeRows(ctx context.Context, into *DB, policy ConflictPolicy)
 	return b.merge(ctx, into, MergeOptions{Policy: policy, RowLevel: true})
 }
 
+// mergeChange is one branch change resolved against the target:
+// the snapChange plus the target's current row (positional), and,
+// for a column-level merge of a row both sides changed, the merged
+// row as a map (afterMap, the only case with no positional form).
+type mergeChange struct {
+	sc       snapChange
+	curPos   []any
+	hasCur   bool
+	afterMap map[string]any
+}
+
 func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeResult, error) {
 	policy, columnLevel := opts.Policy, !opts.RowLevel
 	var res MergeResult
@@ -1328,11 +1831,13 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 		table string
 		sql   string   // CREATE TABLE for new tables
 		post  []string // statements that follow it (the new table's indexes)
-		upd   []RowChange
-		keys  []string
+		upd   []mergeChange
 		pk    []string
 		cols  []string
 		stmts rowChangeStmts
+		// fast: the batched-apply gates that do not depend on the
+		// transaction state held at plan time (see applyMergeChange).
+		fast bool
 	}
 	var plans []pending
 	for _, name := range userTables(b.DB) {
@@ -1342,11 +1847,11 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 		}
 		var bs *tableSnap
 		if base.tableExists(name) {
-			if bs, err = snapshotTable(ctx, base, name); err != nil {
+			if bs, err = b.snapshotBaseTable(ctx, name); err != nil {
 				return res, err
 			}
 		} else {
-			bs = &tableSnap{rows: map[any][]any{}}
+			bs = &tableSnap{rows: map[any]snapRow{}}
 		}
 		inIntoTable := into.tableExists(name)
 		p := pending{table: name, pk: theirs.pk, cols: theirs.cols}
@@ -1407,34 +1912,38 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 				return res, fmt.Errorf("table %s: columns differ between the branch and the target (only on the branch: %v, only on the target: %v); apply the schema change to the target first, then merge (or use MergeOptions{ApplySchema: true})", name, extra, missing)
 			}
 		} else {
-			ours = &tableSnap{rows: map[any][]any{}}
+			ours = &tableSnap{rows: map[any]snapRow{}}
 		}
-		for _, sc := range diffSnapsInternal(name, bs, theirs) {
-			ch := sc.ch
-			curRow, has := ours.rows[sc.key]
-			var cur map[string]any
-			if has {
-				cur = rowMap(ours.cols, curRow)
+		p.fast = mergeFastPlan(ctx, into, name, theirs, ours, inIntoTable, opts)
+		for _, sc := range diffSnapsInternal(name, bs, theirs, false) {
+			mc := mergeChange{sc: sc}
+			if curRow, has := ours.rows[sc.key]; has {
+				mc.hasCur = true
+				mc.curPos = ours.materialize(curRow)
 			}
 			conflict := false
-			switch ch.Op {
+			switch sc.ch.Op {
 			case "insert":
-				conflict = has && !sameRow(cur, ch.After)
-				if has && !conflict {
+				conflict = mc.hasCur && !sameSnapRow(ours, mc.curPos, theirs, sc.afterPos)
+				if mc.hasCur && !conflict {
 					continue
 				}
 			case "update":
 				switch {
-				case has && sameRow(cur, ch.After):
+				case mc.hasCur && sameSnapRow(ours, mc.curPos, theirs, sc.afterPos):
 					continue
-				case has && sameRow(cur, ch.Before):
+				case mc.hasCur && sameSnapRow(ours, mc.curPos, bs, sc.beforePos):
 				default:
 					// Both sides changed the row. If they changed different
 					// columns the changes combine; only a column both changed to
-					// different values is a conflict.
-					if columnLevel && has {
-						if merged, ok := mergeColumns(ch.Before, cur, ch.After); ok {
-							ch.After = merged
+					// different values is a conflict. Maps are built only here,
+					// the one case that needs column-name merging.
+					if columnLevel && mc.hasCur {
+						if merged, ok := mergeColumns(
+							rowMap(bs.cols, sc.beforePos),
+							rowMap(ours.cols, mc.curPos),
+							rowMap(theirs.cols, sc.afterPos)); ok {
+							mc.afterMap = merged
 							break
 						}
 					}
@@ -1442,21 +1951,30 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 				}
 			case "delete":
 				switch {
-				case !has:
+				case !mc.hasCur:
 					continue
-				case sameRow(cur, ch.Before):
+				case sameSnapRow(ours, mc.curPos, bs, sc.beforePos):
 				default:
 					conflict = true
 				}
 			}
 			if conflict {
-				c := Conflict{Table: name, Key: ch.Key, Base: ch.Before, Ours: cur, Theirs: ch.After}
+				c := Conflict{Table: name, Key: sc.ch.Key}
+				if sc.beforePos != nil {
+					c.Base = rowMap(bs.cols, sc.beforePos)
+				}
+				if mc.hasCur {
+					c.Ours = rowMap(ours.cols, mc.curPos)
+				}
+				if sc.afterPos != nil {
+					c.Theirs = rowMap(theirs.cols, sc.afterPos)
+				}
 				res.Conflicts = append(res.Conflicts, c)
 				if policy != ConflictTheirs {
 					continue
 				}
 			}
-			p.upd = append(p.upd, ch)
+			p.upd = append(p.upd, mc)
 		}
 		plans = append(plans, p)
 	}
@@ -1473,7 +1991,7 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 			res.Schema = append(res.Schema, "table dropped on branch (not merged): "+name)
 			continue
 		}
-		bs, err := snapshotTable(ctx, base, name)
+		bs, err := b.snapshotBaseTable(ctx, name)
 		if err != nil {
 			return res, err
 		}
@@ -1481,7 +1999,7 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 		if err != nil {
 			return res, err
 		}
-		if len(diffSnaps(name, bs, ts)) > 0 || bs.sig != ts.sig {
+		if len(diffSnapsInternal(name, bs, ts, false)) > 0 || bs.sig != ts.sig {
 			return res, fmt.Errorf("table %s was dropped on the branch but has changed on the target since the fork; dropping it would lose those changes, so it is not applied", name)
 		}
 		schemaStmts = append(schemaStmts, "DROP TABLE "+quoteIdent(name))
@@ -1513,8 +2031,8 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 				}
 			}
 		}
-		for _, ch := range p.upd {
-			if err := applyRowChange(ctx, tx, p.table, p.pk, p.cols, ch, &p.stmts); err != nil {
+		for _, mc := range p.upd {
+			if err := applyMergeChange(ctx, tx, p.table, p.pk, p.cols, mc, p.fast, &p.stmts); err != nil {
 				tx.Rollback()
 				return res, fmt.Errorf("merging %s: %w", p.table, err)
 			}
@@ -1542,6 +2060,215 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 	return res, b.DB.cloneStorageTo(ctx, b.base)
 }
 
+// mergeFastPlan reports whether a table's changes may take the
+// batched apply in applyMergeChange (plain positioned INSERT for new
+// rows, one fast single-column UPDATE per column that actually
+// differs for existing rows, fast DELETE by key) instead of one
+// general-path upsert Exec per row (~49 allocs/row: parse, row maps,
+// conflict machinery for a row whose outcome merge already decided).
+//
+// The gates are exactly the conditions under which those statements
+// are indistinguishable from the upsert they replace: no triggers
+// anywhere (a per-column UPDATE would fire UPDATE triggers once per
+// column, and the fast paths decline with triggers present), no
+// foreign keys on or referencing the table, no checks or generated
+// columns (intermediate per-column states must not be validated),
+// no policy enforcement or authorizer (statement shape is visible
+// to both), no schema application in flight, identical column lists
+// on both sides, and a single integer primary key with bare
+// identifiers (the shapes the engine's fast plans recognise).
+// Per-column gates (unique/indexed/NOT NULL) are checked again at
+// apply time for the columns that actually change.
+func mergeFastPlan(ctx context.Context, into *DB, name string, theirs, ours *tableSnap, inIntoTable bool, opts MergeOptions) bool {
+	if opts.ApplySchema || into.opts.Authorizer != nil ||
+		(into.enforcing() && !isTrusted(ctx)) ||
+		len(theirs.pk) != 1 || !isBareIdentifier(name) || !isBareIdentifier(theirs.pk[0]) {
+		return false
+	}
+	if inIntoTable && !slices.Equal(ours.cols, theirs.cols) {
+		return false
+	}
+	schema := theirs.schema
+	if inIntoTable {
+		schema = ours.schema
+	}
+	if schema == nil || schema.WithoutRowID || integerPrimaryKeyColumn(schema) != theirs.pk[0] ||
+		len(schema.ForeignKeys) != 0 || len(schema.Checks) != 0 {
+		return false
+	}
+	for _, c := range schema.Columns {
+		if c.Check != "" || c.Generated != "" || c.References != nil {
+			return false
+		}
+		if !isBareIdentifier(c.Name) {
+			return false
+		}
+	}
+	into.mu.RLock()
+	defer into.mu.RUnlock()
+	if len(into.state.Catalog.Triggers) != 0 {
+		return false
+	}
+	for _, other := range into.state.Catalog.Tables {
+		for _, fk := range other.ForeignKeys {
+			if strings.EqualFold(fk.RefTable, name) {
+				return false
+			}
+		}
+	}
+	if _, isVT := hasVirtualTables(&into.state, name); isVT {
+		return false
+	}
+	return true
+}
+
+// applyMergeChange applies one resolved merge change inside tx.
+// With fast set (mergeFastPlan) and the transaction-state gates
+// holding, it uses the engine's fast statement shapes; any surprise
+// (the row vanished or appeared since the snapshots, a column that
+// is not fast-updatable, a plain insert colliding) falls back to
+// the general upsert/delete in applyRowChange, so the result is the
+// upsert's result either way.
+func applyMergeChange(ctx context.Context, tx *Tx, table string, pk, cols []string, mc mergeChange, fast bool, stmts *rowChangeStmts) error {
+	sc := mc.sc
+	fallback := func() error {
+		ch := sc.ch
+		if mc.afterMap != nil {
+			ch.After = mc.afterMap
+		} else if sc.afterPos != nil {
+			ch.After = rowMap(cols, sc.afterPos)
+		}
+		if sc.beforePos != nil {
+			ch.Before = rowMap(cols, sc.beforePos)
+		}
+		return applyRowChange(ctx, tx, table, pk, cols, ch, stmts)
+	}
+	if !fast || mc.afterMap != nil || len(tx.writes.Catalog.Triggers) != 0 {
+		return fallback()
+	}
+	t, ok := tx.writes.Catalog.Table(table)
+	if !ok {
+		return fallback()
+	}
+	pkIdx := -1
+	for i, c := range cols {
+		if c == pk[0] {
+			pkIdx = i
+		}
+	}
+	if pkIdx < 0 {
+		return fallback()
+	}
+	switch sc.ch.Op {
+	case "delete":
+		if stmts.fastDel == "" {
+			stmts.fastDel = "DELETE FROM " + table + " WHERE " + pk[0] + " = ?"
+		}
+		_, err := tx.Exec(ctx, stmts.fastDel, sqlArg(sc.beforePos[pkIdx]))
+		return err
+	case "insert":
+		return applyMergeInsert(ctx, tx, table, cols, sc.afterPos, t, stmts, fallback)
+	default: // update
+		if !mc.hasCur {
+			// ConflictTheirs over a row the target deleted: the
+			// upsert re-inserts it.
+			return applyMergeInsert(ctx, tx, table, cols, sc.afterPos, t, stmts, fallback)
+		}
+		if len(mc.curPos) != len(cols) || len(sc.afterPos) != len(cols) {
+			return fallback()
+		}
+		// Only columns whose target value actually differs need
+		// writing; in the common merge that is the columns the
+		// branch changed, often one.
+		var changed []int
+		for i := range cols {
+			if i == pkIdx {
+				continue
+			}
+			if !sameValue(mc.curPos[i], sc.afterPos[i]) {
+				if !mergeFastColumn(t, cols[i]) {
+					return fallback()
+				}
+				changed = append(changed, i)
+			}
+		}
+		for _, i := range changed {
+			stmt, ok := stmts.fastUpd[cols[i]]
+			if !ok {
+				if stmts.fastUpd == nil {
+					stmts.fastUpd = make(map[string]string)
+				}
+				stmt = "UPDATE " + table + " SET " + cols[i] + " = ? WHERE " + pk[0] + " = ?"
+				stmts.fastUpd[cols[i]] = stmt
+			}
+			res, err := tx.Exec(ctx, stmt, sqlArg(sc.afterPos[i]), sqlArg(sc.afterPos[pkIdx]))
+			if err != nil {
+				return err
+			}
+			if res.RowsAffected != 1 {
+				// The row moved since the snapshots; let the
+				// upsert decide the outcome.
+				return fallback()
+			}
+		}
+		return nil
+	}
+}
+
+// applyMergeInsert inserts a new row with the plain positioned
+// INSERT (the fast insert path, pending-row WAL) when the table
+// allows it, falling back to the upsert on any collision or when
+// the positioned path does not apply.
+func applyMergeInsert(ctx context.Context, tx *Tx, table string, cols []string, pos []any, t *catalog.Table, stmts *rowChangeStmts, fallback func() error) error {
+	if len(pos) != len(cols) || !canFastPositionedInsert(&tx.writes, t) {
+		return fallback()
+	}
+	if stmts.fastIns == "" {
+		var q strings.Builder
+		q.WriteString("INSERT INTO ")
+		q.WriteString(table)
+		q.WriteString(" VALUES (")
+		for i := range cols {
+			if i > 0 {
+				q.WriteString(", ")
+			}
+			q.WriteByte('?')
+		}
+		q.WriteByte(')')
+		stmts.fastIns = q.String()
+	}
+	if cap(stmts.args) < len(cols) {
+		stmts.args = make([]any, len(cols))
+	}
+	args := stmts.args[:len(cols)]
+	for i := range cols {
+		args[i] = sqlArg(pos[i])
+	}
+	if _, err := tx.Exec(ctx, stmts.fastIns, args...); err != nil {
+		return fallback()
+	}
+	return nil
+}
+
+// mergeFastColumn reports whether one column may be written by the
+// fast single-column UPDATE: the engine's canFastUpdateColumn gates
+// (not primary key, unique, NOT NULL, referenced, checked or
+// indexed), which mergeFastPlan's table-level gates mostly imply.
+func mergeFastColumn(t *catalog.Table, name string) bool {
+	c, _, ok := t.Column(name)
+	if !ok || c.PrimaryKey || c.Unique || c.NotNull || c.References != nil || c.Check != "" || c.Generated != "" {
+		return false
+	}
+	for _, idx := range t.Indexes {
+		for _, idxCol := range idx.Columns {
+			if strings.EqualFold(idxCol, name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // rowChangeStmts caches the two statement shapes applyRowChange uses
 // for one table (insert/upsert and delete) plus its argument slice:
 // rebuilding the SQL text and args per merged row allocated several
@@ -1550,6 +2277,12 @@ type rowChangeStmts struct {
 	insert string
 	del    string
 	args   []any
+	// Fast-apply statement shapes (applyMergeChange), built once
+	// per table: bare-identifier forms the engine's fast plans
+	// recognise, unlike the quoted general forms above.
+	fastIns string
+	fastDel string
+	fastUpd map[string]string
 }
 
 func applyRowChange(ctx context.Context, x execer, table string, pk, cols []string, ch RowChange, stmts *rowChangeStmts) error {

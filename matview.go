@@ -87,16 +87,17 @@ func (d *DB) matviewDef(ctx context.Context, name string) (mvDef, error) {
 	if err := d.ensureSys(ctx, "matviews", matviewDDL); err != nil {
 		return mvDef{}, err
 	}
-	rows, err := d.queryMaps(ctx, `SELECT query, keycols FROM _cq_matviews WHERE name = ?`, name)
+	rows, err := d.Query(ctx, `SELECT query, keycols FROM _cq_matviews WHERE name = ?`, name)
 	if err != nil {
 		return mvDef{}, err
 	}
-	if len(rows) == 0 {
+	r, ok := rows.Next()
+	if !ok {
 		return mvDef{}, fmt.Errorf("no materialized view %q", name)
 	}
-	def := mvDef{name: name, query: fmt.Sprint(rows[0]["query"])}
-	if rows[0]["keycols"] != nil {
-		for _, c := range strings.Split(fmt.Sprint(rows[0]["keycols"]), ",") {
+	def := mvDef{name: name, query: fmt.Sprint(r[0])}
+	if r[1] != nil {
+		for _, c := range strings.Split(fmt.Sprint(r[1]), ",") {
 			def.key = append(def.key, strings.TrimSpace(c))
 		}
 	}
@@ -408,14 +409,20 @@ func (d *DB) ApplyAggregateViews(ctx context.Context) (int, error) {
 	if err := d.ensureSys(ctx, "aggviews", aggDDL); err != nil {
 		return 0, err
 	}
-	defs, err := d.queryMaps(ctx, `SELECT def FROM _cq_aggviews ORDER BY name`)
+	rows, err := d.Query(ctx, `SELECT def FROM _cq_aggviews ORDER BY name`)
 	if err != nil {
 		return 0, err
 	}
+	var defs []string
+	for r, ok := rows.Next(); ok; r, ok = rows.Next() {
+		if s, ok := r[0].(string); ok {
+			defs = append(defs, s)
+		}
+	}
 	total := 0
-	for _, r := range defs {
+	for _, def := range defs {
 		var v AggregateView
-		if err := jsonUnmarshal(fmt.Sprint(r["def"]), &v); err != nil {
+		if err := jsonUnmarshal(def, &v); err != nil {
 			return total, err
 		}
 		n, err := d.applyAggView(ctx, v)
@@ -434,6 +441,7 @@ func (d *DB) applyAggView(ctx context.Context, v AggregateView) (int, error) {
 		return 0, err
 	}
 	processed := 0
+	plan := newFoldPlan(v)
 	for {
 		entries, err := d.ReadLog(ctx, pos, 500, v.Source)
 		if err != nil {
@@ -447,7 +455,7 @@ func (d *DB) applyAggView(ctx context.Context, v AggregateView) (int, error) {
 			return processed, err
 		}
 		for _, e := range entries {
-			for _, side := range []struct {
+			for _, side := range [2]struct {
 				row   map[string]any
 				delta int64
 			}{{e.Before, -1}, {e.After, +1}} {
@@ -464,7 +472,7 @@ func (d *DB) applyAggView(ctx context.Context, v AggregateView) (int, error) {
 						continue
 					}
 				}
-				if err := foldAggRow(ctx, tx, v, side.row, side.delta); err != nil {
+				if err := plan.fold(ctx, tx, side.row, side.delta); err != nil {
 					tx.Rollback()
 					return processed, err
 				}
@@ -482,75 +490,143 @@ func (d *DB) applyAggView(ctx context.Context, v AggregateView) (int, error) {
 	}
 }
 
-func foldAggRow(ctx context.Context, tx *Tx, v AggregateView, row map[string]any, delta int64) error {
-	where := make([]string, len(v.GroupBy))
-	wargs := make([]any, len(v.GroupBy))
-	for i, g := range v.GroupBy {
-		where[i] = quoteIdent(g) + " IS ?"
-		wargs[i] = row[g]
+// foldPlan is the prebuilt SQL for folding one change-log side into an
+// aggregate view. The common case is a single arithmetic UPDATE: the old
+// form SELECTed the group row into maps and built a fresh UPDATE string
+// per side (two statements plus map/string allocations per change).
+// Semantics match the sequential fold exactly:
+//   - _n moves by delta; a grouped row whose _n would reach <= 0 is
+//     deleted (the UPDATE's guard refuses it, then DELETE removes it);
+//   - a missing group row is inserted with the folded-from-empty values;
+//   - count = _nn after its delta; sum is NULL while _nn <= 0, otherwise
+//     COALESCE(sum,0) + delta*x when the source value is present, which
+//     keeps integer sums exact and float sums in the same order.
+type foldPlan struct {
+	v         AggregateView
+	updateSQL string
+	deleteSQL string
+	insertSQL string
+	whereCols []string // quoted group columns
+}
+
+func newFoldPlan(v AggregateView) *foldPlan {
+	p := &foldPlan{v: v}
+	var sets []string
+	sets = append(sets, `"_n" = "_n" + ?`)
+	for _, a := range v.Aggregates {
+		nn := quoteIdent("_nn_" + a.As)
+		if strings.EqualFold(a.Func, "count") {
+			sets = append(sets, quoteIdent(a.As)+" = "+nn+" + ?")
+		} else {
+			sets = append(sets, quoteIdent(a.As)+" = CASE WHEN "+nn+" + ? <= 0 THEN NULL WHEN ? THEN COALESCE("+quoteIdent(a.As)+", 0) + ? ELSE "+quoteIdent(a.As)+" END")
+		}
+		sets = append(sets, nn+" = "+nn+" + ?")
 	}
-	q := "SELECT * FROM " + quoteIdent(v.Name)
-	if len(where) > 0 {
-		q += " WHERE " + strings.Join(where, " AND ")
+	where := ""
+	if len(v.GroupBy) > 0 {
+		conds := make([]string, len(v.GroupBy))
+		for i, g := range v.GroupBy {
+			conds[i] = quoteIdent(g) + " IS ?"
+		}
+		where = " WHERE " + strings.Join(conds, " AND ") + ` AND "_n" + ? > 0`
+		p.deleteSQL = "DELETE FROM " + quoteIdent(v.Name) + " WHERE " + strings.Join(conds, " AND ")
 	}
-	rs, err := tx.Query(ctx, q, wargs...)
+	p.updateSQL = "UPDATE " + quoteIdent(v.Name) + " SET " + strings.Join(sets, ", ") + where
+	var cols, ph []string
+	for _, g := range v.GroupBy {
+		cols = append(cols, quoteIdent(g))
+		ph = append(ph, "?")
+	}
+	for _, a := range v.Aggregates {
+		cols = append(cols, quoteIdent(a.As), quoteIdent("_nn_"+a.As))
+		ph = append(ph, "?", "?")
+	}
+	cols = append(cols, `"_n"`)
+	ph = append(ph, "?")
+	p.insertSQL = "INSERT INTO " + quoteIdent(v.Name) + "(" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(ph, ", ") + ")"
+	return p
+}
+
+func (p *foldPlan) fold(ctx context.Context, tx *Tx, row map[string]any, delta int64) error {
+	v := p.v
+	args := make([]any, 0, 2+4*len(v.Aggregates)+len(v.GroupBy)+1)
+	args = append(args, delta) // _n
+	for _, a := range v.Aggregates {
+		col := a.Column
+		present := col == "" || col == "*" || row[col] != nil
+		var dp int64
+		if present {
+			dp = delta
+		}
+		if strings.EqualFold(a.Func, "count") {
+			args = append(args, dp)
+		} else {
+			var dx any
+			if present {
+				dx = addNumbers(nil, row[col], delta)
+			}
+			args = append(args, dp, boolInt(present), dx)
+		}
+		args = append(args, dp) // _nn
+	}
+	for _, g := range v.GroupBy {
+		args = append(args, row[g])
+	}
+	if len(v.GroupBy) > 0 {
+		args = append(args, delta) // _n guard
+	}
+	res, err := tx.Exec(ctx, p.updateSQL, args...)
 	if err != nil {
 		return err
 	}
-	ms := rowsToMaps(rs)
-	var existing map[string]any
-	if len(ms) > 0 {
-		existing = ms[0]
+	if res.RowsAffected > 0 {
+		return nil
 	}
-	n := delta
-	if existing != nil {
-		n += toInt64(existing["_n"])
+	if len(v.GroupBy) > 0 {
+		// Either the group row is missing (insert below) or its _n would
+		// reach <= 0 (delete it, as the sequential fold did).
+		wargs := make([]any, len(v.GroupBy))
+		for i, g := range v.GroupBy {
+			wargs[i] = row[g]
+		}
+		res, err := tx.Exec(ctx, p.deleteSQL, wargs...)
+		if err != nil {
+			return err
+		}
+		if res.RowsAffected > 0 {
+			return nil
+		}
 	}
-	if existing != nil && n <= 0 && len(v.GroupBy) > 0 {
-		_, err := tx.Exec(ctx, "DELETE FROM "+quoteIdent(v.Name)+" WHERE "+strings.Join(where, " AND "), wargs...)
-		return err
-	}
-	next := map[string]any{"_n": n}
+	// Insert the folded-from-empty row.
+	iargs := make([]any, 0, len(v.GroupBy)+2*len(v.Aggregates)+1)
 	for _, g := range v.GroupBy {
-		next[g] = row[g]
+		iargs = append(iargs, row[g])
 	}
 	for _, a := range v.Aggregates {
-		var val any
-		var nn int64
-		if existing != nil {
-			val, nn = existing[a.As], toInt64(existing["_nn_"+a.As])
-		}
 		col := a.Column
 		present := col == "" || col == "*" || row[col] != nil
+		var nn int64
 		if present {
-			nn += delta
+			nn = delta
 		}
-		switch strings.ToLower(a.Func) {
-		case "count":
+		var val any
+		if strings.EqualFold(a.Func, "count") {
 			val = nn
-		case "sum":
-			if nn <= 0 {
-				val = nil
-			} else if present {
-				val = addNumbers(val, row[col], delta)
-			}
+		} else if nn > 0 && present {
+			val = addNumbers(nil, row[col], delta)
 		}
-		next[a.As], next["_nn_"+a.As] = val, nn
+		iargs = append(iargs, val, nn)
 	}
-	if existing == nil {
-		return mvInsert(ctx, tx, v.Name, next)
+	iargs = append(iargs, delta)
+	_, err = tx.Exec(ctx, p.insertSQL, iargs...)
+	return err
+}
+
+func boolInt(b bool) int64 {
+	if b {
+		return 1
 	}
-	if len(v.GroupBy) == 0 { // the single total row
-		var sets []string
-		var args []any
-		for _, c := range sortedCols(next) {
-			sets = append(sets, quoteIdent(c)+" = ?")
-			args = append(args, next[c])
-		}
-		_, err := tx.Exec(ctx, fmt.Sprintf("UPDATE %s SET %s", quoteIdent(v.Name), strings.Join(sets, ", ")), args...)
-		return err
-	}
-	return mvUpdate(ctx, tx, v.Name, v.GroupBy, next)
+	return 0
 }
 
 // addNumbers returns cur + sign*x, keeping integers exact.

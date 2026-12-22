@@ -2,8 +2,8 @@ package sambandha
 
 import (
 	"math"
-	"math/big"
-	"sort"
+	"slices"
+	"strings"
 )
 
 // aggColumns resolves each aggregate item to its function and scaled column
@@ -178,7 +178,7 @@ func (d *DB) aggregateColumnar(roots []*Node, items []selectItem, needRoots bool
 			row[itemKey(it)] = scaledDecimal(sums[i])
 		case "AVG":
 			if counts[i] > 0 {
-				row[itemKey(it)] = ratDecimal(big.NewRat(sums[i], counts[i]*1000000))
+				row[itemKey(it)] = scaledAvgDecimal(sums[i], counts[i])
 			}
 		case "MIN":
 			if hasMM[i] {
@@ -193,43 +193,16 @@ func (d *DB) aggregateColumnar(roots []*Node, items []selectItem, needRoots bool
 	return []map[string]any{row}, true
 }
 
-// groupAcc accumulates one GROUP BY group. Accumulators are handed out of
-// arena chunks (never moved) with inline slabs for the common <=4 select
-// items, so a group costs no allocation of its own.
-type groupAcc struct {
-	label  any
-	roots  []*Node
-	nRoots int
-	fill   int
-	slab   []int64 // 4*nItems when nItems > 4; nil uses inline
-	mmMask uint64  // hasMM per item index
-	inline [16]int64
-}
-
-func (a *groupAcc) init(label any, nItems int) {
-	a.label = label
-	if nItems > 4 {
-		a.slab = make([]int64, 4*nItems)
-	}
-}
-
-// stats returns the [sums|counts|mins|maxs] slab (each nItems long).
-func (a *groupAcc) stats() []int64 {
-	if a.slab != nil {
-		return a.slab
-	}
-	return a.inline[:]
-}
-
 // Columnar group-by: group path role.field, aggregates over root
 // fields. One pass over the roots using link/column slices indexed by node
 // ID: no map lookups per row. Groups are keyed by the grouped field's VALUE
 // (two different targets with the same name are one group, as in SQL). Any
 // case the columns cannot represent exactly (array roles, roots with no
 // target, missing or out-of-range aggregate values, int64 overflow) is left
-// to the general exact path. needRoots keeps each group's member nodes (only
-// HAVING needs them).
-func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []pathExpr, needRoots bool) ([]map[string]any, bool) {
+// to the general exact path. rootsMode is for HAVING: 1 keeps only a
+// representative member and the group count (COUNT(*)/path predicates),
+// 2 keeps every member node in one slab.
+func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []pathExpr, rootsMode int) ([]map[string]any, bool) {
 	if len(groupBy) != 1 || len(roots) == 0 {
 		return nil, false
 	}
@@ -260,39 +233,40 @@ func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []path
 		return nil, false
 	}
 	nItems := len(items)
-	groups := map[string]*groupAcc{}
-	// target node id -> group in a scratch array owned by the index (the
-	// database lock makes this single-user); touched ids are nilled on exit
+	// target node id -> group index+1 in a scratch array owned by the
+	// index (the database lock makes this single-user); touched ids are
+	// zeroed on exit. Groups live in struct-of-arrays form (labels, one
+	// flat stats slab, masks) instead of a struct per group: a group
+	// costs its stats and label, not a 200-byte accumulator.
 	if len(idx.slot) < len(labelCol) {
-		idx.slot = make([]*groupAcc, len(labelCol))
+		idx.slot = make([]int32, len(labelCol))
 	}
 	slot := idx.slot
+	// Presize modestly: group count is unknown and usually far below the
+	// root count, so a large hint trades many bytes for a few growth allocs.
 	capHint := len(roots)
 	if capHint > 128 {
 		capHint = 128
 	}
+	groups := make(map[string]int32, capHint)
 	touched := make([]int64, 0, capHint)
 	defer func() {
 		for _, g := range touched {
-			slot[g] = nil
+			slot[g] = 0
 		}
 	}()
-	order := make([]string, 0, capHint)
-	// accumulator arena: chunks are never reallocated, pointers stay valid
-	var chunk []groupAcc
-	used := 0
-	newAcc := func(label any) *groupAcc {
-		if used == len(chunk) {
-			chunk = make([]groupAcc, 32)
-			used = 0
-		}
-		a := &chunk[used]
-		used++
-		a.init(label, nItems)
-		return a
+	keys := make([]string, 0, capHint)
+	labels := make([]any, 0, capHint)
+	stats := make([]int64, 0, capHint*4*nItems) // per group [sums|counts|mins|maxs]
+	mmMasks := make([]uint64, 0, capHint)
+	var nRoots []int32
+	var reps []*Node
+	if rootsMode > 0 {
+		nRoots = make([]int32, 0, capHint)
+		reps = make([]*Node, 0, capHint)
 	}
 	ids := idx.idsOf(roots) // contiguous ids: no pointer chase per row unless HAVING needs the nodes
-	for _, id := range ids {
+	for ri, id := range ids {
 		if id >= int64(len(linkCol)) {
 			return nil, false
 		}
@@ -300,26 +274,42 @@ func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []path
 		if gid <= 0 || gid >= int64(len(slot)) {
 			return nil, false // no target: general path
 		}
-		a := slot[gid]
-		if a == nil {
+		gi := slot[gid] - 1
+		if gi < 0 {
 			if labelCol[gid] == nil {
 				return nil, false
 			}
 			label := render(labelCol[gid])
 			key := sprintVal(label)
 			var exists bool
-			if a, exists = groups[key]; !exists {
-				a = newAcc(label)
-				groups[key] = a
-				order = append(order, key)
+			if gi, exists = groups[key]; !exists {
+				gi = int32(len(keys))
+				groups[key] = gi
+				keys = append(keys, key)
+				labels = append(labels, label)
+				if len(stats)+4*nItems > cap(stats) {
+					grown := make([]int64, len(stats), max(2*cap(stats), len(stats)+4*nItems))
+					copy(grown, stats)
+					stats = grown
+				}
+				stats = stats[:len(stats)+4*nItems]
+				mmMasks = append(mmMasks, 0)
+				if rootsMode > 0 {
+					nRoots = append(nRoots, 0)
+					reps = append(reps, nil)
+				}
 			}
-			slot[gid] = a
+			slot[gid] = gi + 1
 			touched = append(touched, gid)
 		}
-		if needRoots {
-			a.nRoots++
+		if rootsMode > 0 {
+			nRoots[gi]++
+			if reps[gi] == nil {
+				reps[gi] = roots[ri]
+			}
 		}
-		st := a.stats()
+		st := stats[int(gi)*4*nItems : int(gi)*4*nItems+4*nItems]
+		mask := mmMasks[gi]
 		for i, ac := range aggCols {
 			if ac.fn == "" {
 				continue
@@ -335,42 +325,52 @@ func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []path
 			}
 			st[i] = sum
 			st[nItems+i]++
-			if a.mmMask&(1<<uint(i)) == 0 || v < st[2*nItems+i] {
+			if mask&(1<<uint(i)) == 0 || v < st[2*nItems+i] {
 				st[2*nItems+i] = v
 			}
-			if a.mmMask&(1<<uint(i)) == 0 || v > st[3*nItems+i] {
+			if mask&(1<<uint(i)) == 0 || v > st[3*nItems+i] {
 				st[3*nItems+i] = v
 			}
-			a.mmMask |= 1 << uint(i)
+			mask |= 1 << uint(i)
 		}
+		mmMasks[gi] = mask
 	}
-	if needRoots {
+	var groupRoots [][]*Node
+	if rootsMode == 2 {
 		// One slab for every group's member nodes, filled in a second pass
 		// over the ids, instead of a growing slice per group.
 		slab := make([]*Node, len(roots))
+		groupRoots = make([][]*Node, len(keys))
 		off := 0
-		for _, key := range order {
-			a := groups[key]
-			a.roots = slab[off : off+a.nRoots : off+a.nRoots]
-			off += a.nRoots
+		for gi := range keys {
+			groupRoots[gi] = slab[off : off+int(nRoots[gi]) : off+int(nRoots[gi])]
+			off += int(nRoots[gi])
 		}
+		fill := make([]int32, len(keys))
 		for ri, id := range ids {
-			a := slot[linkCol[id]]
-			a.roots[a.fill] = roots[ri]
-			a.fill++
+			gi := slot[linkCol[id]] - 1
+			groupRoots[gi][fill[gi]] = roots[ri]
+			fill[gi]++
 		}
 	}
-	sort.Strings(order) // keys are the printed labels, as in the general path
+	order := make([]int32, len(keys))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	slices.SortFunc(order, func(a, b int32) int { return strings.Compare(keys[a], keys[b]) })
 	groupKey := gp[len(gp)-1]
 	rows := make([]map[string]any, 0, len(order))
-	for _, key := range order {
-		a := groups[key]
+	for _, gi := range order {
 		row := make(map[string]any, nItems+2)
-		row[groupKey] = a.label
-		if needRoots {
-			row["__roots"] = a.roots
+		row[groupKey] = labels[gi]
+		switch rootsMode {
+		case 1:
+			row["__rep"] = reps[gi]
+			row["__count"] = int64(nRoots[gi])
+		case 2:
+			row["__roots"] = groupRoots[gi]
 		}
-		st := a.stats()
+		st := stats[int(gi)*4*nItems : int(gi)*4*nItems+4*nItems]
 		for i, it := range items {
 			if it.Agg == nil {
 				continue
@@ -382,15 +382,14 @@ func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []path
 				row[itemKey(it)] = scaledDecimal(st[i])
 			case "AVG":
 				if st[nItems+i] > 0 {
-					// exact: sum/count/1e6 as a rational, not truncated integer division
-					row[itemKey(it)] = ratDecimal(big.NewRat(st[i], st[nItems+i]*1000000))
+					row[itemKey(it)] = scaledAvgDecimal(st[i], st[nItems+i])
 				}
 			case "MIN":
-				if a.mmMask&(1<<uint(i)) != 0 {
+				if mmMasks[gi]&(1<<uint(i)) != 0 {
 					row[itemKey(it)] = scaledDecimal(st[2*nItems+i])
 				}
 			case "MAX":
-				if a.mmMask&(1<<uint(i)) != 0 {
+				if mmMasks[gi]&(1<<uint(i)) != 0 {
 					row[itemKey(it)] = scaledDecimal(st[3*nItems+i])
 				}
 			}
@@ -478,32 +477,20 @@ func (d *DB) traverseDistinct(roots []*Node, rootKind *Kind, parts []string) ([]
 			}
 			curKind = nk
 		} else {
-			// reverse path via name-keyed adjacency index (cached)
-			if idx.revName == nil {
-				idx.revName = map[string]map[int64][]int64{}
-			}
-			byTarget, cached := idx.revName[seg]
+			// Reverse path: scan the adjacency list of each current node
+			// directly. Building a name-keyed copy of the whole reverse
+			// index for one segment cost O(all edges) allocations on the
+			// first such query; the per-node lists are already sorted.
 			var nextKind *Kind
-			if !cached {
-				byTarget = map[int64][]int64{}
-				for target, revs := range idx.reverse {
-					for _, rev := range revs {
-						if reverseNameMatches(seg, rev.Kind, rev.Role) {
-							byTarget[target] = append(byTarget[target], rev.From)
-							nextKind = d.st.Kinds[rev.Kind]
-						}
-					}
-				}
-				idx.revName[seg] = byTarget
-				if idx.revKind == nil {
-					idx.revKind = map[string]*Kind{}
-				}
-				idx.revKind[seg] = nextKind
-			} else {
-				nextKind = idx.revKind[seg]
-			}
 			for _, id := range current {
-				for _, from := range byTarget[id] {
+				for _, rev := range idx.reverse[id] {
+					if !reverseNameMatches(seg, rev.Kind, rev.Role) {
+						continue
+					}
+					if nextKind == nil {
+						nextKind = d.st.Kinds[rev.Kind]
+					}
+					from := rev.From
 					if from < int64(len(idx.stamp)) && idx.stamp[from] != gen {
 						idx.stamp[from] = gen
 						next = append(next, from)

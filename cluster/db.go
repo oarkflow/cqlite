@@ -545,8 +545,32 @@ func marshalCommand(cmd command) []byte {
 	return append(buf, '}')
 }
 
-// Check reports why a statement cannot be replicated, or nil.
+// Check reports why a statement cannot be replicated, or nil. Results are
+// cached by statement text (bounded; cleared when full): Exec checks every
+// write, and the same statements recur.
+var checkCache struct {
+	sync.Mutex
+	m map[string]error
+}
+
 func Check(sql string) error {
+	checkCache.Lock()
+	if err, ok := checkCache.m[sql]; ok {
+		checkCache.Unlock()
+		return err
+	}
+	checkCache.Unlock()
+	err := checkStatement(sql)
+	checkCache.Lock()
+	if checkCache.m == nil || len(checkCache.m) >= 512 {
+		checkCache.m = make(map[string]error, 64)
+	}
+	checkCache.m[sql] = err
+	checkCache.Unlock()
+	return err
+}
+
+func checkStatement(sql string) error {
 	lx := lexer.NewString(sql)
 	first := true
 	for {

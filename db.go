@@ -110,6 +110,11 @@ type DB struct {
 type commitWriteSet struct {
 	txid   uint64
 	tables map[string]map[int64]bool // table -> rowids; nil rowid set = whole table
+	// Single-table form (table != ""): the autocommit simple-plan path
+	// records one table's rowids as a slice instead of two maps per
+	// commit. rowIDs nil = whole table.
+	table  string
+	rowIDs []int64
 }
 
 type logicalRecord struct {
@@ -1178,7 +1183,7 @@ func (d *DB) execSimpleDirect(ctx context.Context, query string, args ...any) (R
 	}
 	// Exact write set from the rollback record: updated/deleted rows plus
 	// rows appended to Rows/Pending by this statement.
-	var changedIDs map[int64]bool
+	var changedIDs []int64
 	if planOK {
 		changedIDs = rollback.changedRowIDs(&d.state, plan.table)
 	}
@@ -1390,35 +1395,56 @@ func (r *simpleDirectRollback) restore() {
 	}
 }
 
-// changedRowIDs returns the exact set of rowids this statement changed in
-// table: recorded row mutations plus appended Rows/Pending entries.
-func (r *simpleDirectRollback) changedRowIDs(state *persistedState, table string) map[int64]bool {
+// changedRowIDs returns the rowids this statement changed in table:
+// recorded row mutations plus appended Rows/Pending entries. The result
+// is a slice (duplicates possible when a row was mutated repeatedly;
+// consumers treat it as a set) capped just past commitLogRowCap, where
+// conflict detection falls back to whole-table anyway.
+func (r *simpleDirectRollback) changedRowIDs(state *persistedState, table string) []int64 {
 	name := catalog.Normalize(table)
-	ids := make(map[int64]bool)
+	var ids []int64
+	add := func(id int64) bool {
+		ids = append(ids, id)
+		return len(ids) <= commitLogRowCap
+	}
 	for _, change := range r.changes {
-		if change.table == name {
-			ids[change.row.RowID] = true
+		if change.table == name && !add(change.row.RowID) {
+			return ids
 		}
 	}
 	data := state.Tables[name]
 	snap, ok := r.tables[name]
 	if data == nil || !ok {
+		if ids == nil {
+			ids = []int64{} // empty, not whole-table (nil)
+		}
 		return ids
 	}
 	if snap.exists {
 		for i := min(snap.rowsLen, data.Rows.Len()); i < data.Rows.Len(); i++ {
-			ids[data.Rows.Ref(i).RowID] = true
+			if !add(data.Rows.Ref(i).RowID) {
+				return ids
+			}
 		}
 		for _, row := range data.Pending[min(snap.pendingLen, len(data.Pending)):] {
-			ids[row.RowID] = true
+			if !add(row.RowID) {
+				return ids
+			}
 		}
 	} else {
 		for _, row := range data.Rows.All() {
-			ids[row.RowID] = true
+			if !add(row.RowID) {
+				return ids
+			}
 		}
 		for _, row := range data.Pending {
-			ids[row.RowID] = true
+			if !add(row.RowID) {
+				return ids
+			}
 		}
+	}
+	if ids == nil {
+		ids = []int64{} // empty, not whole-table (nil)
 	}
 	return ids
 }
@@ -1514,6 +1540,9 @@ const commitLogRowCap = 4096
 const dirtyRowCap = 1 << 18
 
 func (d *DB) appendCommitLogLocked(ws commitWriteSet) {
+	if len(ws.rowIDs) > commitLogRowCap {
+		ws.rowIDs = nil // whole table, conservatively
+	}
 	for name, ids := range ws.tables {
 		if len(ids) > commitLogRowCap {
 			compact := make(map[string]map[int64]bool, len(ws.tables))
@@ -1578,11 +1607,39 @@ func (d *DB) recordCommitLocked(txid uint64, before *persistedState) {
 
 // recordCommitTableLocked is recordCommitLocked for the fast simple-plan
 // path, with the exact changed rowids when known (ids nil = whole table).
-func (d *DB) recordCommitTableLocked(txid uint64, table string, ids map[int64]bool) {
+func (d *DB) recordCommitTableLocked(txid uint64, table string, ids []int64) {
 	name := catalog.Normalize(table)
-	tables := map[string]map[int64]bool{name: ids}
-	d.applyWriteSetLocked(tables)
-	d.appendCommitLogLocked(commitWriteSet{txid: txid, tables: tables})
+	d.applyWriteSetSliceLocked(name, ids)
+	d.appendCommitLogLocked(commitWriteSet{txid: txid, table: name, rowIDs: ids})
+}
+
+// applyWriteSetSliceLocked is applyWriteSetLocked for one table's rowid
+// slice (nil = whole table).
+func (d *DB) applyWriteSetSliceLocked(name string, ids []int64) {
+	d.markTableDirty(name)
+	if ids == nil {
+		if d.dirtyFull == nil {
+			d.dirtyFull = make(map[string]bool)
+		}
+		d.dirtyFull[name] = true
+		return
+	}
+	if d.dirtyFull[name] || len(ids) == 0 {
+		return
+	}
+	if d.dirtyRows == nil {
+		d.dirtyRows = make(map[string][]int64)
+	}
+	set := append(d.dirtyRows[name], ids...)
+	if len(set) > dirtyRowCap {
+		if d.dirtyFull == nil {
+			d.dirtyFull = make(map[string]bool)
+		}
+		d.dirtyFull[name] = true
+		delete(d.dirtyRows, name)
+		return
+	}
+	d.dirtyRows[name] = set
 }
 
 // checkWriteConflicts implements first-committer-wins snapshot isolation.
@@ -1681,6 +1738,18 @@ func (d *DB) rowsChangedSince(tx *Tx) map[string]map[int64]bool {
 			continue
 		}
 		covered++
+		if ws.table != "" {
+			if ws.rowIDs == nil {
+				out[ws.table] = nil
+			} else if cur, seen := out[ws.table]; !seen || cur != nil {
+				if out[ws.table] == nil {
+					out[ws.table] = map[int64]bool{}
+				}
+				for _, id := range ws.rowIDs {
+					out[ws.table][id] = true
+				}
+			}
+		}
 		for table, rows := range ws.tables {
 			if rows == nil {
 				out[table] = nil
@@ -1772,9 +1841,9 @@ func (d *DB) appendLogicalState(txid uint64, before, state *persistedState, quer
 }
 
 func (d *DB) appendLogicalPlan(txid uint64, before, state *persistedState, plan simpleDMLPlan, args []any) error {
-	if data, ok := encodeSimpleWALPlan(plan, args); ok {
-		err := d.appendWALRecord(wal.Record{Type: wal.RecordCommit, TxID: txid, Data: data})
-		releaseWALBuf(&data)
+	if bp, ok := encodeSimpleWALPlan(plan, args); ok {
+		err := d.appendWALRecord(wal.Record{Type: wal.RecordCommit, TxID: txid, Data: *bp})
+		releaseWALBuf(bp)
 		return err
 	}
 	if before != nil {
@@ -1927,10 +1996,18 @@ func encodeSimpleWAL(query string, args []any) ([]byte, bool) {
 	if !ok || plan.params != len(args) || len(args) > math.MaxUint16 {
 		return nil, false
 	}
-	return encodeSimpleWALPlan(plan, args)
+	bp, ok := encodeSimpleWALPlan(plan, args)
+	if !ok {
+		return nil, false
+	}
+	defer releaseWALBuf(bp)
+	return append([]byte(nil), (*bp)...), true
 }
 
-func encodeSimpleWALPlan(plan simpleDMLPlan, args []any) ([]byte, bool) {
+// encodeSimpleWALPlan encodes into a pooled buffer and returns the pool
+// entry itself: returning the slice and later pooling &slice made the
+// caller's local escape to the heap on every commit.
+func encodeSimpleWALPlan(plan simpleDMLPlan, args []any) (*[]byte, bool) {
 	bp := walBufPool.Get().(*[]byte)
 	*bp = (*bp)[:0]
 	data, ok := appendSimpleWALPlan(*bp, plan, args)
@@ -1941,7 +2018,7 @@ func encodeSimpleWALPlan(plan simpleDMLPlan, args []any) ([]byte, bool) {
 	// append may have grown the backing array. Keep the actual encoded slice
 	// attached to its pool entry so releaseWALBuf can recycle it.
 	*bp = data
-	return data, true
+	return bp, true
 }
 
 func releaseWALBuf(data *[]byte) {
@@ -2953,6 +3030,15 @@ func (d *DB) foreignTarget(query string) (*attachedDB, error) {
 	return ad, nil
 }
 
+// closeWAL closes the WAL under mu: refreshIfWALChanged reads the WAL
+// size under mu.RLock, so closing outside mu raced a concurrent reader
+// (e.g. a Consume loop still polling while the handle closes).
+func (d *DB) closeWAL() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.wal.Close()
+}
+
 func (d *DB) Close() error {
 	if d.closed.Swap(true) {
 		return nil
@@ -2965,7 +3051,7 @@ func (d *DB) Close() error {
 	}
 	defer d.releaseWriteGate()
 	if err := d.acquireWriteLock(context.Background()); err != nil {
-		_ = d.wal.Close()
+		_ = d.closeWAL()
 		_ = d.pager.Close()
 		_ = releaseDatabaseLock(d.lock)
 		return err
@@ -2989,7 +3075,7 @@ func (d *DB) Close() error {
 	d.mu.Lock()
 	if d.opts.ReadOnly {
 		d.mu.Unlock()
-		err := d.wal.Close()
+		err := d.closeWAL()
 		if perr := d.pager.Close(); err == nil {
 			err = perr
 		}
@@ -3014,7 +3100,7 @@ func (d *DB) Close() error {
 		if err := d.refreshWALLocked(); err != nil {
 			_ = releaseDatabaseWriteLock(d.lock)
 			d.mu.Unlock()
-			_ = d.wal.Close()
+			_ = d.closeWAL()
 			_ = d.pager.Close()
 			_ = releaseDatabaseLock(d.lock)
 			return err
@@ -3025,7 +3111,7 @@ func (d *DB) Close() error {
 		if d.applied == d.checkpointed && d.dirtyTables != nil && len(d.dirtyTables) == 0 {
 			_ = releaseDatabaseWriteLock(d.lock)
 			d.mu.Unlock()
-			err := d.wal.Close()
+			err := d.closeWAL()
 			if perr := d.pager.Close(); err == nil {
 				err = perr
 			}
@@ -3051,7 +3137,7 @@ func (d *DB) Close() error {
 		if err := d.writeCheckpointPages(d.state, d.applied); err != nil {
 			_ = releaseDatabaseWriteLock(d.lock)
 			d.mu.Unlock()
-			_ = d.wal.Close()
+			_ = d.closeWAL()
 			_ = d.pager.Close()
 			_ = releaseDatabaseLock(d.lock)
 			return err
@@ -3059,7 +3145,7 @@ func (d *DB) Close() error {
 		_ = releaseDatabaseWriteLock(d.lock)
 	}
 	d.mu.Unlock()
-	err := d.wal.Close()
+	err := d.closeWAL()
 	if perr := d.pager.Close(); err == nil {
 		err = perr
 	}
@@ -3389,6 +3475,12 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 	pendingOnly, err := d.validatePendingOnly(tx, d.applied != tx.baseApplied)
 	if err != nil {
 		return err
+	}
+	if tx.directMutated && d.applied != tx.baseApplied {
+		// Direct writes are not in ops, so replaying ops onto the latest
+		// state would silently drop them. Conflict; the caller retries
+		// the whole unit of work against fresh data.
+		return ErrConflict
 	}
 	if !pendingOnly && d.applied != tx.baseApplied {
 		// Transactions execute against a snapshot. Replay intervening commits
@@ -4261,6 +4353,11 @@ type Tx struct {
 	argUsed        int
 	closed         bool
 	readOnly       bool
+	// directMutated records that internal code wrote tx.writes directly
+	// (see markDirect) instead of through statements in ops. Such a
+	// transaction cannot be replayed onto a newer state, so commit
+	// conflicts instead and the caller retries on fresh data.
+	directMutated bool
 }
 
 type savepoint struct {
@@ -4275,6 +4372,97 @@ type pendingInsertRun struct {
 	table string
 	index int
 	count int
+}
+
+// directMarkerSQL is logged in Tx.ops when internal code mutates
+// tx.writes directly. It is not a simple-plan statement, so the commit
+// encodes a delta WAL (the exact row diff) instead of a statement log
+// that would not contain the direct writes, and its presence keeps the
+// commit from taking the empty-transaction shortcut.
+const directMarkerSQL = "--cqlite-direct-mutation"
+
+// markDirect records that the caller is about to write t.writes directly
+// (positioned rows, no SQL executor) under a gate that proves the writes
+// equivalent to the statements they replace: no triggers, constraints or
+// foreign keys the executor would have enforced beyond what the caller
+// checks itself. Commit then diffs the state for the WAL and CDC exactly
+// as for statement writes, and conflicts (instead of replaying ops) if
+// another writer committed since Begin.
+func (t *Tx) markDirect() {
+	if t.directMutated {
+		return
+	}
+	t.directMutated = true
+	t.flushPendingInsertLogs()
+	t.ops = append(t.ops, logicalRecord{SQL: directMarkerSQL})
+}
+
+// directAllowed reports whether internal direct writes may bypass the
+// statement path on this handle. Anything that observes or rewrites
+// statements — an authorizer, an audit logger, policy enforcement, an
+// explicit SQL transaction the statement would have joined, a read-only
+// handle — keeps the SQL path, so direct writes are never observable as
+// a missing statement.
+func (d *DB) directAllowed() bool {
+	if d.opts.ReadOnly || d.opts.Authorizer != nil || d.auditLogger() != nil || d.enforcing() {
+		return false
+	}
+	d.explicitMu.Lock()
+	tx := d.explicitTx
+	d.explicitMu.Unlock()
+	return tx == nil
+}
+
+// mutateDirect runs fn as one autocommit write transaction directly on
+// the live state, with the same locking, WAL, checkpoint and CDC
+// bookkeeping as execDirect: the write gate and cross-process writer
+// lock serialize it against every other writer (so check-and-write
+// inside fn is an atomic compare-and-set), the state is refreshed from
+// the WAL first, and a clone taken beforehand is both the rollback
+// image and the delta-WAL/CDC diff base. fn returns changed=false (or
+// an error) to leave the database untouched; it must not retain
+// references into the state. Callers gate on directAllowed and on the
+// target schema being exactly the shape fn writes.
+func (d *DB) mutateDirect(ctx context.Context, fn func(s *persistedState) (bool, error)) (bool, error) {
+	if err := d.acquireWriteGate(ctx); err != nil {
+		return false, err
+	}
+	defer d.releaseWriteGate()
+	if err := d.checkOpen(); err != nil {
+		return false, err
+	}
+	if err := d.acquireWriteLock(ctx); err != nil {
+		return false, err
+	}
+	defer releaseDatabaseWriteLock(d.lock)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.refreshWALLocked(); err != nil {
+		return false, err
+	}
+	next := d.applied + 1
+	d.state.ensureRuntime()
+	before := deepCloneState(d.state)
+	d.state.NextTx = next
+	changed, err := fn(&d.state)
+	if err != nil || !changed {
+		d.state = before
+		return false, err
+	}
+	if err := d.markDirty(); err != nil {
+		d.state = before
+		return false, err
+	}
+	if err := d.appendLogicalDelta(next, &before, "", nil); err != nil {
+		d.state = before
+		return false, err
+	}
+	d.applied = next
+	d.recordCommitLocked(next, &before)
+	if err := d.maybeCheckpointLocked(ctx); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 func (t *Tx) Exec(ctx context.Context, query string, args ...any) (Result, error) {
@@ -4364,7 +4552,11 @@ func (t *Tx) copyLogArgs(args []any) []any {
 		return nil
 	}
 	if len(t.argChunks) == 0 || len(t.argChunks[len(t.argChunks)-1])-t.argUsed < len(args) {
-		capacity := 8192
+		// Grow geometrically: a fixed 8192-entry first chunk cost
+		// 128 KiB on every small transaction that logged one
+		// statement (cluster apply: insert + applied-index upsert),
+		// while bulk loads still reach the 8192 cap in a few chunks.
+		capacity := 16 << min(len(t.argChunks), 9)
 		if len(args) > capacity {
 			capacity = len(args)
 		}

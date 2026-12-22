@@ -28,12 +28,11 @@ type index struct {
 	cols             map[string][]any
 	link1            map[string][]int64
 	scaled           map[string][]int64
+	colRefs          map[string][]colRef // kind -> precomputed column keys, so fillCols never concatenates per node
 	maxID            int64
 	stamp            []int32
 	stampGen         int32
-	slot             []*groupAcc // scratch for columnar GROUP BY: target id -> group; always left nilled
-	revName          map[string]map[int64][]int64
-	revKind          map[string]*Kind
+	slot             []int32 // scratch for columnar GROUP BY: target id -> group index+1; always left zeroed
 }
 
 // sprintVal is fmt.Sprint for the scalar types fields actually hold,
@@ -369,6 +368,7 @@ func (idx *index) ensureCols(d *DB) {
 	idx.cols = map[string][]any{}
 	idx.link1 = map[string][]int64{}
 	idx.scaled = map[string][]int64{}
+	idx.colRefs = map[string][]colRef{}
 	maxID := int64(0)
 	for id := range d.st.Nodes {
 		if id > maxID {
@@ -377,8 +377,10 @@ func (idx *index) ensureCols(d *DB) {
 	}
 	idx.maxID = maxID
 	for _, k := range d.st.Kinds {
+		refs := make([]colRef, 0, len(k.Fields))
 		for _, f := range k.Fields {
 			key := k.Name + "." + f.Name
+			refs = append(refs, colRef{name: f.Name, key: key, link: f.Link})
 			if f.Link {
 				idx.link1[key] = make([]int64, maxID+1)
 			} else {
@@ -386,6 +388,7 @@ func (idx *index) ensureCols(d *DB) {
 				idx.scaled[key] = newScaledCol(maxID + 1)
 			}
 		}
+		idx.colRefs[k.Name] = refs
 	}
 	for id, n := range d.st.Nodes {
 		if n.Deleted || n.pending {
@@ -396,20 +399,37 @@ func (idx *index) ensureCols(d *DB) {
 	}
 }
 
+type colRef struct {
+	name, key string
+	link      bool
+}
+
 func (idx *index) fillCols(n *Node) {
-	for fname, v := range n.Fields {
-		key := n.Kind + "." + fname
-		if col, ok := idx.cols[key]; ok && n.ID < int64(len(col)) {
+	refs, ok := idx.colRefs[n.Kind]
+	if !ok {
+		// Kind declared after the columns were built: no columns exist for
+		// it, exactly as the key-lookup form behaved. Aggregates over it
+		// take the general path until the index is rebuilt.
+		return
+	}
+	for _, ref := range refs {
+		if ref.link {
+			if targets := n.Links[ref.name]; len(targets) > 0 {
+				if col, ok := idx.link1[ref.key]; ok && n.ID < int64(len(col)) {
+					col[n.ID] = targets[0]
+				}
+			}
+			continue
+		}
+		v, present := n.Fields[ref.name]
+		if !present {
+			continue
+		}
+		if col, ok := idx.cols[ref.key]; ok && n.ID < int64(len(col)) {
 			col[n.ID] = v
 			if sc, ok2 := toScaled(v); ok2 {
-				idx.scaled[key][n.ID] = sc
+				idx.scaled[ref.key][n.ID] = sc
 			}
-		}
-	}
-	for role, targets := range n.Links {
-		key := n.Kind + "." + role
-		if col, ok := idx.link1[key]; ok && n.ID < int64(len(col)) && len(targets) > 0 {
-			col[n.ID] = targets[0]
 		}
 	}
 }

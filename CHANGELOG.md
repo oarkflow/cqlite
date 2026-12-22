@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## 2.8.0 — remaining-floors pass (lower allocations everywhere)
+
+- Core planner: `WHERE pk IN (...)` probes the PK index directly
+  (128 absent ids: 1,280,051 -> 178 allocs with params; literals
+  ~178ms -> 0.12ms); IN-subquery probes + cached candidate set
+  (24k-row scan 27,812 -> 110 allocs). Whole WHERE still evaluated,
+  so NULL/duplicate/affinity semantics are the general path's.
+- Search SQL: typed float evaluation + shared arena, text/similarity
+  scan 5,059 -> ~42 allocs, hybrid 15,079 -> 76. Overrides still win.
+- New `BulkInsert`/`BulkInsertOwned` + ephemeral `ScratchDB`:
+  shard gather 112,102 -> 28,762 allocs (remainder is the final
+  query), CSV import ~47k -> 359 allocs/10k rows, branch merge
+  fast apply. Ownership/mutation semantics tested.
+- Sync/events direct positioned apply/claim/ack under strict gates
+  with SQL fallback: sync 51,985 -> 10,748, events consume
+  37,815 -> 7,559 allocs. Insert autocommit 11 -> 7 allocs.
+- Branch: encoded base snapshot + encoded-compare diff,
+  42,255 -> 7,683 allocs. Live map snapshot floor documented
+  (2 allocs/row API shape; typed snapshot ~89 allocs/10k).
+- Graph typed column scan: filter-count bytes 1.13MB -> 145KB.
+  Temporal history bytes 140KB -> 10.4KB (geometric carve).
+  Cluster write bytes -85% (geometric log-args chunks; a fixed
+  128 KiB chunk was the floor). Sambandha multi-hop 542 -> 95,
+  lsm scan 1,052 -> 53, columnar group-by-two 439 -> 172 allocs,
+  advisor 2,038 -> 61, matview incremental 2,533 -> 561.
+- Regression caught in integration: lazy nil catalog maps in state
+  clone made CREATE VIEW vanish (value-receiver catalog methods);
+  maps now always allocated, view/RLS/example tests pass again.
+
 ## 2.7.0 — heavy-items pass (remaining BENCHMARKS.md floors)
 
 - Graph filter-count: typed zero-alloc JSON property scanner + flat

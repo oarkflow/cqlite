@@ -202,15 +202,16 @@ func (t *netTransport) RequestVote(ctx context.Context, to string, req VoteReque
 	return
 }
 
+// AppendEntries/InstallSnapshot do not copy entries or snapshot data:
+// replicateOnce already detaches both from the leader's log/snapshot
+// before handing them to the transport, and a shallow entry copy would
+// not isolate the shared Data bytes anyway.
 func (t *netTransport) AppendEntries(ctx context.Context, to string, req AppendRequest) (resp AppendResponse, err error) {
-	// Entries are copied so a receiver cannot alias the sender's log.
-	req.Entries = append([]Entry(nil), req.Entries...)
 	err = t.call(ctx, to, func(h Handler) { resp = h.HandleAppend(req) })
 	return
 }
 
 func (t *netTransport) InstallSnapshot(ctx context.Context, to string, req SnapshotRequest) (resp SnapshotResponse, err error) {
-	req.Snapshot.Data = append([]byte(nil), req.Snapshot.Data...)
 	err = t.call(ctx, to, func(h Handler) { resp = h.HandleSnapshot(req) })
 	return
 }

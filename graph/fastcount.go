@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -22,8 +23,9 @@ import (
 // one integer.
 //
 // For the narrow shape below the same answer is computed in Go from two
-// plain single-table scans, which the engine serves from its fast
-// single-table path (one flat []any per scan, no per-row contexts):
+// typed column scans (cqlite.ScanTableColumns): values arrive as typed
+// ColumnValues in a reused slice, so neither scan materialises a
+// []any result at all:
 //
 //   - one pattern: a single node, or two nodes joined by one directed,
 //     fixed-length relationship (no path variable, no undirected hop);
@@ -46,10 +48,9 @@ import (
 // and runs the general compiled SQL, so errors and semantics are the
 // general ones. Compile still returns the general SQL for every query.
 //
-// The two scans are separate statements (as in ShortestPath's adjacency
+// The two scans take separate snapshots (as in ShortestPath's adjacency
 // load), so a writer committing between them can make the count reflect
-// the node set of one snapshot and the edge set of the next; a single
-// statement would need a core snapshot-scan API (see the report).
+// the node set of one snapshot and the edge set of the next.
 
 type valKind uint8
 
@@ -294,8 +295,8 @@ type fastPlan struct {
 	items      []countItem
 	distinctA  bool
 	distinctB  bool
-	nodeSQL    string
-	edgeSQL    string
+	nodeCols   []string
+	edgeCols   []string
 	needLabel  bool
 	needProps  bool
 	needEType  bool // more than one type: check in Go
@@ -529,30 +530,21 @@ func (g *Graph) planFastCount(q *query) *fastPlan {
 	p.needEProps = len(p.edgeKeys) > 0
 	p.needEType = len(p.types) > 1
 
-	var nb strings.Builder
-	nb.WriteString("SELECT id")
+	p.nodeCols = []string{"id"}
 	if p.needLabel {
-		nb.WriteString(", label")
+		p.nodeCols = append(p.nodeCols, "label")
 	}
 	if p.needProps {
-		nb.WriteString(", props")
+		p.nodeCols = append(p.nodeCols, "props")
 	}
-	nb.WriteString(" FROM " + g.nodes)
-	p.nodeSQL = nb.String()
 	if !p.nodeOnly {
-		var eb strings.Builder
-		eb.WriteString("SELECT src, dst")
+		p.edgeCols = []string{"src", "dst"}
 		if p.needEType {
-			eb.WriteString(", type")
+			p.edgeCols = append(p.edgeCols, "type")
 		}
 		if p.needEProps {
-			eb.WriteString(", props")
+			p.edgeCols = append(p.edgeCols, "props")
 		}
-		eb.WriteString(" FROM " + g.edges)
-		if len(p.types) == 1 {
-			eb.WriteString(" WHERE type = ?")
-		}
-		p.edgeSQL = eb.String()
 	}
 	return p
 }
@@ -658,22 +650,9 @@ func evalConds(conds []propCond, vals, rhs []sqlVal) bool {
 	return true
 }
 
-func asID(v any) (int64, bool) {
-	switch x := v.(type) {
-	case int64:
-		return x, true
-	case int:
-		return int64(x), true
-	}
-	return 0, false
-}
-
-func rowCount(rows *cqlite.Rows, width int) int {
-	if rows.Flat != nil && width > 0 {
-		return len(rows.Flat) / width
-	}
-	return len(rows.Values)
-}
+// errFastFallback aborts a typed scan when stored data is outside the
+// shape the fast path can prove equivalent; the general SQL then runs.
+var errFastFallback = errors.New("graph: fast count fallback")
 
 // execFastCount runs a plan. ok is false when the caller should run the
 // general path instead (unsupported parameter value, unexpected stored
@@ -693,50 +672,31 @@ func (g *Graph) execFastCount(ctx context.Context, p *fastPlan, params map[strin
 	}
 
 	// Node scan: ids of nodes matching each side's label/property conds.
-	nodeRows, err := g.db.Query(ctx, p.nodeSQL)
-	if err != nil {
-		return nil, false
-	}
-	nWidth := 1
-	if p.needLabel {
-		nWidth++
-	}
-	if p.needProps {
-		nWidth++
-	}
-	capHint := min(rowCount(nodeRows, nWidth), 8192)
-	aIDs := make([]int64, 0, capHint)
-	var bIDs []int64
-	if !p.nodeOnly {
-		bIDs = make([]int64, 0, capHint)
-	}
+	// Presized so append growth is a handful of blocks, not one per doubling from nil.
+	aIDs := make([]int64, 0, 256)
+	bIDs := make([]int64, 0, 256)
 	vals := make([]sqlVal, len(p.nodeKeys))
 	found := make([]bool, len(p.nodeKeys))
-	for row, ok := nodeRows.Next(); ok; row, ok = nodeRows.Next() {
-		if len(row) != nWidth {
-			return nil, false
+	err := g.db.ScanTableColumns(ctx, g.nodes, p.nodeCols, "", nil, func(row []cqlite.ColumnValue) error {
+		if row[0].Kind != cqlite.ColumnInt {
+			return errFastFallback
 		}
-		id, ok := asID(row[0])
-		if !ok {
-			return nil, false
-		}
+		id := row[0].Int
 		col := 1
 		label := ""
 		if p.needLabel {
-			s, ok := row[col].(string)
-			if !ok {
-				return nil, false
+			if row[col].Kind != cqlite.ColumnText {
+				return errFastFallback
 			}
-			label, col = s, col+1
+			label, col = row[col].Text, col+1
 		}
 		if p.needProps {
-			props, ok := row[col].(string)
-			if !ok || !extractProps(props, p.nodeKeys, vals, found) {
-				return nil, false
+			if row[col].Kind != cqlite.ColumnText || !extractProps(row[col].Text, p.nodeKeys, vals, found) {
+				return errFastFallback
 			}
 			for _, v := range vals {
 				if v.kind == vComplex {
-					return nil, false
+					return errFastFallback
 				}
 			}
 		}
@@ -746,6 +706,10 @@ func (g *Graph) execFastCount(ctx context.Context, p *fastPlan, params map[strin
 		if !p.nodeOnly && (!p.hasBLabel || label == p.bLabel) && evalConds(p.bConds, vals, bRHS) {
 			bIDs = append(bIDs, id)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, false
 	}
 	slices.Sort(aIDs)
 	slices.Sort(bIDs)
@@ -764,22 +728,11 @@ func (g *Graph) execFastCount(ctx context.Context, p *fastPlan, params map[strin
 		return nil, false
 	}
 
-	// Edge scan.
-	var edgeRows *cqlite.Rows
+	// Edge scan. A single relationship type is the scan's equality
+	// filter; several types are checked per row in Go.
+	eqCol, eqVal := "", any(nil)
 	if len(p.types) == 1 {
-		edgeRows, err = g.db.Query(ctx, p.edgeSQL, p.types[0])
-	} else {
-		edgeRows, err = g.db.Query(ctx, p.edgeSQL)
-	}
-	if err != nil {
-		return nil, false
-	}
-	eWidth := 2
-	if p.needEType {
-		eWidth++
-	}
-	if p.needEProps {
-		eWidth++
+		eqCol, eqVal = "type", p.types[0]
 	}
 	eVals := make([]sqlVal, len(p.edgeKeys))
 	eFound := make([]bool, len(p.edgeKeys))
@@ -792,43 +745,33 @@ func (g *Graph) execFastCount(ctx context.Context, p *fastPlan, params map[strin
 	}
 	// Probe the smaller side first.
 	bFirst := len(bIDs) < len(aIDs)
-	for row, ok := edgeRows.Next(); ok; row, ok = edgeRows.Next() {
-		if len(row) != eWidth {
-			return nil, false
+	err = g.db.ScanTableColumns(ctx, g.edges, p.edgeCols, eqCol, eqVal, func(row []cqlite.ColumnValue) error {
+		if row[0].Kind != cqlite.ColumnInt || row[1].Kind != cqlite.ColumnInt {
+			return errFastFallback
 		}
-		src, ok1 := asID(row[0])
-		dst, ok2 := asID(row[1])
-		if !ok1 || !ok2 {
-			return nil, false
-		}
+		src, dst := row[0].Int, row[1].Int
 		col := 2
 		if p.needEType {
-			typ, ok := row[col].(string)
-			if !ok {
-				return nil, false
+			if row[col].Kind != cqlite.ColumnText {
+				return errFastFallback
 			}
+			typ := row[col].Text
 			col++
 			if !slices.Contains(p.types, typ) {
-				continue
+				return nil
 			}
 		}
 		if p.needEProps {
-			props, ok := row[col].(string)
-			if !ok || !extractProps(props, p.edgeKeys, eVals, eFound) {
-				return nil, false
+			if row[col].Kind != cqlite.ColumnText || !extractProps(row[col].Text, p.edgeKeys, eVals, eFound) {
+				return errFastFallback
 			}
-			complex := false
 			for _, v := range eVals {
 				if v.kind == vComplex {
-					complex = true
-					break
+					return errFastFallback
 				}
 			}
-			if complex {
-				return nil, false
-			}
 			if !evalConds(p.eConds, eVals, eRHS) {
-				continue
+				return nil
 			}
 		}
 		aID, bID := src, dst
@@ -837,17 +780,17 @@ func (g *Graph) execFastCount(ctx context.Context, p *fastPlan, params map[strin
 		}
 		if bFirst {
 			if _, hit := slices.BinarySearch(bIDs, bID); !hit {
-				continue
+				return nil
 			}
 			if _, hit := slices.BinarySearch(aIDs, aID); !hit {
-				continue
+				return nil
 			}
 		} else {
 			if _, hit := slices.BinarySearch(aIDs, aID); !hit {
-				continue
+				return nil
 			}
 			if _, hit := slices.BinarySearch(bIDs, bID); !hit {
-				continue
+				return nil
 			}
 		}
 		total++
@@ -857,6 +800,10 @@ func (g *Graph) execFastCount(ctx context.Context, p *fastPlan, params map[strin
 		if seenB != nil {
 			seenB[bID] = struct{}{}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, false
 	}
 	distinctA, distinctB = int64(len(seenA)), int64(len(seenB))
 	return p.result(total, distinctA, distinctB), true

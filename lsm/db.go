@@ -59,17 +59,24 @@ type batchOp struct {
 }
 
 // Batch is a set of writes applied atomically.
-type Batch struct{ ops []batchOp }
+type Batch struct {
+	ops   []batchOp
+	arena byteArena
+}
 
 func (b *Batch) Put(key, value []byte) {
-	// One allocation for key+value together; the batch owns the copies.
-	buf := make([]byte, len(key)+len(value))
+	// Key+value carved from the batch arena; the batch owns the copies.
+	// The memtable keeps pointing at these slices after Write, so they
+	// must never be overwritten: arena chunks are disjoint and immutable.
+	buf := b.arena.carve(len(key) + len(value))
 	copy(buf, key)
 	copy(buf[len(key):], value)
 	b.ops = append(b.ops, batchOp{kindPut, buf[:len(key):len(key)], buf[len(key):]})
 }
 func (b *Batch) Delete(key []byte) {
-	b.ops = append(b.ops, batchOp{kind: kindDel, key: append([]byte(nil), key...)})
+	buf := b.arena.carve(len(key))
+	copy(buf, key)
+	b.ops = append(b.ops, batchOp{kind: kindDel, key: buf})
 }
 func (b *Batch) Len() int { return len(b.ops) }
 
@@ -494,7 +501,7 @@ func (d *DB) iterAt(v *readView, lo, hi []byte, ownView bool) *Iterator {
 			srcs = append(srcs, tableSource{t.iter(lo)})
 		}
 	}
-	it := &Iterator{m: newMerge(srcs), snap: v.snap, hi: hi}
+	it := &Iterator{m: newMerge(srcs), snap: v.snap, hi: hi, arena: byteArena{minChunk: 4096}}
 	if ownView {
 		it.release = v.release
 	}

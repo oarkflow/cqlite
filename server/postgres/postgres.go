@@ -397,7 +397,7 @@ func (sess *session) simpleQuery(ctx context.Context, sql string) {
 			if !ok {
 				break
 			}
-			materialized = append(materialized, append([]any(nil), row...))
+			materialized = append(materialized, row) // Next rows are disjoint segments
 		}
 		sess.rowDescription(rows.Columns, materialized)
 		for _, row := range materialized {

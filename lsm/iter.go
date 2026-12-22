@@ -76,6 +76,39 @@ func (m *mergeIter) next() {
 	heap.Pop(&m.h)
 }
 
+// byteArena hands out disjoint slices from geometrically growing chunks.
+// Slices stay valid and unmodified for the arena's lifetime (chunks are
+// never reused or moved), so retained Key()/Value() and batch key/value
+// copies keep their copy semantics at O(chunks) allocations, not O(rows).
+type byteArena struct {
+	cur      []byte
+	used     int
+	minChunk int // first chunk size; 0 means 256 (a one-row batch stays small)
+}
+
+func (a *byteArena) carve(n int) []byte {
+	if len(a.cur)-a.used < n {
+		size := 2 * len(a.cur)
+		if size < a.minChunk {
+			size = a.minChunk
+		}
+		if size < 256 {
+			size = 256
+		}
+		if size < n {
+			size = n
+		}
+		if size > 1<<16 && n <= 1<<16 {
+			size = 1 << 16
+		}
+		a.cur = make([]byte, size)
+		a.used = 0
+	}
+	b := a.cur[a.used : a.used+n : a.used+n]
+	a.used += n
+	return b
+}
+
 // Iterator walks live keys in order as of a snapshot. Close it when done.
 type Iterator struct {
 	m       *mergeIter
@@ -84,6 +117,7 @@ type Iterator struct {
 	key     []byte
 	val     []byte
 	last    []byte // scratch: last key seen, reused across Next calls
+	arena   byteArena
 	release func()
 	err     error
 	started bool
@@ -119,9 +153,10 @@ func (it *Iterator) Next() bool {
 			it.m.next()
 			continue
 		}
-		// One allocation for key+value; retained Key()/Value() slices stay
-		// valid across later Next calls (each row gets a fresh buffer).
-		buf := make([]byte, len(e.key)+len(e.val))
+		// Key+value carved from the iterator's arena: retained Key()/Value()
+		// slices stay valid across later Next calls (disjoint carves, never
+		// overwritten), at one allocation per chunk instead of per row.
+		buf := it.arena.carve(len(e.key) + len(e.val))
 		copy(buf, e.key)
 		copy(buf[len(e.key):], e.val)
 		it.key, it.val = buf[:len(e.key):len(e.key)], buf[len(e.key):]

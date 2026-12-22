@@ -424,7 +424,7 @@ func makeLeafFilter(s *persistedState, lf joinLeaf, conds []leafCond) *leafFilte
 
 // equalityPositions looks up the rows whose col equals one of vals.
 func equalityPositions(s *persistedState, t *catalog.Table, data *tableData, col string, vals []any) ([]int, bool) {
-	var out []int
+	out := make([]int, 0, len(vals))
 	if isPrimaryKeyColumn(t, col) {
 		for _, v := range vals {
 			id, ok := asInt(coerceForColumn(t, col, v))

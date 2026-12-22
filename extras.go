@@ -349,16 +349,36 @@ func (d *DB) ExportJSONL(ctx context.Context, w io.Writer, query string, args ..
 // Fields are scanned in place over a reusable record buffer instead of
 // through encoding/csv, which allocated a fresh string per field even
 // with ReuseRecord (4 strings/row for the benchmark shape, of which the
-// numeric ones were immediately parsed and discarded). Numeric fields
-// are parsed from the buffer bytes; text fields alias the buffer via
-// unsafe.String, which is safe because the insert path's coerce clones
-// every string bind before retaining it (see coerce: bound text may
-// alias a caller buffer that mutates after Exec returns). The alias is
-// only used for a regular table; for a view or virtual table, whose
-// insert path may retain binds without cloning, text fields are copied
-// as before. Quoting, embedded commas/newlines, \r\n handling, blank
-// lines and parse errors follow encoding/csv with its default options
-// (error columns count bytes, where encoding/csv counts runes).
+// numeric ones were immediately parsed and discarded).
+//
+// When the header is exactly the table's columns in order and the table
+// takes the bulk positioned insert (see csvBulkOK), rows are accumulated
+// in chunks into a flat []any whose values are arena-boxed (see
+// boxInt64At): numeric fields parse straight into int64/float64 slabs,
+// text fields copy once into a byte slab with their headers in a string
+// slab, so filling a chunk allocates a handful of slabs however many
+// rows it holds instead of a boxed scalar per field. Each chunk is
+// stored with Tx.BulkInsertOwned, transferring ownership of the arena
+// values (they are never reused or mutated afterwards, and the scanner
+// buffer they were copied from may be overwritten freely), which stores
+// text without a second copy or re-boxing. Per-row Exec cost ~4.7
+// allocs/row for the benchmark shape (argument boxes, the string clone
+// in coerce, statement machinery); the bulk path is a few hundred
+// allocs for 10k rows end to end.
+//
+// Anything the bulk path cannot prove equivalent (a header that is a
+// subset, reordering or duplicates - defaults must apply to missing
+// columns - a view or virtual table, triggers, checks, generated
+// columns, unique constraints beyond the integer primary key, foreign
+// keys under enforcement, policy enforcement or an authorizer, which
+// see statement shape) keeps the per-row insert loop below, with the
+// same results and errors. On a bulk chunk error the chunk is replayed
+// row by row inside the doomed transaction to report the exact failing
+// row, as the per-row loop would have.
+//
+// Quoting, embedded commas/newlines, \r\n handling, blank lines and
+// parse errors follow encoding/csv with its default options (error
+// columns count bytes, where encoding/csv counts runes).
 func (d *DB) ImportCSV(ctx context.Context, r io.Reader, table string) (int, error) {
 	sc := newCSVScanner(r)
 	rec, err := sc.next()
@@ -369,16 +389,19 @@ func (d *DB) ImportCSV(ctx context.Context, r io.Reader, table string) (int, err
 	for i, f := range rec {
 		header[i] = string(f)
 	}
+	tx, err := d.Begin(ctx, TxOptions{})
+	if err != nil {
+		return 0, err
+	}
+	if d.csvBulkOK(ctx, tx, table, header) {
+		return d.importCSVBulk(ctx, tx, sc, table, header)
+	}
 	alias := false
 	if _, err := d.userTable(table); err == nil {
 		d.mu.RLock()
 		_, isVT := hasVirtualTables(&d.state, table)
 		d.mu.RUnlock()
 		alias = !isVT
-	}
-	tx, err := d.Begin(ctx, TxOptions{})
-	if err != nil {
-		return 0, err
 	}
 	stmt := d.importStmt(table, header)
 	args := make([]any, len(header))
@@ -410,6 +433,253 @@ func (d *DB) ImportCSV(ctx context.Context, r io.Reader, table string) (int, err
 		return 0, nil
 	}
 	return n, tx.Commit()
+}
+
+// csvBulkOK reports whether ImportCSV may take the bulk path: the
+// header is the table's columns in order (so positional values need
+// no defaulting or reordering) and the table is one the bulk slab
+// insert stores with exactly per-row insert semantics. The table
+// gates mirror bulkEligible; they are checked here as well so an
+// ineligible table keeps the per-row loop instead of the bulk
+// fallback's per-chunk state clone.
+func (d *DB) csvBulkOK(ctx context.Context, tx *Tx, table string, header []string) bool {
+	if tx.readOnly || d.opts.Authorizer != nil || (d.enforcing() && !isTrusted(ctx)) {
+		return false
+	}
+	t, err := d.userTable(table)
+	if err != nil || len(t.Columns) != len(header) || len(t.Checks) != 0 {
+		return false
+	}
+	for i, col := range t.Columns {
+		if col.Generated != "" || !strings.EqualFold(col.Name, header[i]) {
+			return false
+		}
+	}
+	fkOn := tx.writes.Pragmas.ForeignKeys
+	if fkOn && len(t.ForeignKeys) != 0 {
+		return false
+	}
+	ipk := integerPrimaryKeyColumn(t)
+	for _, col := range t.Columns {
+		if col.Check != "" {
+			return false
+		}
+		if fkOn && col.References != nil {
+			return false
+		}
+		if (col.PrimaryKey || col.Unique) && col.Name != ipk {
+			return false
+		}
+	}
+	for _, idx := range t.Indexes {
+		if idx.Unique {
+			return false
+		}
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if _, isVT := hasVirtualTables(&d.state, table); isVT {
+		return false
+	}
+	for _, trg := range d.state.Catalog.Triggers {
+		if strings.EqualFold(trg.Table, t.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+const csvBulkChunkRows = 4096
+
+// importCSVBulk is the bulk ImportCSV path; see ImportCSV. tx is
+// committed or rolled back by this function.
+func (d *DB) importCSVBulk(ctx context.Context, tx *Tx, sc *csvScanner, table string, header []string) (int, error) {
+	width := len(header)
+	n := 0
+	for {
+		arena := newValueArena(csvBulkChunkRows * width)
+		flat := make([]any, 0, csvBulkChunkRows*width)
+		chunkStart := n
+		var scanErr error
+		for len(flat) < csvBulkChunkRows*width {
+			rec, err := sc.next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				scanErr = err
+				break
+			}
+			for i := 0; i < width; i++ {
+				if i < len(rec) && len(rec[i]) > 0 {
+					flat = append(flat, arena.field(rec[i]))
+				} else {
+					flat = append(flat, nil)
+				}
+			}
+			n++
+		}
+		if scanErr != nil {
+			tx.Rollback()
+			return 0, scanErr
+		}
+		if len(flat) == 0 {
+			break
+		}
+		if _, err := tx.BulkInsertOwned(ctx, table, flat, width); err != nil {
+			if ctx.Err() != nil {
+				tx.Rollback()
+				return 0, err
+			}
+			// The bulk insert stored none of the chunk. Replay it
+			// row by row to surface the exact failing row and error
+			// the per-row loop would have reported; the transaction
+			// is rolled back either way.
+			stmt := d.importStmt(table, header)
+			for r := 0; r < len(flat)/width; r++ {
+				if _, rerr := tx.Exec(ctx, stmt, flat[r*width:(r+1)*width]...); rerr != nil {
+					tx.Rollback()
+					return 0, fmt.Errorf("row %d: %w", chunkStart+r+1, rerr)
+				}
+			}
+			tx.Rollback()
+			return 0, fmt.Errorf("row %d: %w", chunkStart+1, err)
+		}
+		if len(flat) < csvBulkChunkRows*width {
+			break
+		}
+	}
+	if n == 0 {
+		tx.Rollback()
+		return 0, nil
+	}
+	return n, tx.Commit()
+}
+
+// valueArena holds a batch's values in slabs: int64 and
+// float64 values in typed slabs, text bytes in one byte slab with
+// the string headers in a string slab. Interface values handed out
+// point into the slabs (see boxInt64At), so a chunk of any size
+// costs a few slab allocations instead of a heap box per field.
+// Ownership of the whole arena transfers to the stored rows via
+// BulkInsertOwned: slabs are never reused for another chunk, and
+// retained strings stay valid however the scanner buffer is reused
+// afterwards because their bytes were copied into the byte slab.
+type valueArena struct {
+	ints   []int64
+	floats []float64
+	strs   []string
+	blobs  [][]byte
+	buf    []byte
+}
+
+func newValueArena(values int) *valueArena {
+	// Slab capacities are sized for a typical mix (mostly numeric
+	// columns, one text column in four) rather than the worst case:
+	// the slabs are retained by the stored rows, so over-capacity
+	// is retained waste. A batch that exceeds a slab grows it by
+	// append (a few extra allocations, old slab retained by the
+	// boxes already handed out).
+	return &valueArena{
+		ints: make([]int64, 0, values*3/4),
+		strs: make([]string, 0, values/4),
+		buf:  make([]byte, 0, values*2),
+	}
+}
+
+// field parses one CSV field with exactly parseScalarBytes'
+// classification (integer, then float, then text), returning an
+// arena-boxed value instead of a fresh heap box.
+func (a *valueArena) field(b []byte) any {
+	if isIntSyntaxBytes(b) {
+		if i, ok := parseInt64Bytes(b); ok {
+			return a.int64(i)
+		}
+		if f, err := strconv.ParseFloat(unsafeString(b), 64); err == nil {
+			return a.float64(f)
+		}
+		return a.text(b)
+	}
+	if isFloatSyntaxBytes(b) {
+		if f, err := strconv.ParseFloat(unsafeString(b), 64); err == nil {
+			return a.float64(f)
+		}
+		return a.text(b)
+	}
+	for _, c := range b {
+		if c == '_' {
+			if i, err := strconv.ParseInt(unsafeString(b), 10, 64); err == nil {
+				return a.int64(i)
+			}
+			if f, err := strconv.ParseFloat(unsafeString(b), 64); err == nil {
+				return a.float64(f)
+			}
+			break
+		}
+	}
+	return a.text(b)
+}
+
+func (a *valueArena) int64(v int64) any {
+	a.ints = append(a.ints, v)
+	return boxInt64At(a.ints, len(a.ints)-1)
+}
+
+func (a *valueArena) float64(v float64) any {
+	a.floats = append(a.floats, v)
+	return boxFloat64At(a.floats, len(a.floats)-1)
+}
+
+func (a *valueArena) blob(b []byte) any {
+	if a.buf == nil {
+		a.buf = make([]byte, 0, 64) // an empty blob must stay non-nil (it is not NULL)
+	}
+	start := len(a.buf)
+	a.buf = append(a.buf, b...)
+	a.blobs = append(a.blobs, a.buf[start:start+len(b):start+len(b)])
+	return boxBytesAt(a.blobs, len(a.blobs)-1)
+}
+
+func (a *valueArena) text(b []byte) any {
+	start := len(a.buf)
+	a.buf = append(a.buf, b...)
+	a.strs = append(a.strs, unsafeString(a.buf[start:]))
+	return boxStringAt(a.strs, len(a.strs)-1)
+}
+
+// The box*At helpers build an interface (ifaceWords, defined with
+// the float arena in sql_stream_select.go) whose data word points at a
+// slab element instead of a fresh heap copy of the value: for the
+// indirect interface types int64, float64 and string the data word
+// is a pointer to the value, and the GC keeps the slab alive (and
+// scans the string header in it, keeping the byte slab alive) for
+// as long as the interface is reachable. The slab element must
+// never be mutated or reused while the interface may be retained;
+// every caller transfers ownership of the slab with the values.
+// This is the same ownership pattern as the position arena, one
+// level down: values are immutable once stored.
+func boxInt64At(slab []int64, i int) any {
+	var v any = int64(0)
+	(*ifaceWords)(unsafe.Pointer(&v)).data = unsafe.Pointer(&slab[i])
+	return v
+}
+
+func boxFloat64At(slab []float64, i int) any {
+	var v any = float64(0)
+	(*ifaceWords)(unsafe.Pointer(&v)).data = unsafe.Pointer(&slab[i])
+	return v
+}
+
+func boxBytesAt(slab [][]byte, i int) any {
+	var v any = []byte(nil)
+	(*ifaceWords)(unsafe.Pointer(&v)).data = unsafe.Pointer(&slab[i])
+	return v
+}
+
+func boxStringAt(slab []string, i int) any {
+	var v any = ""
+	(*ifaceWords)(unsafe.Pointer(&v)).data = unsafe.Pointer(&slab[i])
+	return v
 }
 
 // csvScanner splits CSV records into fields that alias a reusable

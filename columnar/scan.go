@@ -69,14 +69,16 @@ type orderKey struct {
 }
 
 type plan struct {
-	out     []outCol
-	aggs    []aggSpec
-	where   []pred
-	groupBy []int
-	order   []orderKey
-	limit   int // -1 none
-	offset  int
-	hidden  int // trailing output columns used only for ORDER BY
+	execOnce sync.Once
+	exec     *execPlan // derived once; a plan belongs to one table's schema
+	out      []outCol
+	aggs     []aggSpec
+	where    []pred
+	groupBy  []int
+	order    []orderKey
+	limit    int // -1 none
+	offset   int
+	hidden   int // trailing output columns used only for ORDER BY
 }
 
 // ---- comparisons ----
@@ -263,6 +265,18 @@ type scratch struct {
 	selA, selB []int32
 	ok         []bool
 	keyBuf     []byte
+	// Group-by working set, pooled across queries: arena chunks, slot
+	// slice, group list and lookup maps. A partial holds its scratch
+	// until run() has merged it and built result rows, so no other query
+	// can overwrite groupAccs still being read.
+	arena  groupArena
+	slots  []*groupAcc
+	all    []*groupAcc
+	vals   []colVal
+	accs   []acc
+	single map[uint64]*groupAcc
+	pair   map[gkey2]*groupAcc
+	multi  map[string]*groupAcc
 }
 
 var scratchPool = sync.Pool{New: func() any { return &scratch{} }}
@@ -271,11 +285,22 @@ func getScratch() *scratch { return scratchPool.Get().(*scratch) }
 
 func putScratch(s *scratch) {
 	// Do not pin absurd buffers from a one-off huge row group.
-	if cap(s.selA) > 1<<21 || cap(s.selB) > 1<<21 || cap(s.ok) > 1<<20 || cap(s.keyBuf) > 1<<16 {
+	if cap(s.selA) > 1<<21 || cap(s.selB) > 1<<21 || cap(s.ok) > 1<<20 || cap(s.keyBuf) > 1<<16 ||
+		cap(s.arena.gas) > 1<<16 || cap(s.slots) > 1<<16 || cap(s.all) > 1<<16 {
 		return
 	}
 	s.selA, s.selB, s.ok, s.keyBuf = s.selA[:0], s.selB[:0], s.ok[:0], s.keyBuf[:0]
 	scratchPool.Put(s)
+}
+
+func (s *scratch) slotsFor(n int) []*groupAcc {
+	if cap(s.slots) < n {
+		s.slots = make([]*groupAcc, n)
+	} else {
+		s.slots = s.slots[:n]
+		clear(s.slots)
+	}
+	return s.slots
 }
 
 // filter narrows sel (nil = every row) by p over chunk c, writing the result
@@ -617,15 +642,55 @@ type groupArena struct {
 	hint  int // exact first-chunk size when the distinct count is bounded
 }
 
+// reset prepares a pooled arena for a new row group, reusing chunk
+// backing when it is large enough for the hint.
+func (a *groupArena) reset(nkeys, naggs, hint int) {
+	a.nkeys, a.naggs, a.hint = nkeys, naggs, hint
+	if hint > 0 {
+		if cap(a.gas) < hint {
+			a.gas = make([]groupAcc, 0, hint)
+		} else {
+			a.gas = a.gas[:0]
+		}
+		if cap(a.keys) < hint*nkeys {
+			a.keys = make([]colVal, 0, hint*nkeys)
+		} else {
+			a.keys = a.keys[:0]
+		}
+		if cap(a.accs) < hint*naggs {
+			a.accs = make([]acc, 0, hint*naggs)
+		} else {
+			a.accs = a.accs[:0]
+		}
+		return
+	}
+	a.gas, a.keys, a.accs = a.gas[:0], a.keys[:0], a.accs[:0]
+}
+
 func (a *groupArena) next(vals []colVal, keyNeed []int) *groupAcc {
+	// Chunks grow independently: a pooled arena may hold capacities from a
+	// query with different key/aggregate counts. Replaced chunks stay
+	// alive through the groupAccs pointing into them.
 	if len(a.gas) == cap(a.gas) {
 		size := max(16, 2*cap(a.gas))
 		if cap(a.gas) == 0 && a.hint > 0 {
 			size = a.hint
 		}
 		a.gas = make([]groupAcc, 0, size)
-		a.keys = make([]colVal, 0, size*a.nkeys)
-		a.accs = make([]acc, 0, size*a.naggs)
+	}
+	if len(a.keys)+a.nkeys > cap(a.keys) {
+		size := max(16*a.nkeys, 2*cap(a.keys))
+		if cap(a.keys) == 0 && a.hint > 0 {
+			size = a.hint * a.nkeys
+		}
+		a.keys = make([]colVal, 0, size)
+	}
+	if len(a.accs)+a.naggs > cap(a.accs) {
+		size := max(16*a.naggs, 2*cap(a.accs))
+		if cap(a.accs) == 0 && a.hint > 0 {
+			size = a.hint * a.naggs
+		}
+		a.accs = make([]acc, 0, size)
 	}
 	a.gas = a.gas[:len(a.gas)+1]
 	ga := &a.gas[len(a.gas)-1]
@@ -636,10 +701,12 @@ func (a *groupArena) next(vals []colVal, keyNeed []int) *groupAcc {
 	}
 	ga.accs = a.accs[len(a.accs) : len(a.accs)+a.naggs : len(a.accs)+a.naggs]
 	a.accs = a.accs[:len(a.accs)+a.naggs]
+	clear(ga.accs) // pooled chunks carry the previous query's accumulators
 	return ga
 }
 
 type partial struct {
+	sc               *scratch // returned to the pool by run() after merging
 	rows             [][]any
 	accs             []acc // no-GROUP-BY aggregate over this row group
 	all              []*groupAcc
@@ -783,7 +850,7 @@ func (p *plan) evalGroup(g *rowGroup, part *partial, e *execPlan) {
 	}
 	part.scanned++
 	sc := getScratch()
-	defer putScratch(sc)
+	part.sc = sc // run() returns it after merging this partial
 	var sel []int32
 	bufs := [2][]int32{sc.selA, sc.selB}
 	for i := range p.where {
@@ -826,7 +893,10 @@ func (p *plan) evalGroup(g *rowGroup, part *partial, e *execPlan) {
 	}
 
 	needs, keyNeed, aggNeed, keyTypes := e.needs, e.keyNeed, e.aggNeed, e.keyTypes
-	vals := make([]colVal, len(needs))
+	if cap(sc.vals) < len(needs) {
+		sc.vals = make([]colVal, len(needs))
+	}
+	vals := sc.vals[:len(needs)]
 	extract := func(r int) {
 		for i, nd := range needs {
 			vals[i] = g.Chunks[nd.ci].extract(r, nd.nullOnly)
@@ -843,7 +913,11 @@ func (p *plan) evalGroup(g *rowGroup, part *partial, e *execPlan) {
 	}
 
 	if len(p.groupBy) == 0 {
-		accs := make([]acc, len(p.aggs))
+		if cap(sc.accs) < len(p.aggs) {
+			sc.accs = make([]acc, len(p.aggs))
+		}
+		accs := sc.accs[:len(p.aggs)]
+		clear(accs)
 		if !e.anyRowAgg {
 			for i := range accs {
 				accs[i].count = int64(n) // count(*) only: no row loop at all
@@ -863,7 +937,7 @@ func (p *plan) evalGroup(g *rowGroup, part *partial, e *execPlan) {
 	// from the zone map), a code/struct-key map otherwise, and a reusable
 	// binary buffer (map lookup on string(buf) does not allocate) for more
 	// than two keys. Distinct groups come from an arena.
-	arena := groupArena{nkeys: len(p.groupBy), naggs: len(p.aggs)}
+	arena := &sc.arena
 	newGroup := func() *groupAcc { return arena.next(vals, keyNeed) }
 	// dim is the slot count for a key column in this row group (last slot =
 	// NULL), or 0 when the key space is not usefully bounded.
@@ -903,22 +977,42 @@ func (p *plan) evalGroup(g *rowGroup, part *partial, e *execPlan) {
 	var multi map[string]*groupAcc
 	switch {
 	case len(p.groupBy) == 1 && dim(0) > 0 && dim(0) <= 65536:
-		slots = make([]*groupAcc, dim(0))
+		slots = sc.slotsFor(dim(0))
 	case len(p.groupBy) == 1:
-		single = map[uint64]*groupAcc{}
+		if sc.single == nil {
+			sc.single = map[uint64]*groupAcc{}
+		} else {
+			clear(sc.single)
+		}
+		single = sc.single
 	case len(p.groupBy) == 2 && dim(0) > 0 && dim(1) > 0 && dim(0)*dim(1) <= 65536:
 		slotDim = dim(1)
-		slots = make([]*groupAcc, dim(0)*dim(1))
+		slots = sc.slotsFor(dim(0) * dim(1))
 	case len(p.groupBy) == 2:
-		pair = map[gkey2]*groupAcc{}
+		if sc.pair == nil {
+			sc.pair = map[gkey2]*groupAcc{}
+		} else {
+			clear(sc.pair)
+		}
+		pair = sc.pair
 	default:
-		multi = map[string]*groupAcc{}
+		if sc.multi == nil {
+			sc.multi = map[string]*groupAcc{}
+		} else {
+			clear(sc.multi)
+		}
+		multi = sc.multi
 	}
-	var all []*groupAcc
+	hint := 0
 	if slots != nil {
-		arena.hint = min(len(slots), n)
-		all = make([]*groupAcc, 0, arena.hint)
+		hint = min(len(slots), n)
 	}
+	arena.reset(len(p.groupBy), len(p.aggs), hint)
+	all := sc.all[:0]
+	if cap(all) < hint {
+		all = make([]*groupAcc, 0, hint)
+	}
+	defer func() { sc.all = all }()
 	for k := 0; k < n; k++ {
 		extract(row(k))
 		var ga *groupAcc
@@ -1002,12 +1096,22 @@ type Result struct {
 
 func (t *Table) run(p *plan) (*Result, error) {
 	groups := t.snapshotGroups()
-	colTypes := make([]Type, len(t.cols))
-	for i, c := range t.cols {
-		colTypes[i] = c.Type
-	}
-	exec := p.prepare(colTypes)
+	p.execOnce.Do(func() {
+		colTypes := make([]Type, len(t.cols))
+		for i, c := range t.cols {
+			colTypes[i] = c.Type
+		}
+		p.exec = p.prepare(colTypes)
+	})
+	exec := p.exec
 	parts := make([]partial, len(groups))
+	defer func() {
+		for i := range parts {
+			if parts[i].sc != nil {
+				putScratch(parts[i].sc)
+			}
+		}
+	}()
 	if len(groups) == 1 {
 		p.evalGroup(groups[0], &parts[0], exec)
 	} else if len(groups) > 1 {
@@ -1079,9 +1183,11 @@ func (t *Table) run(p *plan) (*Result, error) {
 				}
 			}
 		}
-		res.Rows = make([][]any, 0, len(order))
-		for _, ga := range order {
-			row := make([]any, len(p.out))
+		// One flat backing for every result row, as in the plain scan path.
+		flat := make([]any, len(order)*len(p.out))
+		res.Rows = make([][]any, len(order))
+		for ri, ga := range order {
+			row := flat[ri*len(p.out) : (ri+1)*len(p.out) : (ri+1)*len(p.out)]
 			for i, o := range p.out {
 				if o.agg >= 0 {
 					row[i] = ga.accs[o.agg].result(p.aggs[o.agg])
@@ -1093,7 +1199,7 @@ func (t *Table) run(p *plan) (*Result, error) {
 					}
 				}
 			}
-			res.Rows = append(res.Rows, row)
+			res.Rows[ri] = row
 		}
 	}
 	if len(p.order) > 0 {

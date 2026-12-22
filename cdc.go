@@ -372,9 +372,15 @@ func changeFloat(v any) (float64, bool) {
 // emitSimpleChanges delivers CDC events for the fast simple-plan path,
 // where the rollback record carries the exact changed rows. This closes
 // the old gap where simple-plan commits produced no CDC events.
-func (d *DB) emitSimpleChanges(txid uint64, table string, rollback *simpleDirectRollback, changedIDs map[int64]bool) {
-	if len(changedIDs) == 0 || !d.hasSubscribers() {
+func (d *DB) emitSimpleChanges(txid uint64, table string, rollback *simpleDirectRollback, changedList []int64) {
+	if len(changedList) == 0 || !d.hasSubscribers() {
 		return
+	}
+	// The set is built only when a subscriber actually listens; the
+	// commit path passes a slice to avoid two maps per autocommit.
+	changedIDs := make(map[int64]bool, len(changedList))
+	for _, id := range changedList {
+		changedIDs[id] = true
 	}
 	name := catalog.Normalize(table)
 	schema := d.state.Catalog.Tables[name]

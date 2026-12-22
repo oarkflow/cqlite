@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/oarkflow/cqlite/internal/catalog"
 )
@@ -124,26 +126,40 @@ func pull(ctx context.Context, dst, src *DB, self, peer string, opts SyncOptions
 // across int64/float64 as they did under JSON marshalling, strings are
 // length-prefixed so composite keys cannot collide.
 func entryKey(pk []string, row map[string]any) string {
-	if len(pk) == 1 {
-		return string(appendKeyPart(nil, row[pk[0]]))
-	}
-	var b []byte
-	for _, c := range pk {
+	var small [64]byte
+	b := small[:0]
+	for i, c := range pk {
+		if i > 0 {
+			b = append(b, 0)
+		}
 		b = appendKeyPart(b, row[c])
-		b = append(b, 0)
 	}
 	return string(b)
 }
 
 // keyFromVals is entryKey for positional pk values (in pk order).
 func keyFromVals(vals []any) string {
-	if len(vals) == 1 {
-		return string(appendKeyPart(nil, vals[0]))
-	}
-	var b []byte
-	for _, v := range vals {
+	var small [64]byte
+	b := small[:0]
+	for i, v := range vals {
+		if i > 0 {
+			b = append(b, 0)
+		}
 		b = appendKeyPart(b, v)
-		b = append(b, 0)
+	}
+	return string(b)
+}
+
+// tableEntryKey is table + "\x00" + entryKey in one allocation.
+func tableEntryKey(table string, pk []string, row map[string]any) string {
+	var small [96]byte
+	b := append(small[:0], table...)
+	b = append(b, 0)
+	for i, c := range pk {
+		if i > 0 {
+			b = append(b, 0)
+		}
+		b = appendKeyPart(b, row[c])
 	}
 	return string(b)
 }
@@ -190,6 +206,7 @@ func appendKeyPart(b []byte, v any) []byte {
 // per batch instead of rebuilt (with fmt.Sprintf and maps) per entry.
 type tableApply struct {
 	name       string // canonical table name on the destination
+	schema     *catalog.Table
 	pk, cols   []string
 	pkIdx      []int    // index of each pk column in cols
 	pkTypes    []string // declared type of each pk column
@@ -212,7 +229,7 @@ func newTableApply(t *catalog.Table, pk []string) *tableApply {
 	for i, c := range t.Columns {
 		cols[i] = c.Name
 	}
-	ta := &tableApply{name: t.Name, pk: pk, cols: cols}
+	ta := &tableApply{name: t.Name, schema: t, pk: pk, cols: cols}
 	isPK := make(map[string]bool, len(pk))
 	for _, c := range pk {
 		isPK[c] = true
@@ -389,6 +406,7 @@ type applyBatch struct {
 	local      map[string][]localStamp
 	strategies map[string]map[string]string
 	fast       bool // batched apply is provably equivalent for this batch
+	direct     bool // direct positioned apply is provably equivalent too
 }
 
 func applyEntries(ctx context.Context, dst *DB, self, peer, cursorName string, newPos int64, entries []LogEntry) (applied, skipped int, err error) {
@@ -425,20 +443,78 @@ func applyEntries(ctx context.Context, dst *DB, self, peer, cursorName string, n
 		if e.Op == "delete" {
 			row = e.Before
 		}
-		b.keys[i] = e.Table + "\x00" + entryKey(ta.pk, row)
+		if !b.direct {
+			// Batched apply keys its state map by entry key; direct
+			// apply needs keys only to look up local stamps, so it
+			// builds them lazily below.
+			b.keys[i] = tableEntryKey(e.Table, ta.pk, row)
+		}
 		if b.fast && !pkValuesNatural(ta, row) {
 			b.fast = false
 		}
+	}
+	if !b.fast {
+		b.direct = false
+		// Direct was assumed when keys were skipped; batched apply
+		// needs them after all.
+		ensureEntryKeys(b, entries)
 	}
 	local, err := localStamps(ctx, dst, entries, b, self)
 	if err != nil {
 		return 0, 0, err
 	}
 	b.local = local
+	if len(local) > 0 {
+		ensureEntryKeys(b, entries)
+	}
+	if b.direct {
+		// Direct writes cannot replay onto a newer state, so a commit
+		// conflict retries the whole batch (decisions and local stamps
+		// recomputed) instead of failing the transfer.
+		for attempt := 0; ; attempt++ {
+			applied, skipped, err := applyEntriesDirect(ctx, dst, peer, cursorName, newPos, entries, b)
+			if errors.Is(err, errDirectNotApplicable) {
+				ensureEntryKeys(b, entries)
+				break // schema moved under us: batched apply below
+			}
+			if !errors.Is(err, ErrConflict) || attempt >= 100 {
+				return applied, skipped, err
+			}
+			select {
+			case <-ctx.Done():
+				return 0, 0, ctx.Err()
+			case <-time.After(time.Duration(attempt%8+1) * 100 * time.Microsecond):
+			}
+			local, err := localStamps(ctx, dst, entries, b, self)
+			if err != nil {
+				return 0, 0, err
+			}
+			b.local = local
+			if len(local) > 0 {
+				ensureEntryKeys(b, entries)
+			}
+		}
+	}
 	if b.fast {
 		return applyEntriesBatched(ctx, dst, peer, cursorName, newPos, entries, b)
 	}
 	return applyEntriesPerEntry(ctx, dst, peer, cursorName, newPos, entries, b)
+}
+
+// ensureEntryKeys builds any missing per-entry keys (direct apply
+// defers them until local stamps prove they are needed).
+func ensureEntryKeys(b *applyBatch, entries []LogEntry) {
+	for i, e := range entries {
+		ta := b.tables[e.Table]
+		if len(ta.pk) == 0 || b.keys[i] != "" {
+			continue
+		}
+		row := e.After
+		if e.Op == "delete" {
+			row = e.Before
+		}
+		b.keys[i] = tableEntryKey(e.Table, ta.pk, row)
+	}
 }
 
 // annotateApplyTables records which change-log triggers each destination
@@ -516,6 +592,98 @@ func (d *DB) annotateApplyTables(b *applyBatch) {
 			}
 		}
 	}
+	b.direct = b.fast && d.directAllowed() && directApplyShape(&d.state, b)
+}
+
+var (
+	logCols     = []string{"seq", "ts", "tbl", "op", "before", "after", "origin"}
+	logPK       = []string{"seq"}
+	cursorsCols = []string{"name", "position"}
+	cursorsPK   = []string{"name"}
+	originCols  = []string{"origin", "ts"}
+)
+
+// directApplyShape reports whether every table in the batch, plus the
+// system tables direct apply writes, has a shape whose writes need no
+// executor enforcement beyond coerce/not-null (which direct apply runs
+// itself): single integer primary key, no indexes, unique columns,
+// checks, foreign keys (in or out), generated columns, or triggers
+// other than the standard change-log ones batched apply already
+// verified. Anything else keeps the batched SQL apply.
+func directApplyShape(s *persistedState, b *applyBatch) bool {
+	if _, _, ok := directSysTable(s, "_cq_log", logCols, logPK, nil); !ok {
+		return false
+	}
+	if _, _, ok := directSysTable(s, "_cq_cursors", cursorsCols, cursorsPK, cursorsPK); !ok {
+		return false
+	}
+	if _, _, ok := directSysTable(s, "_cq_origin", originCols, nil, nil); !ok {
+		return false
+	}
+	for _, ta := range b.tables {
+		if !directUserTable(s, ta) {
+			return false
+		}
+	}
+	// No foreign key may reference a batch table: a direct delete or
+	// update would skip the executor's FK actions and checks.
+	for _, t := range s.Catalog.Tables {
+		for _, c := range t.Columns {
+			if c.References == nil {
+				continue
+			}
+			for _, ta := range b.tables {
+				if catalog.Normalize(c.References.RefTable) == catalog.Normalize(ta.name) {
+					return false
+				}
+			}
+		}
+		for _, fk := range t.ForeignKeys {
+			for _, ta := range b.tables {
+				if catalog.Normalize(fk.RefTable) == catalog.Normalize(ta.name) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func directUserTable(s *persistedState, ta *tableApply) bool {
+	if len(ta.pk) != 1 {
+		return false
+	}
+	tbl, ok := s.Catalog.Table(ta.name)
+	if !ok || tbl.WithoutRowID || len(tbl.Indexes) > 0 || len(tbl.Checks) > 0 || len(tbl.ForeignKeys) > 0 {
+		return false
+	}
+	if integerPrimaryKeyColumn(tbl) != ta.pk[0] || len(tbl.Columns) != len(ta.cols) {
+		return false
+	}
+	for i, c := range tbl.Columns {
+		if c.Name != ta.cols[i] || c.Generated != "" || c.Check != "" || c.References != nil || c.Unique {
+			return false
+		}
+	}
+	data := s.Tables[tbl.Name]
+	if data == nil || len(data.lazyRecords) > 0 || data.lazyPath != "" {
+		return false
+	}
+	for name, trig := range s.Catalog.Triggers {
+		if trig.Table != catalog.Normalize(ta.name) {
+			continue
+		}
+		isLog := false
+		for _, suffix := range []string{"i", "u", "d"} {
+			if name == catalog.Normalize("_cq_log_"+ta.name+"_"+suffix) {
+				isLog = true
+			}
+		}
+		if !isLog {
+			return false
+		}
+	}
+	return true
 }
 
 // standardLogTrigger reports whether a change-log trigger body is the
@@ -698,6 +866,186 @@ func loadRowsByKey(ctx context.Context, tx *Tx, ta *tableApply, reps []map[strin
 		}
 	}
 	return out, nil
+}
+
+// applyEntriesDirect is applyEntriesBatched with the writes done
+// directly on the transaction state: decisions are the batched path's
+// decisions (same local stamps, same desired-state and merge-strategy
+// rules), but each write is a positioned row insert/update/delete plus
+// its change-log row, instead of a multi-row upsert through the SQL
+// executor, a re-read of the written rows, and a multi-row log insert.
+// The change-log triggers are left in place and simply never fire,
+// because no statement writes the tables; the log rows written here
+// are the ones the triggers would have written (entry ts, stored
+// before/after images, peer origin), in entry order. The gate
+// (directApplyShape, rechecked on the transaction state) proves no
+// constraint, index, foreign key or trigger beyond coerce/not-null —
+// both run here — can observe the difference. A commit conflict is
+// returned for the caller to retry; errDirectNotApplicable falls back
+// to batched apply.
+func applyEntriesDirect(ctx context.Context, dst *DB, peer, cursorName string, newPos int64, entries []LogEntry, b *applyBatch) (applied, skipped int, err error) {
+	if !dst.directAllowed() {
+		return 0, 0, errDirectNotApplicable
+	}
+	tx, err := dst.Begin(ctx, TxOptions{})
+	if err != nil {
+		return 0, 0, err
+	}
+	fail := func(e error) (int, int, error) { tx.Rollback(); return 0, 0, e }
+	s := &tx.writes
+	s.ensureRuntime()
+	if !directApplyShape(s, b) {
+		return fail(errDirectNotApplicable)
+	}
+	logTbl, logData, _ := directSysTable(s, "_cq_log", logCols, logPK, nil)
+	curTbl, curData, _ := directSysTable(s, "_cq_cursors", cursorsCols, cursorsPK, cursorsPK)
+	_, orgData, _ := directSysTable(s, "_cq_origin", originCols, nil, nil)
+	tx.markDirect()
+	// Batched apply leaves _cq_origin empty; do the same.
+	for pos := 0; pos < orgData.Rows.Len(); pos++ {
+		if row := orgData.Rows.At(pos); row.Deleted == 0 {
+			row.Deleted = s.NextTx
+			orgData.Rows.Set(pos, row)
+		}
+	}
+	type directTable struct {
+		ta   *tableApply
+		tbl  *catalog.Table
+		data *tableData
+	}
+	tables := make(map[string]*directTable, len(b.tables))
+	for name, ta := range b.tables {
+		tbl, _ := s.Catalog.Table(ta.name)
+		tables[name] = &directTable{ta: ta, tbl: tbl, data: s.Tables[tbl.Name]}
+	}
+	writeLog := func(ta *tableApply, e LogEntry, op string, curVals, afterVals []any) {
+		seq := logTbl.NextRowID
+		logTbl.NextRowID++
+		posVals := logData.positionArena.alloc(len(logCols))
+		posVals[0], posVals[1], posVals[2], posVals[3] = seq, e.TS, ta.name, op
+		if op != "insert" {
+			posVals[4] = logRowJSON(ta.cols, curVals)
+		}
+		if op != "delete" {
+			posVals[5] = logRowJSON(ta.cols, afterVals)
+		}
+		posVals[6] = peer
+		logData.stageRow(logTbl, rowVersion{RowID: seq, Pos: posVals, Created: s.NextTx})
+	}
+	for i, e := range entries {
+		dt := tables[e.Table]
+		ta := dt.ta
+		row := e.After
+		if e.Op == "delete" {
+			row = e.Before
+		}
+		rowid, ok := asInt(row[ta.pk[0]])
+		if !ok {
+			return fail(errDirectNotApplicable)
+		}
+		strat := b.strategies[strings.ToLower(e.Table)]
+		newer := localIsNewer(b.local, e, b.keys[i], peer)
+		if newer && len(strat) == 0 {
+			skipped++
+			continue
+		}
+		pos, found := dt.data.lookupRowID(rowid)
+		curFound := found && dt.data.Rows.At(pos).Deleted == 0
+		var curVals []any
+		cur := func() []any {
+			if curVals == nil && curFound {
+				r := dt.data.Rows.At(pos)
+				curVals = make([]any, len(ta.cols))
+				for j, c := range ta.cols {
+					curVals[j] = sysCol(r, j, c)
+				}
+			}
+			return curVals
+		}
+		if len(strat) == 0 && ((e.Op == "delete" && !curFound) || (e.Op != "delete" && curFound && ta.sameVals(cur(), e.After))) {
+			continue
+		}
+		change := RowChange{Op: e.Op, Before: e.Before, After: e.After}
+		if len(strat) > 0 && e.Op != "delete" && curFound {
+			curMap := make(map[string]any, len(ta.cols))
+			for j, c := range ta.cols {
+				curMap[c] = cur()[j]
+			}
+			merged := mergeWithStrategies(curMap, e.Before, e.After, strat, newer)
+			if sameRow(merged, curMap) {
+				skipped++
+				continue
+			}
+			change = RowChange{Op: "update", Before: curMap, After: merged}
+		} else if newer {
+			skipped++
+			continue
+		}
+		if change.Op == "delete" {
+			r := dt.data.Rows.At(pos)
+			r.Deleted = s.NextTx
+			dt.data.Rows.Set(pos, r)
+			if ta.logTrig[2] {
+				writeLog(ta, e, "delete", cur(), nil)
+			}
+			applied++
+			continue
+		}
+		// Coerce the whole row before writing anything, as the upsert
+		// would: a constraint failure leaves no partial row.
+		posVals := dt.data.positionArena.alloc(len(ta.cols))
+		for j, col := range dt.tbl.Columns {
+			v, cerr := coerce(col, sqlArg(change.After[col.Name]), dt.tbl.Strict)
+			if cerr != nil {
+				return fail(fmt.Errorf("applying %s %s: %w", e.Op, e.Table, cerr))
+			}
+			posVals[j] = v
+		}
+		if pkv, ok := asInt(posVals[ta.pkIdx[0]]); !ok || pkv != rowid {
+			return fail(errDirectNotApplicable)
+		}
+		op := "insert"
+		if curFound {
+			op = "update"
+			sysSetPos(dt.data, pos, ta.cols, posVals)
+		} else {
+			dt.data.stageRow(dt.tbl, rowVersion{RowID: rowid, Pos: posVals, Created: s.NextTx})
+			if rowid >= dt.tbl.NextRowID {
+				dt.tbl.NextRowID = rowid + 1
+			}
+		}
+		if (op == "insert" && ta.logTrig[0]) || (op == "update" && ta.logTrig[1]) {
+			writeLog(ta, e, op, cur(), posVals)
+		}
+		applied++
+	}
+	// Cursor upsert, as the batched path's final statement.
+	curPos := -1
+	for pos := 0; pos < curData.Rows.Len(); pos++ {
+		r := curData.Rows.At(pos)
+		if r.Deleted == 0 && strVal(sysCol(r, 0, "name")) == cursorName {
+			curPos = pos
+			break
+		}
+	}
+	if curPos >= 0 {
+		sysSetCols(curData, curPos, cursorsCols, 1, newPos)
+	} else {
+		rowid := curTbl.NextRowID
+		curTbl.NextRowID++
+		posVals := curData.positionArena.alloc(len(cursorsCols))
+		posVals[0], posVals[1] = cursorName, newPos
+		curData.stageRow(curTbl, rowVersion{
+			RowID:   rowid,
+			Pos:     posVals,
+			Values:  map[string]any{"name": cursorName, "position": newPos},
+			Created: s.NextTx,
+		})
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return applied, skipped, nil
 }
 
 // applyEntriesBatched is applyEntries with the per-entry core statements
@@ -1274,6 +1622,70 @@ func localStamps(ctx context.Context, dst *DB, entries []LogEntry, b *applyBatch
 		}
 		out[skey] = append(stamps, localStamp{ts: ts, origin: origin})
 	}
+	addRow := func(table string, pk []string, ts int64, origin string, before, after any) {
+		// Only the pk fields identify the stamped row; decode just
+		// those instead of the whole row image.
+		vals, ok := decodeLogPKVals(after, pk)
+		if !ok {
+			vals, ok = decodeLogPKVals(before, pk)
+		}
+		if !ok {
+			row := decodeLogMap(after)
+			if row == nil {
+				row = decodeLogMap(before)
+			}
+			if row == nil {
+				return
+			}
+			vals = make([]any, len(pk))
+			for i, c := range pk {
+				vals[i] = row[c]
+			}
+		}
+		var small [96]byte
+		key := append(small[:0], table...)
+		key = append(key, 0)
+		for i, v := range vals {
+			if i > 0 {
+				key = append(key, 0)
+			}
+			key = appendKeyPart(key, v)
+		}
+		add(string(key), ts, origin)
+	}
+	// Direct scan of the log table when it has its created shape: the
+	// SQL form evaluates its WHERE parameters per scanned row.
+	if dst.directShapeOK("_cq_log", logCols, logPK, nil) {
+		if err := dst.refreshIfWALChanged(ctx); err != nil {
+			return nil, err
+		}
+		dst.mu.RLock()
+		if _, data, ok := directSysTable(&dst.state, "_cq_log", logCols, logPK, nil); ok && len(data.Pending) == 0 {
+			for pos := 0; pos < data.Rows.Len(); pos++ {
+				r := data.Rows.At(pos)
+				if r.Deleted != 0 {
+					continue
+				}
+				table := strVal(sysCol(r, 2, "tbl"))
+				pk, wanted := b.pks[table]
+				if !wanted || len(pk) == 0 {
+					continue
+				}
+				ts := toInt64(sysCol(r, 1, "ts"))
+				if ts < minTS[table] {
+					continue
+				}
+				origin := self
+				if o := sysCol(r, 6, "origin"); o != nil {
+					origin = strVal(o)
+				}
+				addRow(table, pk, ts, origin, sysCol(r, 4, "before"), sysCol(r, 5, "after"))
+			}
+			dst.mu.RUnlock()
+			return out, nil
+		}
+		dst.mu.RUnlock()
+	}
 	for table, pk := range b.pks {
 		if len(pk) == 0 {
 			continue
@@ -1283,18 +1695,11 @@ func localStamps(ctx context.Context, dst *DB, entries []LogEntry, b *applyBatch
 			return nil, err
 		}
 		for r, ok := rows.Next(); ok; r, ok = rows.Next() {
-			row := decodeLogMap(r[3])
-			if row == nil {
-				row = decodeLogMap(r[2])
-			}
-			if row == nil {
-				continue
-			}
 			origin := self
 			if r[1] != nil {
 				origin = strVal(r[1])
 			}
-			add(table+"\x00"+entryKey(pk, row), toInt64(r[0]), origin)
+			addRow(table, pk, toInt64(r[0]), origin, r[2], r[3])
 		}
 	}
 	return out, nil
