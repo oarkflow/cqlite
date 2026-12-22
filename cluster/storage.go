@@ -12,6 +12,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	cqlite "github.com/oarkflow/cqlite"
@@ -44,6 +45,7 @@ func NewDBStorage(db *cqlite.DB) (*DBStorage, error) {
 func (s *DBStorage) Load() (raft.HardState, raft.Snapshot, []raft.Entry, error) {
 	var hs raft.HardState
 	var snap raft.Snapshot
+	var voters []string
 	rows, err := s.db.Query(s.ctx, `SELECT k, v FROM raft_meta`)
 	if err != nil {
 		return hs, snap, nil, err
@@ -54,6 +56,12 @@ func (s *DBStorage) Load() (raft.HardState, raft.Snapshot, []raft.Entry, error) 
 			fmt.Sscan(fmt.Sprint(r[1]), &hs.Term)
 		case "voted_for":
 			hs.VotedFor = fmt.Sprint(r[1])
+		case "commit_index":
+			fmt.Sscan(fmt.Sprint(r[1]), &hs.CommitIndex)
+		case "voters":
+			if err := json.Unmarshal([]byte(fmt.Sprint(r[1])), &voters); err != nil {
+				return hs, snap, nil, fmt.Errorf("cluster: invalid persisted voter set: %w", err)
+			}
 		}
 	}
 	rows, err = s.db.Query(s.ctx, `SELECT idx, term, data FROM raft_snap WHERE id = 1`)
@@ -61,7 +69,7 @@ func (s *DBStorage) Load() (raft.HardState, raft.Snapshot, []raft.Entry, error) 
 		return hs, snap, nil, err
 	}
 	if r, ok := rows.Next(); ok {
-		snap = raft.Snapshot{Index: uint64(r[0].(int64)), Term: uint64(r[1].(int64)), Data: asBytes(r[2])}
+		snap = raft.Snapshot{Index: uint64(r[0].(int64)), Term: uint64(r[1].(int64)), Data: asBytes(r[2]), Voters: voters}
 	}
 	rows, err = s.db.Query(s.ctx, `SELECT idx, term, kind, data FROM raft_log WHERE idx > ? ORDER BY idx`, int64(snap.Index))
 	if err != nil {
@@ -89,7 +97,7 @@ func (s *DBStorage) SaveHardState(hs raft.HardState) error {
 	if err != nil {
 		return err
 	}
-	for k, v := range map[string]string{"term": fmt.Sprint(hs.Term), "voted_for": hs.VotedFor} {
+	for k, v := range map[string]string{"term": fmt.Sprint(hs.Term), "voted_for": hs.VotedFor, "commit_index": fmt.Sprint(hs.CommitIndex)} {
 		if _, err := tx.Exec(s.ctx, `INSERT INTO raft_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, k, v); err != nil {
 			tx.Rollback()
 			return err
@@ -124,6 +132,15 @@ func (s *DBStorage) SaveSnapshot(snap raft.Snapshot) error {
 	}
 	if _, err := tx.Exec(s.ctx, `INSERT INTO raft_snap(id, idx, term, data) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET idx = excluded.idx, term = excluded.term, data = excluded.data`,
 		int64(snap.Index), int64(snap.Term), snap.Data); err != nil {
+		tx.Rollback()
+		return err
+	}
+	voters, err := json.Marshal(snap.Voters)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	if _, err := tx.Exec(s.ctx, `INSERT INTO raft_meta(k, v) VALUES ('voters', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, string(voters)); err != nil {
 		tx.Rollback()
 		return err
 	}

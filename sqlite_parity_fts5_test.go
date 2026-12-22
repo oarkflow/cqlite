@@ -7,7 +7,7 @@ import (
 )
 
 func TestSQLiteParityFTS5(t *testing.T) {
-	requireSQLite3(t)
+	requireSQLite3Feature(t, "CREATE VIRTUAL TABLE f USING fts5(x);", "FTS5")
 	setup := []string{
 		`CREATE VIRTUAL TABLE ft USING fts5(body, title)`,
 		`INSERT INTO ft(body, title) VALUES ('hello world', 'greeting')`,
@@ -42,7 +42,7 @@ func TestSQLiteParityFTS5(t *testing.T) {
 }
 
 func TestSQLiteParityFTS5DML(t *testing.T) {
-	requireSQLite3(t)
+	requireSQLite3Feature(t, "CREATE VIRTUAL TABLE f USING fts5(x);", "FTS5")
 	setup := []string{
 		`CREATE VIRTUAL TABLE ft USING fts5(body)`,
 		`INSERT INTO ft(body) VALUES ('alpha beta gamma')`,
@@ -63,7 +63,7 @@ func TestSQLiteParityFTS5DML(t *testing.T) {
 }
 
 func TestSQLiteParityFTS5ExternalContent(t *testing.T) {
-	requireSQLite3(t)
+	requireSQLite3Feature(t, "CREATE VIRTUAL TABLE f USING fts5(x);", "FTS5")
 	setup := []string{
 		`CREATE TABLE docs (docid INTEGER PRIMARY KEY, title TEXT, body TEXT)`,
 		`INSERT INTO docs VALUES (1, 'alpha title', 'the live external text')`,
@@ -83,7 +83,7 @@ func TestSQLiteParityFTS5ExternalContent(t *testing.T) {
 }
 
 func TestSQLiteParityFTS5Contentless(t *testing.T) {
-	requireSQLite3(t)
+	requireSQLite3Feature(t, "CREATE VIRTUAL TABLE f USING fts5(x);", "FTS5")
 	setup := []string{
 		`CREATE VIRTUAL TABLE ft USING fts5(body, content='')`,
 		`INSERT INTO ft(body) VALUES ('hidden searchable phrase')`,
@@ -193,7 +193,7 @@ func TestFTS5TransactionInsertVisibleAfterCommit(t *testing.T) {
 }
 
 func TestSQLiteParityFTS5Tokenize(t *testing.T) {
-	requireSQLite3(t)
+	requireSQLite3Feature(t, "CREATE VIRTUAL TABLE f USING fts5(x);", "FTS5")
 	setup := []string{
 		`CREATE VIRTUAL TABLE p USING fts5(body, tokenize='porter')`,
 		`INSERT INTO p(body) VALUES ('running runners ran')`,

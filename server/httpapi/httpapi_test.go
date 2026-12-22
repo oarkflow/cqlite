@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	cqlite "github.com/oarkflow/cqlite"
 )
@@ -24,6 +27,94 @@ func startAPI(t *testing.T, token string, maxBody int64) *httptest.Server {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts
+}
+
+func TestHTTPConcurrentRequestLimit(t *testing.T) {
+	var active atomic.Int32
+	started := make(chan struct{})
+	block := make(chan struct{})
+	base := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		active.Add(1)
+		defer active.Add(-1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-block
+		w.WriteHeader(http.StatusNoContent)
+	})
+	ts := httptest.NewServer(limitConcurrent(1, base))
+	defer ts.Close()
+
+	firstDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(ts.URL)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				err = fmt.Errorf("first request status = %d", resp.StatusCode)
+			}
+		}
+		firstDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request did not start")
+	}
+	resp, err := http.Get(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" {
+		t.Fatalf("rejected request status=%d Retry-After=%q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	close(block)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionTokensAreScopedToQueryAndExec(t *testing.T) {
+	db, err := cqlite.Open(t.TempDir(), cqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := &Server{
+		DB: db, SessionTokens: []string{"user-token"},
+		SessionResolver: func(r *http.Request) (*cqlite.SessionConfig, error) {
+			if r.Header.Get("Authorization") != "Bearer user-token" {
+				return nil, fmt.Errorf("unknown identity")
+			}
+			return &cqlite.SessionConfig{Values: map[string]any{"tenant_id": "acme"}}, nil
+		},
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	if code, _ := post(t, ts, "/query", "user-token", `{"sql":"SELECT 1"}`); code != http.StatusOK {
+		t.Fatalf("session query status = %d", code)
+	}
+	if code, _ := post(t, ts, "/stats", "user-token", `{}`); code != http.StatusUnauthorized {
+		t.Fatalf("session token on /stats = %d, want unauthorized", code)
+	}
+}
+
+func TestAdminTokenAlsoProtectsOrdinaryEndpoints(t *testing.T) {
+	db, err := cqlite.Open(t.TempDir(), cqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ts := httptest.NewServer((&Server{DB: db, AdminToken: "admin-only"}).Handler())
+	defer ts.Close()
+	if code, _ := post(t, ts, "/query", "", `{"sql":"SELECT 1"}`); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous request with AdminToken configured = %d", code)
+	}
+	if code, _ := post(t, ts, "/query", "admin-only", `{"sql":"SELECT 1"}`); code != http.StatusOK {
+		t.Fatalf("admin query status = %d", code)
+	}
 }
 
 func post(t *testing.T, ts *httptest.Server, path, token, body string) (int, map[string]any) {

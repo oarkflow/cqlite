@@ -2,8 +2,11 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 )
@@ -35,6 +38,11 @@ type Node struct {
 	applied  uint64
 	pendSnap *Snapshot // a received snapshot the apply loop must restore
 
+	// peers is the current voting membership: starts as cfg.Peers, changed
+	// by AddVoter/RemoveVoter once their KindConfig entry commits. cfg.Peers
+	// itself never changes; it is only the initial value.
+	peers []string
+
 	electionDeadline time.Time
 	lastLeaderHeard  time.Time
 
@@ -47,6 +55,7 @@ type Node struct {
 	leaderStop chan struct{}
 
 	kick      map[string]chan struct{} // wakes a peer's replication loop
+	kickMu    sync.Mutex               // guards kick: it can grow at runtime (AddVoter)
 	applyKick chan struct{}
 	stop      chan struct{}
 	stopped   bool
@@ -65,6 +74,31 @@ func NewNode(cfg Config) (*Node, error) {
 	if cfg.SnapshotThreshold == 0 {
 		cfg.SnapshotThreshold = 1000
 	}
+	if cfg.ID == "" {
+		return nil, errors.New("raft: node ID is required")
+	}
+	if cfg.Storage == nil || cfg.Machine == nil || cfg.Transport == nil {
+		return nil, errors.New("raft: storage, state machine, and transport are required")
+	}
+	if len(cfg.Peers) == 0 {
+		return nil, errors.New("raft: at least one voter is required")
+	}
+	seen := make(map[string]bool, len(cfg.Peers)+len(cfg.Learners))
+	for _, p := range cfg.Peers {
+		if p == "" || seen[p] {
+			return nil, fmt.Errorf("raft: voter IDs must be non-empty and unique (invalid %q)", p)
+		}
+		seen[p] = true
+	}
+	for _, l := range cfg.Learners {
+		if l == "" || seen[l] {
+			return nil, fmt.Errorf("raft: learner IDs must be non-empty and unique and distinct from voters (invalid %q)", l)
+		}
+		seen[l] = true
+	}
+	if !contains(cfg.Peers, cfg.ID) && !contains(cfg.Learners, cfg.ID) {
+		return nil, fmt.Errorf("raft: node ID %q is not in the initial voter or learner set", cfg.ID)
+	}
 	if cfg.MaxBatch <= 0 {
 		cfg.MaxBatch = 256
 	}
@@ -75,16 +109,49 @@ func NewNode(cfg Config) (*Node, error) {
 		applyKick: make(chan struct{}, 1),
 		stop:      make(chan struct{}),
 		rng:       rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(len(cfg.ID))*7919)),
+		peers:     append([]string(nil), cfg.Peers...),
 	}
 	for _, p := range cfg.Peers {
+		n.kick[p] = make(chan struct{}, 1)
+	}
+	for _, p := range cfg.Learners {
 		n.kick[p] = make(chan struct{}, 1)
 	}
 	hs, snap, entries, err := cfg.Storage.Load()
 	if err != nil {
 		return nil, err
 	}
+	if len(snap.Voters) > 0 {
+		n.peers = append([]string(nil), snap.Voters...)
+	}
 	n.term, n.votedFor, n.snap, n.log = hs.Term, hs.VotedFor, snap, entries
-	n.commit, n.applied = snap.Index, snap.Index
+	n.commit, n.applied = max(snap.Index, hs.CommitIndex), snap.Index
+	if n.commit > n.lastIndex() {
+		return nil, fmt.Errorf("raft: persisted commit index %d is beyond last index %d", n.commit, n.lastIndex())
+	}
+	for i := snap.Index + 1; i <= n.commit; i++ {
+		e := n.entryAt(i)
+		if e == nil || e.Kind != KindConfig {
+			continue
+		}
+		var cc configChange
+		if err := json.Unmarshal(e.Data, &cc); err != nil {
+			return nil, fmt.Errorf("raft: invalid committed configuration at index %d: %w", i, err)
+		}
+		switch cc.Op {
+		case "add":
+			if !contains(n.peers, cc.ID) {
+				n.peers = append(n.peers, cc.ID)
+			}
+		case "remove":
+			n.peers = removeString(n.peers, cc.ID)
+		default:
+			return nil, fmt.Errorf("raft: unknown committed configuration operation %q at index %d", cc.Op, i)
+		}
+	}
+	if len(n.peers) == 0 {
+		return nil, errors.New("raft: persisted configuration has no voters")
+	}
 	if snap.Index > 0 {
 		n.pendSnap = &Snapshot{Index: snap.Index, Term: snap.Term, Data: snap.Data}
 	}
@@ -128,7 +195,10 @@ func (n *Node) Stop() {
 func (n *Node) Status() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return Status{ID: n.id, Role: n.role, Term: n.term, Leader: n.leader, CommitIndex: n.commit, Applied: n.applied, LastIndex: n.lastIndex(), SnapIndex: n.snap.Index}
+	return Status{
+		ID: n.id, Role: n.role, Term: n.term, Leader: n.leader, CommitIndex: n.commit, Applied: n.applied, LastIndex: n.lastIndex(), SnapIndex: n.snap.Index,
+		Peers: append([]string(nil), n.peers...), Learners: append([]string(nil), n.cfg.Learners...),
+	}
 }
 
 // ---- log helpers (callers hold n.mu) ----
@@ -165,7 +235,59 @@ func (n *Node) entryAt(index uint64) *Entry {
 	return &n.log[index-n.snap.Index-1]
 }
 
-func (n *Node) quorum() int { return len(n.cfg.Peers)/2 + 1 }
+// quorum returns the majority size of the current voting membership. Callers
+// must hold n.mu (it reads n.peers, which AddVoter/RemoveVoter can change).
+func (n *Node) quorum() int { return len(n.peers)/2 + 1 }
+
+// learnerLocked reports whether this node is currently a non-voting learner.
+// Callers must hold n.mu. A node promoted out of n.peers by AddVoter stops
+// being a learner even though it may still be listed in cfg.Learners.
+func (n *Node) learnerLocked() bool {
+	if contains(n.peers, n.id) {
+		return false
+	}
+	return contains(n.cfg.Learners, n.id)
+}
+
+// replicationTargets returns every member the leader replicates to: current
+// voters plus configured learners, deduplicated (a learner promoted to a
+// voter by AddVoter appears in both lists but gets one replication stream).
+// Callers must hold n.mu.
+func (n *Node) replicationTargets() []string {
+	seen := make(map[string]bool, len(n.peers)+len(n.cfg.Learners))
+	out := make([]string, 0, len(n.peers)+len(n.cfg.Learners))
+	for _, p := range n.peers {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range n.cfg.Learners {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// isReplicationTarget reports whether peer should still receive entries:
+// either a current voter or a configured learner. Callers must hold n.mu.
+func (n *Node) isReplicationTarget(peer string) bool {
+	return contains(n.peers, peer) || contains(n.cfg.Learners, peer)
+}
+
+func contains(ss []string, s string) bool { return slices.Contains(ss, s) }
+
+func removeString(ss []string, s string) []string {
+	out := make([]string, 0, len(ss))
+	for _, v := range ss {
+		if v != s {
+			out = append(out, v)
+		}
+	}
+	return out
+}
 
 func (n *Node) resetElectionTimer() {
 	d := n.cfg.ElectionTimeout
@@ -173,7 +295,7 @@ func (n *Node) resetElectionTimer() {
 }
 
 func (n *Node) persistHard() {
-	if err := n.cfg.Storage.SaveHardState(HardState{Term: n.term, VotedFor: n.votedFor}); err != nil {
+	if err := n.cfg.Storage.SaveHardState(HardState{Term: n.term, VotedFor: n.votedFor, CommitIndex: n.commit}); err != nil {
 		n.logf("saving hard state: %v", err)
 		panic("raft: cannot persist hard state: " + err.Error()) // continuing would break safety
 	}
@@ -217,7 +339,7 @@ func (n *Node) tickLoop() {
 			return
 		case <-t.C:
 			n.mu.Lock()
-			startElection := n.role != Leader && time.Now().After(n.electionDeadline)
+			startElection := contains(n.peers, n.id) && n.role != Leader && time.Now().After(n.electionDeadline)
 			if startElection {
 				n.resetElectionTimer()
 			}
@@ -236,19 +358,20 @@ func (n *Node) campaign() { n.campaignOpt(false) }
 // the current leader asked for).
 func (n *Node) campaignOpt(force bool) {
 	n.mu.Lock()
-	if n.stopped || n.role == Leader {
+	if n.stopped || n.role == Leader || !contains(n.peers, n.id) {
 		n.mu.Unlock()
 		return
 	}
 	term := n.term
+	peers := append([]string(nil), n.peers...)
 	lastIdx, lastTerm := n.lastIndex(), n.lastTerm()
 	n.mu.Unlock()
 
-	if !force && len(n.cfg.Peers) > 1 && !n.gather(VoteRequest{Term: term + 1, Candidate: n.id, LastLogIndex: lastIdx, LastLogTerm: lastTerm, PreVote: true}, term) {
+	if !force && len(peers) > 1 && !n.gather(peers, VoteRequest{Term: term + 1, Candidate: n.id, LastLogIndex: lastIdx, LastLogTerm: lastTerm, PreVote: true}, term) {
 		return
 	}
 	n.mu.Lock()
-	if n.stopped || n.term != term || n.role == Leader {
+	if n.stopped || n.term != term || n.role == Leader || !contains(n.peers, n.id) {
 		n.mu.Unlock()
 		return
 	}
@@ -259,11 +382,12 @@ func (n *Node) campaignOpt(force bool) {
 	n.persistHard()
 	n.resetElectionTimer()
 	newTerm := n.term
+	peers = append([]string(nil), n.peers...)
 	lastIdx, lastTerm = n.lastIndex(), n.lastTerm()
 	n.mu.Unlock()
 	n.logf("campaigning for term %d", newTerm)
 
-	if !n.gather(VoteRequest{Term: newTerm, Candidate: n.id, LastLogIndex: lastIdx, LastLogTerm: lastTerm}, newTerm) {
+	if !n.gather(peers, VoteRequest{Term: newTerm, Candidate: n.id, LastLogIndex: lastIdx, LastLogTerm: lastTerm}, newTerm) {
 		return
 	}
 	n.mu.Lock()
@@ -274,15 +398,18 @@ func (n *Node) campaignOpt(force bool) {
 	n.becomeLeader()
 }
 
-// gather asks every peer for a vote and reports whether a quorum granted it.
-// term is the term this node was in when asking (to notice if it moved on).
-func (n *Node) gather(req VoteRequest, term uint64) bool {
+// gather asks every member of peers (a snapshot of the voting membership
+// taken once at the start of this election attempt) for a vote and reports
+// whether a majority of that snapshot granted it. term is the term this
+// node was in when asking (to notice if it moved on).
+func (n *Node) gather(peers []string, req VoteRequest, term uint64) bool {
 	votes := 1
+	quorum := len(peers)/2 + 1
 	var mu sync.Mutex
-	done := make(chan struct{}, len(n.cfg.Peers))
+	done := make(chan struct{}, len(peers))
 	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.ElectionTimeout)
 	defer cancel()
-	for _, p := range n.cfg.Peers {
+	for _, p := range peers {
 		if p == n.id {
 			continue
 		}
@@ -305,11 +432,11 @@ func (n *Node) gather(req VoteRequest, term uint64) bool {
 			done <- struct{}{}
 		}(p)
 	}
-	for i := 0; i < len(n.cfg.Peers)-1; i++ {
+	for i := 0; i < len(peers)-1; i++ {
 		select {
 		case <-done:
 			mu.Lock()
-			won := votes >= n.quorum()
+			won := votes >= quorum
 			mu.Unlock()
 			if won {
 				return true
@@ -317,14 +444,14 @@ func (n *Node) gather(req VoteRequest, term uint64) bool {
 		case <-ctx.Done():
 			mu.Lock()
 			defer mu.Unlock()
-			return votes >= n.quorum()
+			return votes >= quorum
 		case <-n.stop:
 			return false
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	return votes >= n.quorum()
+	return votes >= quorum
 }
 
 // becomeLeader (n.mu held) starts a leadership term.
@@ -334,7 +461,8 @@ func (n *Node) becomeLeader() {
 	n.next = map[string]uint64{}
 	n.match = map[string]uint64{}
 	n.ackedSend = map[string]time.Time{}
-	for _, p := range n.cfg.Peers {
+	targets := n.replicationTargets()
+	for _, p := range targets {
 		n.next[p] = n.lastIndex() + 1
 		n.match[p] = 0
 	}
@@ -348,7 +476,7 @@ func (n *Node) becomeLeader() {
 	stop := n.leaderStop
 	term := n.term
 	n.logf("became leader for term %d", term)
-	for _, p := range n.cfg.Peers {
+	for _, p := range targets {
 		if p != n.id {
 			n.wg.Add(1)
 			go n.peerLoop(p, term, stop)
@@ -386,24 +514,46 @@ func (n *Node) peerLoop(peer string, term uint64, stop chan struct{}) {
 	}
 }
 
-func (n *Node) kickChan(peer string) chan struct{} { return n.kick[peer] }
+// kickChan returns peer's wake-up channel, creating it if this is the first
+// time peer is seen (a voter added at runtime by AddVoter may not have had
+// one allocated at startup).
+func (n *Node) kickChan(peer string) chan struct{} {
+	n.kickMu.Lock()
+	defer n.kickMu.Unlock()
+	if ch, ok := n.kick[peer]; ok {
+		return ch
+	}
+	ch := make(chan struct{}, 1)
+	n.kick[peer] = ch
+	return ch
+}
 
+// kickPeers wakes every known replication loop (it kicks whatever is in the
+// kick map rather than re-reading membership, so it never needs n.mu and so
+// it is safe to call from advanceCommit, which already holds it).
 func (n *Node) kickPeers() {
-	for _, p := range n.cfg.Peers {
-		if p != n.id {
-			select {
-			case n.kickChan(p) <- struct{}{}:
-			default:
-			}
+	n.kickMu.Lock()
+	chans := make([]chan struct{}, 0, len(n.kick))
+	for id, ch := range n.kick {
+		if id != n.id {
+			chans = append(chans, ch)
+		}
+	}
+	n.kickMu.Unlock()
+	for _, ch := range chans {
+		select {
+		case ch <- struct{}{}:
+		default:
 		}
 	}
 }
 
-// replicateOnce sends one AppendEntries or InstallSnapshot to peer. It returns
-// false when this leadership term is over.
+// replicateOnce sends one AppendEntries or InstallSnapshot to peer. It
+// returns false when this leadership term is over, or peer has been
+// removed and is no longer a voter or a learner.
 func (n *Node) replicateOnce(peer string, term uint64) bool {
 	n.mu.Lock()
-	if n.stopped || n.role != Leader || n.term != term {
+	if n.stopped || n.role != Leader || n.term != term || !n.isReplicationTarget(peer) {
 		n.mu.Unlock()
 		return false
 	}
@@ -511,13 +661,14 @@ func (n *Node) advanceCommit() {
 			break
 		}
 		count := 0
-		for _, p := range n.cfg.Peers {
+		for _, p := range n.peers {
 			if n.match[p] >= idx {
 				count++
 			}
 		}
 		if count >= n.quorum() {
 			n.commit = idx
+			n.persistHard()
 			n.kickApply()
 			n.kickPeers() // tell followers about the new commit index promptly
 			return
@@ -532,6 +683,9 @@ func (n *Node) HandleVote(req VoteRequest) VoteResponse {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.stopped {
+		return VoteResponse{Term: n.term}
+	}
+	if !contains(n.peers, req.Candidate) || !contains(n.peers, n.id) {
 		return VoteResponse{Term: n.term}
 	}
 	upToDate := req.LastLogTerm > n.lastTerm() || (req.LastLogTerm == n.lastTerm() && req.LastLogIndex >= n.lastIndex())
@@ -618,6 +772,7 @@ func (n *Node) HandleAppend(req AppendRequest) AppendResponse {
 		last := req.PrevLogIndex + uint64(len(req.Entries))
 		if c := min(req.LeaderCommit, last); c > n.commit {
 			n.commit = c
+			n.persistHard()
 			n.kickApply()
 		}
 	}
@@ -662,6 +817,9 @@ func (n *Node) HandleSnapshot(req SnapshotRequest) SnapshotResponse {
 		keep = append(keep, n.log[snap.Index-n.snap.Index:]...)
 	}
 	n.snap = snap
+	if len(snap.Voters) > 0 {
+		n.peers = append([]string(nil), snap.Voters...)
+	}
 	n.log = keep
 	n.commit = snap.Index
 	n.pendSnap = &snap
@@ -725,8 +883,11 @@ func (n *Node) applyReady() bool {
 	}
 	for _, e := range batch {
 		var res any
-		if e.Kind == KindNormal {
+		switch e.Kind {
+		case KindNormal:
 			res = n.cfg.Machine.Apply(e)
+		case KindConfig:
+			n.applyConfigChange(e)
 		}
 		n.mu.Lock()
 		n.applied = e.Index
@@ -770,7 +931,7 @@ func (n *Node) maybeSnapshot() {
 	if !ok {
 		return
 	}
-	snap := Snapshot{Index: applied, Term: term, Data: data}
+	snap := Snapshot{Index: applied, Term: term, Data: data, Voters: append([]string(nil), n.peers...)}
 	if err := n.cfg.Storage.SaveSnapshot(snap); err != nil {
 		n.logf("saving snapshot: %v", err)
 		return
@@ -814,6 +975,138 @@ func (n *Node) Propose(ctx context.Context, data []byte) (any, error) {
 	}
 }
 
+// configChange is the payload of a KindConfig entry: a single voter added
+// or removed. It is applied once committed (see applyConfigChange), not
+// when appended, so an entry that never commits (its leader lost the
+// election before a quorum stored it) never needs to be undone: unlike
+// KindNormal data, nothing outside the log itself observed it yet.
+type configChange struct {
+	Op string `json:"op"` // "add" or "remove"
+	ID string `json:"id"`
+}
+
+// AddVoter proposes id as a new voting member. The safe way to use it is to
+// promote an existing learner (Config.Learners) that is already caught up;
+// adding a brand-new, never-replicated ID also works, but it starts out far
+// behind and catches up the same (slower) way a restarted follower does.
+// Only the leader can call it, and only one configuration change may be
+// outstanding at a time.
+func (n *Node) AddVoter(ctx context.Context, id string) error {
+	return n.proposeConfig(ctx, configChange{Op: "add", ID: id})
+}
+
+// RemoveVoter proposes removing id from the voting members. The leader
+// cannot remove itself; transfer leadership first.
+func (n *Node) RemoveVoter(ctx context.Context, id string) error {
+	if id == n.id {
+		return errors.New("raft: a leader cannot remove itself; transfer leadership first")
+	}
+	return n.proposeConfig(ctx, configChange{Op: "remove", ID: id})
+}
+
+func (n *Node) proposeConfig(ctx context.Context, cc configChange) error {
+	if cc.ID == "" {
+		return errors.New("raft: voter ID is required")
+	}
+	data, err := json.Marshal(cc)
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		return ErrStopped
+	}
+	if n.role != Leader {
+		leader := n.leader
+		n.mu.Unlock()
+		return &NotLeaderError{Leader: leader}
+	}
+	switch cc.Op {
+	case "add":
+		if contains(n.peers, cc.ID) {
+			n.mu.Unlock()
+			return fmt.Errorf("raft: %q is already a voter", cc.ID)
+		}
+	case "remove":
+		if !contains(n.peers, cc.ID) {
+			n.mu.Unlock()
+			return fmt.Errorf("raft: %q is not a voter", cc.ID)
+		}
+		if len(n.peers) <= 1 {
+			n.mu.Unlock()
+			return errors.New("raft: cannot remove the last voter")
+		}
+	default:
+		n.mu.Unlock()
+		return fmt.Errorf("raft: unknown config change op %q", cc.Op)
+	}
+	for i := n.commit + 1; i <= n.lastIndex(); i++ {
+		if e := n.entryAt(i); e != nil && e.Kind == KindConfig {
+			n.mu.Unlock()
+			return errors.New("raft: a configuration change is already pending")
+		}
+	}
+	e := Entry{Index: n.lastIndex() + 1, Term: n.term, Kind: KindConfig, Data: data}
+	n.mustAppend(e)
+	w := &waiter{term: n.term, ch: make(chan proposalResult, 1)}
+	n.waiters[e.Index] = w
+	n.advanceCommit()
+	n.mu.Unlock()
+	n.kickPeers()
+
+	select {
+	case r := <-w.ch:
+		return r.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.stop:
+		return ErrStopped
+	}
+}
+
+// applyConfigChange (not holding n.mu) applies a committed KindConfig entry
+// on every node, voter and learner alike. Only the leader starts or stops
+// replication streams here; a follower just updates its own idea of the
+// voting membership (used for nothing but TransferLeadership's validation
+// and Status, since only the leader's view of n.peers matters for quorum).
+func (n *Node) applyConfigChange(e Entry) {
+	var cc configChange
+	if err := json.Unmarshal(e.Data, &cc); err != nil {
+		n.logf("applying config change: %v", err)
+		return
+	}
+	n.mu.Lock()
+	switch cc.Op {
+	case "add":
+		if !contains(n.peers, cc.ID) {
+			n.peers = append(append([]string(nil), n.peers...), cc.ID)
+		}
+		if n.role == Leader {
+			if _, exists := n.next[cc.ID]; !exists {
+				n.next[cc.ID] = n.lastIndex() + 1
+				n.match[cc.ID] = 0
+				stop := n.leaderStop
+				term := n.term
+				n.wg.Add(1)
+				go n.peerLoop(cc.ID, term, stop)
+			}
+		}
+	case "remove":
+		n.peers = removeString(n.peers, cc.ID)
+		if !contains(n.cfg.Learners, cc.ID) {
+			// Not a learner either: stop tracking it. Its peerLoop goroutine,
+			// if any, exits on its own next iteration (replicateOnce checks
+			// isReplicationTarget).
+			delete(n.next, cc.ID)
+			delete(n.match, cc.ID)
+			delete(n.ackedSend, cc.ID)
+		}
+	}
+	n.mu.Unlock()
+	n.logf("config change applied: %s %s", cc.Op, cc.ID)
+}
+
 // Barrier returns once this node, as leader, has confirmed with a quorum that
 // it still is the leader and has applied every entry committed before the
 // call. Reading the state machine afterwards is linearizable.
@@ -842,9 +1135,15 @@ func (n *Node) Barrier(ctx context.Context) error {
 			n.mu.Unlock()
 			return &NotLeaderError{Leader: leader}
 		}
+		// Count acks from current voters only: ackedSend also carries
+		// learners' acks (they're replicated to like any follower), which
+		// must not count toward a voter quorum.
 		acks := 1
-		for p, at := range n.ackedSend {
-			if p != n.id && !at.Before(t0) {
+		for _, p := range n.peers {
+			if p == n.id {
+				continue
+			}
+			if at, ok := n.ackedSend[p]; ok && !at.Before(t0) {
 				acks++
 			}
 		}
@@ -902,9 +1201,9 @@ func (n *Node) TransferLeadership(ctx context.Context, target string) error {
 		n.mu.Unlock()
 		return nil
 	}
-	if _, ok := n.kick[target]; !ok {
+	if !contains(n.peers, target) {
 		n.mu.Unlock()
-		return fmt.Errorf("raft: unknown node %q", target)
+		return fmt.Errorf("raft: %q is not a voting member", target)
 	}
 	term := n.term
 	n.mu.Unlock()

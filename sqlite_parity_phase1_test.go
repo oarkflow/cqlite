@@ -1,6 +1,7 @@
 package cqlite
 
 import (
+	"bytes"
 	"os/exec"
 	"strconv"
 	"testing"
@@ -11,6 +12,43 @@ func requireSQLite3(t *testing.T) {
 	if _, err := exec.LookPath("sqlite3"); err != nil {
 		t.Skip("sqlite3 binary not available")
 	}
+}
+
+func sqlite3Supports(statement string) bool {
+	bin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		return false
+	}
+	cmd := exec.Command(bin, "-batch", ":memory:", statement)
+	return cmd.Run() == nil
+}
+
+func sqlite3Output(statement string) (string, bool) {
+	bin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		return "", false
+	}
+	cmd := exec.Command(bin, "-batch", "-separator", "|", ":memory:", statement)
+	out, err := cmd.Output()
+	return string(bytes.TrimSpace(out)), err == nil
+}
+
+func requireSQLite3Feature(t *testing.T, statement, feature string) {
+	t.Helper()
+	requireSQLite3(t)
+	if !sqlite3Supports(statement) {
+		t.Skip("sqlite3 oracle was built without " + feature)
+	}
+}
+
+func hasSQLiteICULike() bool {
+	bin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		return false
+	}
+	cmd := exec.Command(bin, "-batch", ":memory:", "SELECT 'é' LIKE 'É';")
+	out, err := cmd.Output()
+	return err == nil && bytes.TrimSpace(out) != nil && string(bytes.TrimSpace(out)) == "1"
 }
 
 func parityPhase1Setup() []string {

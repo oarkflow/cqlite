@@ -4,8 +4,9 @@
 // transport are interfaces, so it runs over memory (tests), cqlite tables
 // (cluster.DBStorage) or HTTP (cluster.HTTPTransport).
 //
-// Membership is a fixed set of voters chosen at start-up; changing it needs a
-// rolling restart (see the package cluster documentation).
+// Membership starts from configured voters and can be changed with AddVoter
+// and RemoveVoter. Committed membership and commit position are persisted, and
+// snapshots carry the voter set so restarts and compaction preserve it.
 package raft
 
 import (
@@ -19,6 +20,7 @@ import (
 const (
 	KindNormal uint8 = iota // application data, handed to the state machine
 	KindNoop                // a leader's first entry of its term; never applied
+	KindConfig              // a single-voter membership change; applied once committed
 )
 
 // Entry is one record of the replicated log.
@@ -31,8 +33,9 @@ type Entry struct {
 
 // HardState is what must survive a restart before a node answers any RPC.
 type HardState struct {
-	Term     uint64
-	VotedFor string
+	Term        uint64
+	VotedFor    string
+	CommitIndex uint64 // highest log index known committed on this node
 }
 
 // Snapshot is the state machine's state at Index (the term of that entry is Term).
@@ -40,6 +43,9 @@ type Snapshot struct {
 	Index uint64
 	Term  uint64
 	Data  []byte
+	// Voters is the committed voter set at Index. Empty means a snapshot made
+	// by a version that did not persist membership, so startup uses Config.Peers.
+	Voters []string
 }
 
 // StateMachine is the replicated application.
@@ -134,6 +140,17 @@ type Config struct {
 	ID    string
 	Peers []string // every voter including this node
 
+	// Learners lists non-voting members: they receive the replicated log
+	// (AppendEntries/InstallSnapshot) like any follower but never vote and
+	// never count toward quorum, so adding or losing one never touches write
+	// latency. Give every node, including a learner's own, the same
+	// Learners list (the way Peers is already the same on every node).
+	// Promote a caught-up learner to a voter with Node.AddVoter; that is the
+	// recommended way to add a voter; adding a brand-new, never-replicated
+	// ID directly also works (it catches up the same way a restarted
+	// follower does) but leaves a slower window before it can help commit.
+	Learners []string
+
 	Storage   Storage
 	Transport Transport
 	Machine   StateMachine
@@ -190,4 +207,6 @@ type Status struct {
 	Applied     uint64
 	LastIndex   uint64
 	SnapIndex   uint64
+	Peers       []string // current voting members
+	Learners    []string // configured learners
 }

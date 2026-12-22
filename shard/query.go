@@ -58,7 +58,18 @@ func (r *Router) Query(ctx context.Context, sql string, args ...any) (*cqlite.Ro
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.queryLocked(ctx, sql, args)
+	gate, err := r.acquireCoord(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, queryErr := r.queryLocked(ctx, sql, args)
+	if releaseErr := r.releaseCoord(context.Background(), gate); releaseErr != nil {
+		if queryErr != nil {
+			return nil, fmt.Errorf("%v; releasing shared read snapshot: %w", queryErr, releaseErr)
+		}
+		return nil, fmt.Errorf("releasing shared read snapshot: %w", releaseErr)
+	}
+	return rows, queryErr
 }
 
 // Explain describes how a statement would be executed.

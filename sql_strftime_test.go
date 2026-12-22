@@ -35,6 +35,17 @@ func TestStrftimeMatchesSQLiteAtSecondBoundaries(t *testing.T) {
 		if len(got[i]) != 1 || len(want[i]) != 1 {
 			t.Fatalf("format %q: unexpected result shapes %v / %v", f, got[i], want[i])
 		}
+		unsupported := true
+		for _, value := range want[i][0] {
+			if value != "NULL" {
+				unsupported = false
+				break
+			}
+		}
+		if unsupported {
+			t.Logf("sqlite3 oracle does not support strftime format %q; skipping this format", f)
+			continue
+		}
 		for j, e := range epochs {
 			if got[i][0][j] != want[i][0][j] {
 				t.Errorf("strftime(%q, %s, 'unixepoch') = %q, sqlite says %q", f, e, got[i][0][j], want[i][0][j])

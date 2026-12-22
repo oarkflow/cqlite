@@ -44,12 +44,18 @@ import (
 const DefaultMaxBodyBytes = 1 << 20
 
 type Server struct {
-	DB           *cqlite.DB
-	Addr         string
-	Token        string
-	TLSConfig    *tls.Config
-	MaxBodyBytes int64         // 0 = DefaultMaxBodyBytes
-	QueryTimeout time.Duration // 0 = no timeout
+	DB    *cqlite.DB
+	Addr  string
+	Token string
+	// SessionTokens are bearer tokens accepted alongside Token. They are
+	// authenticated here and mapped to policy sessions by SessionResolver.
+	SessionTokens []string
+	TLSConfig     *tls.Config
+	MaxBodyBytes  int64         // 0 = DefaultMaxBodyBytes
+	QueryTimeout  time.Duration // 0 = no timeout
+	// MaxConcurrentRequests bounds requests executing through this handler.
+	// Zero leaves concurrency unbounded. Streaming subscriptions occupy one slot.
+	MaxConcurrentRequests int
 	// AdminToken guards the /admin/ endpoints (policies, masks, branches, jobs,
 	// change logs, history, views). Empty disables them. A request that
 	// carries it is trusted: it bypasses sessions.
@@ -83,7 +89,28 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/subscribe", s.authAny(s.handleSubscribe))
 	mux.HandleFunc("/sambandha", s.authAny(s.handleSambandha))
 	s.registerModern(mux)
-	return mux
+	if s.MaxConcurrentRequests <= 0 {
+		return mux
+	}
+	return limitConcurrent(s.MaxConcurrentRequests, mux)
+}
+
+func limitConcurrent(limit int, next http.Handler) http.Handler {
+	slots := make(chan struct{}, limit)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+			next.ServeHTTP(w, r)
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "busy", "server is at its concurrent request limit")
+		}
+	})
 }
 
 // ListenAndServe serves until ctx is cancelled, then shuts down gracefully.
@@ -365,6 +392,10 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 // event with the current result, then "added", "updated" and "removed" events
 // as committed changes alter it. The stream ends when the client disconnects.
 func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
+	if s.SessionResolver != nil && !s.isAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "subscriptions are unavailable to restricted sessions")
+		return
+	}
 	req, ok := s.decodeSQLRequest(w, r)
 	if !ok {
 		return

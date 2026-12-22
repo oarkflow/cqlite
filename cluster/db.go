@@ -26,6 +26,13 @@ type Config struct {
 	ID    string
 	Peers []string // every node ID including this one
 
+	// Learners lists non-voting members: nodes that apply every committed
+	// write, so they can serve cluster.Stale reads, but never vote and
+	// never count toward write quorum. Give every node (including a
+	// learner's own) the same Learners list, same as Peers. Promote a
+	// caught-up learner to a full voter with Node.Raft().AddVoter.
+	Learners []string
+
 	// DB is this node's copy of the replicated database.
 	DB *cqlite.DB
 	// Storage holds the Raft log. Use NewDBStorage on a separate database for
@@ -85,9 +92,16 @@ func Open(cfg Config) (*Node, error) {
 		n.applied = uint64(r[0].(int64))
 	}
 	rn, err := raft.NewNode(raft.Config{
-		ID: cfg.ID, Peers: cfg.Peers, Storage: cfg.Storage, Transport: cfg.Transport, Machine: (*machine)(n),
-		ElectionTimeout: cfg.ElectionTimeout, HeartbeatInterval: cfg.HeartbeatInterval,
-		SnapshotThreshold: cfg.SnapshotThreshold, Logf: cfg.Logf,
+		ID:                cfg.ID,
+		Peers:             cfg.Peers,
+		Learners:          cfg.Learners,
+		Storage:           cfg.Storage,
+		Transport:         cfg.Transport,
+		Machine:           (*machine)(n),
+		ElectionTimeout:   cfg.ElectionTimeout,
+		HeartbeatInterval: cfg.HeartbeatInterval,
+		SnapshotThreshold: cfg.SnapshotThreshold,
+		Logf:              cfg.Logf,
 	})
 	if err != nil {
 		return nil, err

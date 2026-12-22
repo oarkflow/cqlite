@@ -41,15 +41,28 @@ func (s *Server) isAdmin(r *http.Request) bool {
 // authAny accepts the ordinary token or the admin token.
 func (s *Server) authAny(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.Token != "" && !s.isAdmin(r) {
+		sessionToken := s.SessionResolver != nil && s.isSessionToken(r) && (r.URL.Path == "/query" || r.URL.Path == "/exec")
+		if (s.Token != "" || s.AdminToken != "" || len(s.SessionTokens) > 0) && !s.isAdmin(r) && !sessionToken {
 			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if !ok || !tokenEqual(s.Token, got) {
+			if !ok || s.Token == "" || !tokenEqual(s.Token, got) {
 				writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 				return
 			}
 		}
 		next(w, r)
 	}
+}
+
+func (s *Server) isSessionToken(r *http.Request) bool {
+	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || got == "" {
+		return false
+	}
+	valid := 0
+	for _, token := range s.SessionTokens {
+		valid |= subtle.ConstantTimeCompare([]byte(token), []byte(got))
+	}
+	return valid == 1
 }
 
 func (s *Server) admin(next http.HandlerFunc) http.HandlerFunc {

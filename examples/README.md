@@ -35,7 +35,7 @@ time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 | load data safely and repeatedly | `upsert_import` |
 | work with time (history, metrics, retention) | `temporal`, `metrics_retention`, `views_jobs` |
 | try changes safely before they go live | `branching`, `branch_environments` |
-| sync devices or replicate | `sync`, `cluster` |
+| sync devices or replicate | `sync`, `cluster`, `masterslave`, `cascadingreplica` |
 | spread data over several databases | `sharding` |
 | run across regions | `multiregion` |
 | graph queries (Cypher MATCH) | `graph` |
@@ -157,6 +157,9 @@ go test ./examples -run 'TestExamplesRun/sambandha_|TestExamplesAreDocumented' -
   oversell. 120 shoppers against 40 pairs, handled two ways: one atomic
   conditional `UPDATE`, and read-decide-write with retry on `ErrConflict`. The
   books are checked afterwards.
+- **masterslave** (`go run ./examples/masterslave`): a primary with two read
+  replicas, log shipping, witness-fenced automatic failover, and recovery of a
+  returning primary as a replica.
 - **upsert_import** (`go run ./examples/upsert_import`): a nightly supplier feed
   imported idempotently with `ON CONFLICT DO UPDATE ... WHERE`, counting only
   real changes, logging price changes with a trigger, discontinuing dropped
@@ -219,6 +222,17 @@ go test ./examples -run 'TestExamplesRun/sambandha_|TestExamplesAreDocumented' -
 - **cluster** (`go run ./examples/cluster`): three nodes replicate through Raft.
   Writes are acknowledged by a majority, the leader is killed, a new one takes
   over and nothing acknowledged is lost.
+- **masterslave** (`go run ./examples/masterslave`): one primary and two read
+  replicas (package `replica`), fenced by a tiny 3-node witness group instead of
+  making every replica a Raft voter. Shows per-replica lag, the primary crashing,
+  automatic promotion of the most caught-up replica with every acknowledged write
+  intact, and the old primary rejoining to find itself fenced into a replica.
+- **cascadingreplica** (`go run ./examples/cascadingreplica`): a two-tier
+  topology where a region's hub replica re-streams what it receives to its
+  own local readers (bounding the primary's fan-out), alongside a delayed
+  replica that holds every write back for a second (`Config.ApplyDelay`)
+  before applying it, giving an operator a window to catch a mistake before
+  it replicates there too.
 - **sharding** (`go run ./examples/sharding`): customers and orders spread over
   three shards by key, routed and merged queries, an atomic two-shard transfer,
   and a fourth shard added online.

@@ -594,10 +594,19 @@ func (r *Router) planInsertSelect(ctx context.Context, sql string, args []any, t
 // by Open) finishes it.
 var ErrInDoubt = errors.New("shard: transaction committed but not yet applied on every shard; Recover will finish it")
 
-func (r *Router) run(ctx context.Context, ops []op) ([]cqlite.Result, error) {
+func (r *Router) run(ctx context.Context, ops []op) (out []cqlite.Result, runErr error) {
 	if len(ops) == 0 {
 		return nil, nil
 	}
+	gate, err := r.acquireCoord(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if releaseErr := r.releaseCoord(context.Background(), gate); releaseErr != nil && runErr == nil {
+			runErr = fmt.Errorf("releasing shared write coordinator: %w", releaseErr)
+		}
+	}()
 	per := map[int][]cluster.Stmt{}
 	at := map[int][]int{} // shard → op indexes, to put results back in op order
 	var order []int
@@ -618,15 +627,15 @@ func (r *Router) run(ctx context.Context, ops []op) ([]cqlite.Result, error) {
 			perRes, err = r.twoPhase(ctx, order, per)
 		}
 		if err == nil {
-			out := make([]cqlite.Result, len(ops))
+			ordered := make([]cqlite.Result, len(ops))
 			for s, rs := range perRes {
 				for j, res := range rs {
 					if j < len(at[s]) {
-						out[at[s][j]] = res
+						ordered[at[s][j]] = res
 					}
 				}
 			}
-			return out, nil
+			return ordered, nil
 		}
 		lastErr = err
 		if !errors.Is(err, cluster.ErrLocked) {
@@ -799,6 +808,10 @@ func (r *Router) recoverLocked(ctx context.Context) error {
 				if err := b.Commit(ctx, id); err != nil {
 					return err
 				}
+			case strings.HasPrefix(st, "gate:"):
+				// The shared operation gate may be held by another live router.
+				// recoverCoord applies the age check before releasing it.
+				continue
 			case strings.HasPrefix(st, "preparing:"):
 				ts, _ := strconv.ParseInt(strings.TrimPrefix(st, "preparing:"), 10, 64)
 				if time.Since(time.Unix(ts, 0)) < RecoverAfter {
@@ -839,6 +852,9 @@ func (r *Router) recoverLocked(ctx context.Context) error {
 		for _, id := range done {
 			r.meta.Exec(ctx, `DELETE FROM _shard_txlog WHERE txid = ?`, id)
 		}
+	}
+	if err := r.recoverCoord(ctx); err != nil {
+		return err
 	}
 	return r.finishMove(ctx)
 }

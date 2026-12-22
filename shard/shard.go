@@ -26,10 +26,13 @@
 // Replicated shards refuse statements that would differ between replicas
 // (random(), now()); pass such values as arguments. Stand-alone shards accept them.
 //
-// What is not global: a read across shards sees each shard at its own moment
-// (read committed per shard); UNIQUE constraints other than the shard key are
-// enforced per shard only; foreign keys do not span shards; AUTOINCREMENT
-// counters are per shard, so supply shard keys yourself.
+// Queries and writes are serialized through Meta's durable coordinator lock.
+// A cross-shard read therefore observes one common point in the router's
+// serialized operation order, provided every writer uses this Router and its
+// prepared-operation recovery window is not exceeded. Direct writes to a
+// backend bypass this guarantee. UNIQUE constraints other than the shard key
+// are still enforced per shard only; foreign keys do not span shards;
+// AUTOINCREMENT counters are per shard, so supply shard keys yourself.
 package shard
 
 import (
@@ -147,6 +150,7 @@ type Router struct {
 
 const metaDDL1 = `CREATE TABLE IF NOT EXISTS _shard_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`
 const metaDDL2 = `CREATE TABLE IF NOT EXISTS _shard_txlog (txid TEXT PRIMARY KEY, state TEXT NOT NULL)`
+const metaDDL3 = `CREATE TABLE IF NOT EXISTS _shard_coord (id INTEGER PRIMARY KEY, generation INTEGER NOT NULL)`
 
 // Open attaches a router to its shards, creating the registry on first use and
 // finishing any transaction or rebalance a previous router left unfinished.
@@ -164,10 +168,13 @@ func Open(ctx context.Context, cfg Config) (*Router, error) {
 	if r.meta == nil {
 		r.meta = r.shards[0]
 	}
-	for _, ddl := range []string{metaDDL1, metaDDL2} {
+	for _, ddl := range []string{metaDDL1, metaDDL2, metaDDL3} {
 		if _, err := r.meta.Exec(ctx, ddl); err != nil {
 			return nil, err
 		}
+	}
+	if _, err := r.meta.Exec(ctx, `INSERT INTO _shard_coord(id, generation) VALUES (1, 0) ON CONFLICT(id) DO NOTHING`); err != nil {
+		return nil, err
 	}
 	rows, err := r.meta.Query(ctx, `SELECT v FROM _shard_meta WHERE k = 'state'`)
 	if err != nil {

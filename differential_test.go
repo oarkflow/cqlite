@@ -292,7 +292,7 @@ func TestDifferentialAgainstSQLite(t *testing.T) {
 				refs[cur] += line
 			}
 		}
-		refErr := strings.Count(stderr.String(), "Error")
+		refErr := strings.Count(stderr.String(), "Error") + strings.Count(stderr.String(), "Runtime error")
 
 		d, err := Open(":memory:", Options{})
 		if err != nil {

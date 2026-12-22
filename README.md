@@ -58,7 +58,25 @@ Modern additions:
 
 - **Replication**: `cluster.Open` replicates a database across nodes with Raft
   (`cluster/raft` is a standalone, dependency-free implementation): a node can
-  crash and nothing acknowledged is lost. See `examples/cluster`.
+  crash and nothing acknowledged is lost. Voters can be promoted or removed
+  with `Node.Raft().AddVoter` and `RemoveVoter`; commit position and membership
+  survive restart and log compaction. Non-voting learners (`Config.Learners`)
+  replicate for read scaling without touching write-quorum latency. Every new
+  node must be reachable through the configured transport before promotion.
+  See `examples/cluster`.
+- **Master-slave replication**: package `replica` streams a primary's durable
+  change log to any number of replicas over a push-based `Transport`
+  (in-process or HTTP), without making every replica a Raft voter. A small
+  Raft witness group gives fenced automatic failover (`replica.WitnessGroup`);
+  without one, `Set.Promote` is a manual, operator-driven failover.
+  `replica.Router` splits reads across replicas by policy (round robin, least
+  lag, nearest) while keeping writes on the primary, with a max-staleness
+  bound. Replicas can cascade (a replica re-streams what it receives to its
+  own sub-replicas, over a second `Set` bound to the same DB) or run delayed
+  (`Config.ApplyDelay` holds a write back before applying it, as a guard
+  against instantly replicating a mistake). `cmd/cqlited` wires this up with
+  `-replica-id`/`-replica-members`/`-replica-tables`. See `examples/masterslave`
+  and `examples/cascadingreplica`.
 - **Sharding**: `shard.Open` spreads tables over several databases or
   replicated groups behind one SQL interface: hash or range placement by a shard
   key, reference tables copied everywhere, key lookups routed to one shard,
@@ -167,13 +185,23 @@ Modern additions:
 - Backup/restore with SHA-256 manifest verification (`DB.Backup`,
   `RestoreBackup`), SQL dump/load (`ExportSQL`/`ImportSQL`), WAL archiving
   (`Options.ArchiveDir`) and point-in-time restore (`RestorePointInTime`).
+  Use [`docs/restore-drill.md`](docs/restore-drill.md) to qualify restore on
+  local filesystems, attached volumes, and S3-compatible backup storage.
 - Import a real SQLite 3 file: `DB.ImportSQLiteFile(ctx, "old.db")`
   (pure-Go parser; source must be checkpointed).
 
 ## Servers
 
 `cmd/cqlited` serves one database over three protocols, all with token
-auth and optional TLS:
+auth and optional TLS. The command requires both a token and TLS when any
+enabled listener binds outside loopback; bind to loopback when TLS terminates
+at a local proxy. Its defaults cap SQL at 1 MiB, parameters at 32,766, returned
+rows at 100,000, query duration at 30 seconds, HTTP bodies at 1 MiB, binary
+frames at 16 MiB, and concurrent HTTP requests at 128. These can be adjusted
+with `-max-sql-bytes`, `-max-params`, `-max-result-rows`, `-query-timeout`,
+`-http-max-body-bytes`, `-binary-max-frame-bytes`, and
+`-http-max-concurrent`. `-memory-limit` bounds estimated row memory; indexes
+and query intermediates are not included.
 
 ```sh
 CQLITE_TOKEN=secret go run ./cmd/cqlited -data app.cq -protocols binary,postgres,http
@@ -185,6 +213,30 @@ CQLITE_TOKEN=secret go run ./cmd/cqlited -data app.cq -protocols binary,postgres
   query flow works.
 - **http** (127.0.0.1:8080): JSON API, `POST /query`, `POST /exec`,
   `GET /health`, `GET /stats`, bearer-token auth.
+
+For per-user HTTP roles and row-level security, use a protected sessions file:
+
+```json
+{
+  "sessions": [
+    {"token": "replace-with-a-long-random-secret", "roles": ["tenant"],
+     "values": {"tenant_id": "acme"}}
+  ]
+}
+```
+
+```sh
+chmod 600 sessions.json
+go run ./cmd/cqlited -data app.cq -protocols http -sessions-file sessions.json
+```
+
+Each token gets the listed `SessionConfig` roles and values on `/query` and
+`/exec`. These tokens cannot use admin endpoints, subscriptions, or Sambandha.
+Use `-admin-token` for a separate privileged identity. The sessions file cannot
+be combined with the shared `-token`; binary and PostgreSQL-wire listeners keep
+their shared-token authentication. Never derive session values from request
+fields controlled by the client. Applications that need identity federation
+can embed `server/httpapi` with their own trusted `SessionResolver`.
 
 ## CLI
 
@@ -308,8 +360,10 @@ Architecture and honest v1 limits: `SAMBANDHA.md`, `sambandha/README.md`.
 - `QueryEach` streams to your callback but results are materialized
   internally; there is no spill-to-disk sort/hash yet.
 - Vector/geo indexes are in-memory and rebuilt on demand, not persisted
-  SQL index types. The column store (`USING columnar`) is append-only. Replication is fixed-membership
-  Raft (`cluster`); sharding (`shard`) has no cross-shard snapshot reads, global
+  SQL index types. The column store (`USING columnar`) is append-only. Raft
+  membership changes are explicit (`AddVoter`/`RemoveVoter`); node address
+  discovery and deployment orchestration remain the operator's responsibility.
+  Sharding (`shard`) has no cross-shard snapshot reads, global
   UNIQUE constraints (other than the shard key) or foreign keys.
 - PostgreSQL wire support is the simple-query subset (no extended
   protocol/prepared statements over the wire). There is no MySQL wire

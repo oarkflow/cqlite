@@ -41,7 +41,7 @@ func auditQueries(t *testing.T, setup, queries []string) {
 		raw, serr := trySQLiteQuery(dbPath, q)
 		var oracle string
 		if serr != nil {
-			oracle = "ERR: " + serr.Error()
+			oracle = "ERR: " + strings.TrimPrefix(serr.Error(), "in prepare, ")
 		} else if raw == "" {
 			oracle = fmt.Sprint([][]string(nil))
 		} else {
@@ -96,7 +96,7 @@ var auditSetup = []string{
 
 func TestParityPatternMatching(t *testing.T) {
 	requireSQLite3(t)
-	auditQueries(t, auditSetup, []string{
+	queries := []string{
 		`SELECT name FROM w WHERE name LIKE 'a%' ORDER BY id`,
 		`SELECT name FROM w WHERE name LIKE '%L%' ORDER BY id`,
 		`SELECT name FROM w WHERE name LIKE '_ob' ORDER BY id`,
@@ -124,7 +124,19 @@ func TestParityPatternMatching(t *testing.T) {
 		`SELECT name FROM w WHERE name LIKE (SELECT 'a%') ORDER BY id`,
 		`SELECT count(*) FROM w WHERE email LIKE '%@example.com'`,
 		`SELECT name FROM w WHERE score LIKE '9%' ORDER BY id`,
-	})
+	}
+	if hasSQLiteICULike() {
+		t.Log("sqlite3 oracle has ICU Unicode LIKE folding; skipping the standard SQLite ASCII-only LIKE comparison")
+		filtered := queries[:0]
+		for _, query := range queries {
+			if strings.Contains(query, "'é' LIKE 'É'") {
+				continue
+			}
+			filtered = append(filtered, query)
+		}
+		queries = filtered
+	}
+	auditQueries(t, auditSetup, queries)
 }
 
 func TestParityCase(t *testing.T) {

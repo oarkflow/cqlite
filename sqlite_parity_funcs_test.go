@@ -8,7 +8,7 @@ import (
 
 func TestSQLiteParityScalarStrings(t *testing.T) {
 	requireSQLite3(t)
-	assertParity(t, []string{
+	queries := []string{
 		`SELECT substr('hello',2,3)`,
 		`SELECT substr('hello',2)`,
 		`SELECT substr('hello',-2)`,
@@ -33,12 +33,24 @@ func TestSQLiteParityScalarStrings(t *testing.T) {
 		`SELECT printf('%d-%s',5,'a'), printf('%.2f',3.14159), printf('%05d',42), printf('%q','a''b'), printf('%%')`,
 		`SELECT concat('a','b',NULL,'c'), concat_ws('-','a',NULL,'b'), concat_ws(NULL,'a')`,
 		`SELECT octet_length(zeroblob(3)), typeof(zeroblob(3)), hex(zeroblob(2)), octet_length(zeroblob(4))`,
-	})
+	}
+	if hasSQLiteICULike() {
+		t.Log("sqlite3 oracle has ICU Unicode case conversion; skipping the ASCII-only lower/upper comparison")
+		filtered := queries[:0]
+		for _, query := range queries {
+			if strings.Contains(query, "lower('ÉxAB')") {
+				continue
+			}
+			filtered = append(filtered, query)
+		}
+		queries = filtered
+	}
+	assertParity(t, queries)
 }
 
 func TestSQLiteParityScalarNumeric(t *testing.T) {
 	requireSQLite3(t)
-	assertParity(t, []string{
+	queries := []string{
 		`SELECT abs(-3), typeof(abs(-3)), abs(-3.5), typeof(abs(-3.5)), abs(NULL), abs(0)`,
 		`SELECT round(2.5), round(3.5), round(-2.5), round(2.345,2), round(2.0), typeof(round(2.0)), round(NULL)`,
 		`SELECT sign(-3), sign(0), sign(2.5), sign(NULL), typeof(sign(-3))`,
@@ -52,7 +64,25 @@ func TestSQLiteParityScalarNumeric(t *testing.T) {
 		`SELECT 1+1, typeof(1+1), 1+1.0, typeof(1+1.0), 5-8, 2*3, 1/2, typeof(1/2), 1/2.0, 5%3, 1/0`,
 		`SELECT -3, typeof(-3), -3.5, typeof(-3.5), -(-3)`,
 		`SELECT '3'+1, typeof('3'+1), '3.0'+1, typeof('3.0'+1)`,
-	})
+	}
+	if !sqlite3Supports("SELECT mod(5, 3);") {
+		t.Log("sqlite3 oracle has no mod() scalar function; skipping its parity case")
+		filtered := queries[:0]
+		for _, query := range queries {
+			if strings.Contains(query, "mod(") {
+				continue
+			}
+			filtered = append(filtered, query)
+		}
+		queries = filtered
+	}
+	if !sqlite3Supports("SELECT power(2,3), sqrt(4), floor(2.5), pi();") {
+		t.Log("sqlite3 oracle has no optional math functions; skipping their parity cases")
+		queries = filterQueries(queries, func(query string) bool {
+			return strings.Contains(query, "power(") || strings.Contains(query, "sqrt(") || strings.Contains(query, "floor(") || strings.Contains(query, "pi()")
+		})
+	}
+	assertParity(t, queries)
 }
 
 func TestSQLiteParityScalarDateTime(t *testing.T) {

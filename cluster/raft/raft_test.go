@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -89,7 +90,25 @@ func (c *testCluster) start(id string) {
 }
 
 // NewNodeWithNetwork builds a node attached to an in-memory network.
+// nopTransport is a placeholder so NewNode's non-nil-Transport validation
+// passes before the real one (which needs the constructed *Node as a
+// Handler) can be attached; NewNodeWithNetwork overwrites it immediately.
+type nopTransport struct{}
+
+func (nopTransport) RequestVote(context.Context, string, VoteRequest) (VoteResponse, error) {
+	return VoteResponse{}, errors.New("raft: transport not yet attached")
+}
+func (nopTransport) AppendEntries(context.Context, string, AppendRequest) (AppendResponse, error) {
+	return AppendResponse{}, errors.New("raft: transport not yet attached")
+}
+func (nopTransport) InstallSnapshot(context.Context, string, SnapshotRequest) (SnapshotResponse, error) {
+	return SnapshotResponse{}, errors.New("raft: transport not yet attached")
+}
+
 func NewNodeWithNetwork(cfg Config, net *Network) (*Node, error) {
+	if cfg.Transport == nil {
+		cfg.Transport = nopTransport{}
+	}
 	n, err := NewNode(cfg)
 	if err != nil {
 		return nil, err
@@ -581,7 +600,7 @@ func (nullMachine) Restore([]byte) error      { return nil }
 // LeaderCommit the follower has already passed; it must not pull the commit
 // index back.
 func TestStaleAppendDoesNotLowerCommitIndex(t *testing.T) {
-	n, err := NewNode(Config{ID: "b", Peers: []string{"a", "b", "c"}, Storage: NewMemoryStorage(), Machine: nullMachine{}, SnapshotThreshold: -1})
+	n, err := NewNode(Config{ID: "b", Peers: []string{"a", "b", "c"}, Storage: NewMemoryStorage(), Machine: nullMachine{}, Transport: nopTransport{}, SnapshotThreshold: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -602,4 +621,245 @@ func TestStaleAppendDoesNotLowerCommitIndex(t *testing.T) {
 	if c := n.Status().CommitIndex; c < 3 {
 		t.Fatalf("commit moved backwards to %d", c)
 	}
+}
+
+// ---- Learners and single-voter membership changes ----
+
+type learnerCluster struct {
+	t        *testing.T
+	net      *Network
+	nodes    map[string]*Node
+	machines map[string]*listMachine
+	voters   []string
+	learners []string
+}
+
+func newLearnerCluster(t *testing.T, voters, learners []string) *learnerCluster {
+	t.Helper()
+	c := &learnerCluster{t: t, net: NewNetwork(), nodes: map[string]*Node{}, machines: map[string]*listMachine{}, voters: voters, learners: learners}
+	for _, id := range append(append([]string(nil), voters...), learners...) {
+		m := &listMachine{}
+		n, err := NewNodeWithNetwork(Config{
+			ID: id, Peers: voters, Learners: learners, Storage: NewMemoryStorage(), Machine: m,
+			ElectionTimeout: 100 * time.Millisecond, SnapshotThreshold: -1,
+		}, c.net)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.nodes[id], c.machines[id] = n, m
+		n.Start()
+	}
+	t.Cleanup(func() {
+		for _, n := range c.nodes {
+			n.Stop()
+		}
+	})
+	return c
+}
+
+func (c *learnerCluster) leader() *Node {
+	for _, id := range c.voters {
+		if n, ok := c.nodes[id]; ok && n.Status().Role == Leader {
+			return n
+		}
+	}
+	return nil
+}
+
+func (c *learnerCluster) waitLeader(t *testing.T) *Node {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if l := c.leader(); l != nil {
+			return l
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no leader elected")
+	return nil
+}
+
+func (c *learnerCluster) crash(id string) {
+	n := c.nodes[id]
+	delete(c.nodes, id)
+	n.Stop()
+	c.net.Leave(id)
+}
+
+// A learner never campaigns, even after losing contact with every voter for
+// much longer than an election timeout, and still applies what the voters
+// commit.
+func TestLearnerNeverCampaignsButReplicates(t *testing.T) {
+	c := newLearnerCluster(t, []string{"v1", "v2"}, []string{"l1"})
+	c.waitLeader(t)
+
+	deadline := time.Now().Add(600 * time.Millisecond) // several election timeouts
+	for time.Now().Before(deadline) {
+		if role := c.nodes["l1"].Status().Role; role != Follower {
+			t.Fatalf("learner campaigned: role = %v", role)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	l := c.leader()
+	if _, err := l.Propose(context.Background(), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(c.machines["l1"].get()) == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("learner never applied the leader's entry")
+}
+
+// Losing a voter still costs quorum even with a learner present: a learner
+// never helps a leader get elected or stay committed.
+func TestLearnerDoesNotCountTowardQuorum(t *testing.T) {
+	c := newLearnerCluster(t, []string{"v1", "v2"}, []string{"l1"})
+	l := c.waitLeader(t)
+	otherVoter := "v1"
+	if l.id == "v1" {
+		otherVoter = "v2"
+	}
+	c.crash(otherVoter)
+
+	// The remaining voter plus the learner (2 of 3 nodes, but only 1 of 2
+	// voters) must not be able to commit anything new.
+	remaining := c.leader()
+	if remaining == nil {
+		t.Fatal("the surviving voter should still believe itself leader until it notices otherwise")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := remaining.Propose(ctx, []byte("x")); err == nil {
+		t.Fatal("expected the proposal to fail or time out without a voter quorum")
+	}
+}
+
+// Promoting a caught-up learner to a voter lets it help reach quorum
+// afterwards.
+func TestPromoteLearnerToVoter(t *testing.T) {
+	c := newLearnerCluster(t, []string{"v1", "v2"}, []string{"l1"})
+	l := c.waitLeader(t)
+	if _, err := l.Propose(context.Background(), []byte("seed")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(c.machines["l1"].get()) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(c.machines["l1"].get()) == 0 {
+		t.Fatal("learner never caught up before promotion")
+	}
+
+	if err := l.AddVoter(context.Background(), "l1"); err != nil {
+		t.Fatalf("AddVoter: %v", err)
+	}
+	if st := l.Status(); !slices.Contains(st.Peers, "l1") {
+		t.Fatalf("l1 should now be a voter, Peers = %v", st.Peers)
+	}
+
+	// Now 3 voters; crash one of the two originals and the group (one
+	// original voter + the promoted learner) must still reach quorum (2 of 3).
+	otherVoter := "v1"
+	if l.id == "v1" {
+		otherVoter = "v2"
+	}
+	c.crash(otherVoter)
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur := c.leader(); cur != nil {
+			if _, err := cur.Propose(context.Background(), []byte("after-promotion")); err == nil {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("group with the promoted voter never regained quorum")
+}
+
+// RemoveVoter shrinks the quorum needed to commit.
+func TestRemoveVoter(t *testing.T) {
+	c := newLearnerCluster(t, []string{"v1", "v2", "v3"}, nil)
+	l := c.waitLeader(t)
+	other1, other2 := "", ""
+	for _, id := range c.voters {
+		if id != l.id {
+			if other1 == "" {
+				other1 = id
+			} else {
+				other2 = id
+			}
+		}
+	}
+	if err := l.RemoveVoter(context.Background(), other2); err != nil {
+		t.Fatalf("RemoveVoter: %v", err)
+	}
+	if st := l.Status(); slices.Contains(st.Peers, other2) {
+		t.Fatalf("%s should no longer be a voter, Peers = %v", other2, st.Peers)
+	}
+	c.crash(other2) // it's gone from the voter set; stopping it should not matter anymore
+
+	// Only the leader and other1 remain as voters (quorum 2 of 2): both must
+	// still be required, but neither extra node is needed.
+	if _, err := l.Propose(context.Background(), []byte("after-remove")); err != nil {
+		t.Fatalf("propose after remove: %v", err)
+	}
+	_ = other1
+}
+
+// A leader refuses to remove itself (it would have to step down first) and
+// refuses a second configuration change while one is still pending.
+func TestConfigChangeGuards(t *testing.T) {
+	c := newLearnerCluster(t, []string{"v1", "v2", "v3"}, nil)
+	l := c.waitLeader(t)
+	if err := l.RemoveVoter(context.Background(), l.id); err == nil {
+		t.Fatal("expected a leader to refuse removing itself")
+	}
+}
+
+func TestSnapshotRestoresCommittedVoterSet(t *testing.T) {
+	store := NewMemoryStorage()
+	data, err := json.Marshal([]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveSnapshot(Snapshot{Index: 7, Term: 3, Data: data, Voters: []string{"a", "c"}}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := NewNode(Config{ID: "a", Peers: []string{"a", "b"}, Storage: store, Machine: &listMachine{}, Transport: nopTransport{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := n.Status().Peers
+	if !slices.Equal(got, []string{"a", "c"}) {
+		t.Fatalf("restored voters = %v, want [a c]", got)
+	}
+	n.Stop()
+}
+
+func TestCommittedConfigRestoredBeforeElectionAfterRestart(t *testing.T) {
+	store := NewMemoryStorage()
+	change, err := json.Marshal(configChange{Op: "remove", ID: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append([]Entry{{Index: 1, Term: 1, Kind: KindConfig, Data: change}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveHardState(HardState{Term: 1, CommitIndex: 1}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := NewNode(Config{ID: "a", Peers: []string{"a", "b", "c"}, Storage: store, Machine: &listMachine{}, Transport: nopTransport{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := n.Status().Peers; !slices.Equal(got, []string{"a", "c"}) {
+		t.Fatalf("restored voters = %v, want [a c]", got)
+	}
+	n.Stop()
 }

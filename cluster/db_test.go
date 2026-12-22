@@ -1,12 +1,14 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +16,36 @@ import (
 	cqlite "github.com/oarkflow/cqlite"
 	"github.com/oarkflow/cqlite/cluster/raft"
 )
+
+func TestDBStoragePersistsSnapshotVoters(t *testing.T) {
+	db, err := cqlite.Open(filepath.Join(t.TempDir(), "raft"), cqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	st, err := NewDBStorage(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := raft.Snapshot{Index: 11, Term: 4, Data: []byte("state"), Voters: []string{"n1", "n3"}}
+	wantHard := raft.HardState{Term: 4, VotedFor: "n1", CommitIndex: 11}
+	if err := st.SaveHardState(wantHard); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSnapshot(want); err != nil {
+		t.Fatal(err)
+	}
+	gotHard, got, _, err := st.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Index != want.Index || got.Term != want.Term || !bytes.Equal(got.Data, want.Data) || !slices.Equal(got.Voters, want.Voters) {
+		t.Fatalf("loaded snapshot = %+v, want %+v", got, want)
+	}
+	if gotHard != wantHard {
+		t.Fatalf("loaded hard state = %+v, want %+v", gotHard, wantHard)
+	}
+}
 
 type lateTransport struct {
 	mu sync.Mutex
@@ -369,5 +401,97 @@ func TestEncodeArgsCoversGoNumericTypes(t *testing.T) {
 	}
 	if _, err := encodeArgs([]any{uint64(1) << 63}); err == nil {
 		t.Fatal("a uint64 above MaxInt64 must be rejected, not wrapped negative")
+	}
+}
+
+// A learner node inside a cluster.Node group applies every write (so it can
+// serve Stale reads) but never becomes leader and always refuses a
+// Linearizable read.
+func TestLearnerNode(t *testing.T) {
+	ctx := context.Background()
+	net := raft.NewNetwork()
+	voters := []string{"v1", "v2"}
+	learners := []string{"l1"}
+	nodes := map[string]*Node{}
+	for _, id := range append(append([]string(nil), voters...), learners...) {
+		d, err := cqlite.Open(":memory:", cqlite.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { d.Close() })
+		lt := &lateTransport{}
+		n, err := Open(Config{
+			ID: id, Peers: voters, Learners: learners, DB: d, Storage: raft.NewMemoryStorage(), Transport: lt,
+			ElectionTimeout: 150 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lt.set(net.Join(id, n.RaftHandler()))
+		nodes[id] = n
+		n.Start()
+		t.Cleanup(n.Close)
+	}
+
+	var leader *Node
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && leader == nil {
+		for _, id := range voters {
+			if nodes[id].Raft().IsLeader() {
+				leader = nodes[id]
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leader == nil {
+		t.Fatal("no leader elected among voters")
+	}
+
+	if _, err := leader.Exec(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := leader.Exec(ctx, `INSERT INTO t VALUES (1, 'x')`); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, err := nodes["l1"].Query(ctx, Stale, `SELECT count(*) FROM t`)
+		if err == nil {
+			if r, ok := rows.Next(); ok && r[0] == int64(1) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	rows, err := nodes["l1"].Query(ctx, Stale, `SELECT count(*) FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := rows.Next(); r[0] != int64(1) {
+		t.Fatalf("learner has %v rows, want 1", r[0])
+	}
+
+	if _, err := nodes["l1"].Query(ctx, Linearizable, `SELECT 1`); err == nil {
+		t.Fatal("expected a learner to refuse a linearizable read (it is never the leader)")
+	} else {
+		var nl *raft.NotLeaderError
+		if !errors.As(err, &nl) {
+			t.Fatalf("expected *raft.NotLeaderError, got %v", err)
+		}
+	}
+
+	if status := nodes["l1"].Status(); status.Role == raft.Leader {
+		t.Fatal("learner reports itself as leader")
+	}
+	status := leader.Status()
+	for _, v := range voters {
+		if !slices.Contains(status.Peers, v) {
+			t.Fatalf("leader's Peers should list every voter, got %v", status.Peers)
+		}
+	}
+	if slices.Contains(status.Peers, "l1") {
+		t.Fatalf("l1 should not be a voter yet, Peers = %v", status.Peers)
 	}
 }

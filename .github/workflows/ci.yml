@@ -41,7 +41,7 @@ jobs:
   race:
     name: race
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -50,7 +50,7 @@ jobs:
       - name: Install sqlite3 (parity oracle)
         run: sudo apt-get update && sudo apt-get install -y sqlite3
       - name: Race tests
-        run: go test -race . ./driver/ ./server/... ./internal/...
+        run: go test -race ./...
 
   windows-build:
     name: build (windows)
