@@ -133,6 +133,110 @@ func (p *Pager) ReadRecords() ([]Record, error) {
 	return records, nil
 }
 
+// VerifyPages reads every page once, checking its checksum and id, without
+// keeping them. It is how a lazily loaded table is validated at open.
+func (p *Pager) VerifyPages() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	info, err := p.file.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil
+	}
+	if size%int64(p.pageSize) != 0 {
+		return errors.New("pager file is not page aligned")
+	}
+	buf := make([]byte, p.pageSize)
+	for off := int64(0); off < size; off += int64(p.pageSize) {
+		if _, err := p.file.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		pg, err := page.Decode(buf)
+		if err != nil {
+			return err
+		}
+		if pg.ID != page.ID(off/int64(p.pageSize)+1) {
+			return errors.New("page id mismatch")
+		}
+	}
+	return nil
+}
+
+// EachRecord streams the records to fn in order without holding the file in
+// memory: pages are read one at a time and a record is decoded as soon as its
+// frame is complete. Legacy (non-packed) files fall back to ReadRecords.
+func (p *Pager) EachRecord(fn func(Record) error) error {
+	header, err := p.Read(1)
+	if err != nil {
+		return err
+	}
+	if string(header.Data[0:8]) != recordHeaderMagicV2 {
+		records, err := p.ReadRecords()
+		if err != nil {
+			return err
+		}
+		for _, rec := range records {
+			if err := fn(rec); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	n := int(binary.LittleEndian.Uint64(header.Data[8:16]))
+	streamLen := int(binary.LittleEndian.Uint64(header.Data[16:24]))
+	chunk := p.pageSize - page.HeaderSize - 8
+	if chunk <= 0 || n < 0 || streamLen < 0 {
+		return errors.New("invalid v2 record header")
+	}
+	var buf []byte
+	read, next, done := 0, page.ID(2), 0
+	for done < n {
+		length, k := binary.Uvarint(buf)
+		if k < 0 {
+			return errors.New("invalid v2 record frame")
+		}
+		if k == 0 || int(length) > len(buf)-k {
+			if length > maxRecordPayload && k > 0 {
+				return errors.New("invalid v2 record frame")
+			}
+			if read >= streamLen {
+				return errors.New("truncated v2 record stream")
+			}
+			pg, err := p.Read(next)
+			if err != nil {
+				return err
+			}
+			if string(pg.Data[0:8]) != recordPageMagicV2 {
+				return errors.New("invalid v2 record page")
+			}
+			take := chunk
+			if rem := streamLen - read; rem < take {
+				take = rem
+			}
+			buf = append(buf, pg.Data[8:8+take]...)
+			read += take
+			next++
+			continue
+		}
+		rec, err := decodeRecord(buf[k : k+int(length)])
+		if err != nil {
+			return err
+		}
+		if rec.Values, err = p.opts.open(rec.Values); err != nil {
+			return err
+		}
+		if err := fn(rec); err != nil {
+			return err
+		}
+		buf = append(buf[:0], buf[k+int(length):]...)
+		done++
+	}
+	return nil
+}
+
 func (p *Pager) ReadRecordCount() (int, error) {
 	header, err := p.Read(1)
 	if err != nil {

@@ -59,12 +59,12 @@ func (d *DB) IntegrityCheck(ctx context.Context, quick bool) ([]string, error) {
 				}
 			}
 		}
-		if data.deferRuntime && len(data.Rows) == 0 {
+		if data.deferRuntime && data.Rows.Len() == 0 {
 			continue // lazy table verified via page file above
 		}
 		// Live-row validation + duplicate rowid / unique checks.
 		seen := make(map[int64]bool)
-		for _, row := range data.Rows {
+		for _, row := range data.Rows.All() {
 			if row.Deleted != 0 {
 				continue
 			}
@@ -83,7 +83,7 @@ func (d *DB) IntegrityCheck(ctx context.Context, quick bool) ([]string, error) {
 					continue
 				}
 				keys := make(map[string]int64)
-				for _, row := range data.Rows {
+				for _, row := range data.Rows.All() {
 					if row.Deleted != 0 {
 						continue
 					}
@@ -113,7 +113,7 @@ func (d *DB) foreignKeyCheckLocked() ([]string, error) {
 			continue
 		}
 		data := state.Tables[name]
-		if data == nil || (data.deferRuntime && len(data.Rows) == 0) {
+		if data == nil || (data.deferRuntime && data.Rows.Len() == 0) {
 			continue
 		}
 		for _, fk := range schema.ForeignKeys {
@@ -123,11 +123,11 @@ func (d *DB) foreignKeyCheckLocked() ([]string, error) {
 				problems = append(problems, fmt.Sprintf("table %s: foreign key references missing table %s", name, fk.RefTable))
 				continue
 			}
-			if parentData.deferRuntime && len(parentData.Rows) == 0 {
+			if parentData.deferRuntime && parentData.Rows.Len() == 0 {
 				continue
 			}
 			parentKeys := make(map[string]bool)
-			for _, prow := range parentData.Rows {
+			for _, prow := range parentData.Rows.All() {
 				if prow.Deleted != 0 {
 					continue
 				}
@@ -138,7 +138,7 @@ func (d *DB) foreignKeyCheckLocked() ([]string, error) {
 				}
 				parentKeys[strings.Join(parts, "|")] = true
 			}
-			for _, row := range data.Rows {
+			for _, row := range data.Rows.All() {
 				if row.Deleted != 0 {
 					continue
 				}
@@ -201,7 +201,7 @@ func (d *DB) Analyze(ctx context.Context) error {
 					distinct[col] = make(map[string]bool)
 				}
 			}
-			for _, row := range data.Rows {
+			for _, row := range data.Rows.All() {
 				if row.Deleted != 0 {
 					continue
 				}
@@ -249,13 +249,13 @@ func (d *DB) Vacuum(ctx context.Context) error {
 		if data == nil {
 			continue
 		}
-		kept := data.Rows[:0]
-		for _, row := range data.Rows {
+		kept := make([]rowVersion, 0, data.Rows.Len())
+		for _, row := range data.Rows.All() {
 			if row.Deleted == 0 {
 				kept = append(kept, row)
 			}
 		}
-		data.Rows = kept
+		data.Rows = newRowStore(kept)
 	}
 	d.state.rebuildRuntime()
 	d.dirtyTables = nil // full rewrite

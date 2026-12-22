@@ -19,7 +19,7 @@ func cdcState(rows ...rowVersion) persistedState {
 	}
 	return persistedState{
 		Catalog: catalog.Catalog{Tables: map[string]*catalog.Table{"items": schema}},
-		Tables:  map[string]*tableData{"items": {Rows: rows}},
+		Tables:  map[string]*tableData{"items": {Rows: newRowStore(rows)}},
 	}
 }
 

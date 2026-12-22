@@ -264,7 +264,7 @@ func fastDirectDML(s *persistedState, stmt ast.Statement, args []any) (Result, b
 		return Result{}, false, nil
 	}
 	pos, ok := data.lookupRowID(id)
-	if !ok || data.Rows[pos].Deleted != 0 {
+	if !ok || data.Rows.Ref(pos).Deleted != 0 {
 		return Result{RowsAffected: 0}, true, nil
 	}
 	col, _, ok := t.Column(asn.Column.Unquoted)
@@ -277,9 +277,9 @@ func fastDirectDML(s *persistedState, stmt ast.Statement, args []any) (Result, b
 	if countParams(asn.Value) > 0 {
 		return Result{}, false, nil
 	}
-	rowValues := data.Rows[pos].Values
+	rowValues := data.Rows.Ref(pos).Values
 	if rowValues == nil {
-		rowValues = positionedToValues(t, data.Rows[pos].positionedValues())
+		rowValues = positionedToValues(t, data.Rows.Ref(pos).positionedValues())
 	}
 	nextValue, ok, err := fastUpdateValue(asn.Value, rowValues)
 	if err != nil || !ok {
@@ -290,11 +290,11 @@ func fastDirectDML(s *persistedState, stmt ast.Statement, args []any) (Result, b
 		return Result{}, true, err
 	}
 	data.copyRow(pos)
-	if data.Rows[pos].Values == nil {
-		data.Rows[pos].Values = positionedToValues(t, data.Rows[pos].positionedValues())
+	if data.Rows.Ref(pos).Values == nil {
+		data.Rows.Mut(pos).Values = positionedToValues(t, data.Rows.Ref(pos).positionedValues())
 	}
-	data.Rows[pos].Values[col.Name] = cv
-	data.Rows[pos].syncPositioned(t)
+	data.Rows.Ref(pos).Values[col.Name] = cv
+	data.Rows.Ref(pos).syncPositioned(t)
 	return Result{RowsAffected: 1}, true, nil
 }
 
@@ -338,6 +338,14 @@ func fastSimpleDMLWithPlan(s *persistedState, query string, args []any, record r
 			where: plan.where,
 			inc:   plan.inc,
 		}, args, record)
+	case 'S':
+		s.materializePending()
+		return fastIncrementUpdate(s, simpleIncrementUpdate{
+			table: plan.table,
+			col:   plan.col,
+			where: plan.where,
+			set:   true,
+		}, args, record)
 	case 'd':
 		s.materializePending()
 		return fastDeleteWhere(s, plan.table, plan.where, args, record)
@@ -356,6 +364,8 @@ func simplePlan(query string) (simpleDMLPlan, bool) {
 		plan = simpleDMLPlan{kind: 'i', table: table, params: n}
 	} else if upd, ok := parseSimpleIncrementUpdate(query); ok {
 		plan = simpleDMLPlan{kind: 'u', table: upd.table, col: upd.col, where: upd.where, inc: upd.inc, params: 1}
+	} else if upd, ok := parseSimpleSetUpdate(query); ok {
+		plan = simpleDMLPlan{kind: 'S', table: upd.table, col: upd.col, where: upd.where, params: 2}
 	} else if table, where, ok := parseSimpleDeleteWhere(query); ok {
 		plan = simpleDMLPlan{kind: 'd', table: table, where: where, params: 1}
 	}
@@ -500,14 +510,14 @@ func validateIntegerPrimaryKeyFast(t *catalog.Table, data *tableData, rowid int6
 		if !data.deferRuntime {
 			data.rebuildRuntime(t)
 		} else {
-			for _, row := range data.Rows {
+			for _, row := range data.Rows.All() {
 				if row.RowID == rowid && row.Deleted == 0 {
 					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, pkName)
 				}
 			}
 		}
 	}
-	if pos, ok := data.lookupRowID(rowid); ok && pos >= 0 && pos < len(data.Rows) && data.Rows[pos].Deleted == 0 {
+	if pos, ok := data.lookupRowID(rowid); ok && pos >= 0 && pos < data.Rows.Len() && data.Rows.Ref(pos).Deleted == 0 {
 		return fmt.Errorf("unique constraint failed: %s.%s", t.Name, pkName)
 	}
 	if data.pendingRowIDConflict(rowid) {
@@ -521,10 +531,18 @@ type simpleIncrementUpdate struct {
 	col   string
 	where string
 	inc   int64
+	set   bool // SET col = ? (value is args[0], key args[1])
 }
 
 func fastIncrementUpdate(s *persistedState, upd simpleIncrementUpdate, args []any, record rowChangeRecorder) (Result, bool, error) {
-	if len(args) != 1 {
+	// set updates take (value, key); increments take (key).
+	keyArg := 0
+	if upd.set {
+		if len(args) != 2 {
+			return Result{}, false, nil
+		}
+		keyArg = 1
+	} else if len(args) != 1 {
 		return Result{}, false, nil
 	}
 	t, ok := s.Catalog.Table(upd.table)
@@ -542,6 +560,14 @@ func fastIncrementUpdate(s *persistedState, upd simpleIncrementUpdate, args []an
 	if !canFastUpdateColumn(s, t, col.Name) {
 		return Result{}, false, nil
 	}
+	if upd.set {
+		// A column CHECK or generated column must see the new value.
+		for _, c := range t.Columns {
+			if c.Check != "" || c.Generated != "" {
+				return Result{}, false, nil
+			}
+		}
+	}
 	data := s.Tables[t.Name]
 	if data == nil {
 		return Result{RowsAffected: 0}, true, nil
@@ -549,22 +575,34 @@ func fastIncrementUpdate(s *persistedState, upd simpleIncrementUpdate, args []an
 	if data.runtimeDeferred() {
 		return Result{}, false, nil
 	}
+	var setValue any
+	if upd.set {
+		var err error
+		setValue, err = coerce(col, args[0], t.Strict)
+		if err != nil {
+			return Result{}, true, err
+		}
+	}
 	var affected int64
 	apply := func(pos int) (bool, error) {
-		if pos < 0 || pos >= len(data.Rows) {
+		if pos < 0 || pos >= data.Rows.Len() {
 			return true, nil
 		}
-		row := &data.Rows[pos]
+		row := data.Rows.Ref(pos)
 		if row.Deleted != 0 {
 			return true, nil
 		}
-		cur, ok := asInt(row.value(t, col.Name))
-		if !ok {
-			return false, nil
-		}
-		cv, err := coerce(col, cur+upd.inc, t.Strict)
-		if err != nil {
-			return false, err
+		cv := setValue
+		if !upd.set {
+			cur, ok := asInt(row.value(t, col.Name))
+			if !ok {
+				return false, nil
+			}
+			var err error
+			cv, err = coerce(col, cur+upd.inc, t.Strict)
+			if err != nil {
+				return false, err
+			}
 		}
 		if record != nil {
 			record(t.Name, data, pos, colIdx, col.Name, row.value(t, col.Name))
@@ -574,7 +612,7 @@ func fastIncrementUpdate(s *persistedState, upd simpleIncrementUpdate, args []an
 		return true, nil
 	}
 	if pk != "" && upd.where == pk {
-		id, ok := asInt(args[0])
+		id, ok := asInt(args[keyArg])
 		if !ok {
 			return Result{RowsAffected: 0}, true, nil
 		}
@@ -593,7 +631,7 @@ func fastIncrementUpdate(s *persistedState, upd simpleIncrementUpdate, args []an
 		idx := catalog.Index{Name: idxName, Columns: []string{upd.where}}
 		var fallback bool
 		var applyErr error
-		key := runtimeIndexLookupKeyBytes(idx, args[0])
+		key := runtimeIndexLookupKeyBytes(idx, args[keyArg])
 		data.eachIndexPositionBytes(idxName, key, func(pos int) bool {
 			var keepGoing bool
 			keepGoing, applyErr = apply(pos)
@@ -636,10 +674,10 @@ func fastDeleteWhere(s *persistedState, table, where string, args []any, record 
 	}
 	var affected int64
 	apply := func(pos int) (bool, error) {
-		if pos < 0 || pos >= len(data.Rows) {
+		if pos < 0 || pos >= data.Rows.Len() {
 			return true, nil
 		}
-		row := &data.Rows[pos]
+		row := data.Rows.Ref(pos)
 		if row.Deleted != 0 {
 			return true, nil
 		}
@@ -785,8 +823,8 @@ func uniqueIndexConflict(s *persistedState, t *catalog.Table, data *tableData, i
 		ok = data.indexes[shadow.Name] != nil
 	}
 	if !ok { // no index to use: examine every row
-		for i := range data.Rows {
-			if hit, err := collides(data.Rows[i]); err != nil || hit {
+		for i := range data.Rows.Len() {
+			if hit, err := collides(data.Rows.At(i)); err != nil || hit {
 				return i, hit, err
 			}
 		}
@@ -804,17 +842,17 @@ func uniqueIndexConflict(s *persistedState, t *catalog.Table, data *tableData, i
 	})
 	sort.Ints(positions)
 	for _, p := range positions {
-		if p < 0 || p >= len(data.Rows) {
+		if p < 0 || p >= data.Rows.Len() {
 			continue
 		}
-		if hit, err := collides(data.Rows[p]); err != nil || hit {
+		if hit, err := collides(data.Rows.At(p)); err != nil || hit {
 			return p, hit, err
 		}
 	}
 	// Rows the index does not hold yet: appended while the runtime was deferred,
 	// or staged as pending inserts.
-	for i := data.baseRows; data.deferRuntime && i < len(data.Rows); i++ {
-		if hit, err := collides(data.Rows[i]); err != nil || hit {
+	for i := data.baseRows; data.deferRuntime && i < data.Rows.Len(); i++ {
+		if hit, err := collides(data.Rows.At(i)); err != nil || hit {
 			return i, hit, err
 		}
 	}
@@ -860,7 +898,7 @@ func uniqueColumnConflict(t *catalog.Table, data *tableData, col catalog.Column,
 		return row.Deleted == 0 && row.RowID != self && valuesEqual(rowColumn(t, row, col.Name), v, col.Collation)
 	}
 	data.eachIndexPosition(idx.Name, valueEqualityKey(col.Collation, v), func(pos int) bool {
-		if pos >= 0 && pos < len(data.Rows) && same(data.Rows[pos]) {
+		if pos >= 0 && pos < data.Rows.Len() && same(data.Rows.At(pos)) {
 			conflict = true
 			return false
 		}
@@ -868,8 +906,8 @@ func uniqueColumnConflict(t *catalog.Table, data *tableData, col catalog.Column,
 	})
 	// Rows not yet in the index: appended while the runtime was deferred, or
 	// staged as pending inserts.
-	for i := data.baseRows; !conflict && data.deferRuntime && i < len(data.Rows); i++ {
-		conflict = same(data.Rows[i])
+	for i := data.baseRows; !conflict && data.deferRuntime && i < data.Rows.Len(); i++ {
+		conflict = same(data.Rows.At(i))
 	}
 	for _, pos := range data.pendingMatches(t, idx, valueEqualityKey(col.Collation, v)) {
 		if conflict {
@@ -894,11 +932,11 @@ func validateInsertFast(s *persistedState, t *catalog.Table, data *tableData, va
 				if data.rowids == nil {
 					data.rebuildRuntime(t)
 				}
-				if pos, ok := data.lookupRowID(rowid); ok && pos >= 0 && pos < len(data.Rows) && data.Rows[pos].Deleted == 0 {
+				if pos, ok := data.lookupRowID(rowid); ok && pos >= 0 && pos < data.Rows.Len() && data.Rows.Ref(pos).Deleted == 0 {
 					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, col.Name)
 				}
-				for i := data.baseRows; data.deferRuntime && i < len(data.Rows); i++ {
-					row := data.Rows[i]
+				for i := data.baseRows; data.deferRuntime && i < data.Rows.Len(); i++ {
+					row := data.Rows.At(i)
 					if row.Deleted == 0 && row.RowID == rowid {
 						return fmt.Errorf("unique constraint failed: %s.%s", t.Name, col.Name)
 					}
@@ -1059,6 +1097,25 @@ func parseSimpleIncrementUpdate(query string) (simpleIncrementUpdate, bool) {
 	return simpleIncrementUpdate{table: table, col: col, where: where, inc: inc}, true
 }
 
+// parseSimpleSetUpdate recognises `UPDATE t SET c = ? WHERE k = ?`.
+func parseSimpleSetUpdate(query string) (simpleIncrementUpdate, bool) {
+	q := strings.TrimSpace(strings.TrimSuffix(query, ";"))
+	fields := strings.Fields(q)
+	if len(fields) != 10 || !strings.EqualFold(fields[0], "update") || !strings.EqualFold(fields[2], "set") || !strings.EqualFold(fields[6], "where") {
+		return simpleIncrementUpdate{}, false
+	}
+	if fields[4] != "=" || fields[5] != "?" || fields[8] != "=" || fields[9] != "?" {
+		return simpleIncrementUpdate{}, false
+	}
+	table := catalog.Normalize(fields[1])
+	col := catalog.Normalize(fields[3])
+	where := catalog.Normalize(fields[7])
+	if !isBareIdentifier(table) || !isBareIdentifier(col) || !isBareIdentifier(where) {
+		return simpleIncrementUpdate{}, false
+	}
+	return simpleIncrementUpdate{table: table, col: col, where: where, set: true}, true
+}
+
 func parseSimpleDeleteWhere(query string) (string, string, bool) {
 	q := strings.TrimSpace(strings.TrimSuffix(query, ";"))
 	fields := strings.Fields(q)
@@ -1136,17 +1193,20 @@ func execSimpleSelectPlan(s *persistedState, query string, args []any) (*Rows, b
 	if len(data.lazyRecords) > 0 {
 		data.rebuildRuntime(t)
 	}
-	out := make([]any, 0, simpleSelectStreamCap(t, plan, data, args)*width)
+	var out []any
+	if plan.order.col == "" {
+		out = make([]any, 0, simpleSelectStreamCap(t, plan, data, args)*width)
+	}
 	emit := func(row rowVersion) {
 		out = appendSimpleSelectProjection(out, row, projectors, plan.cols)
 	}
 	postFilter := !simpleSelectAccessCoversConditions(t, plan, args)
 	if plan.order.col == "" {
 		if used := simpleSelectEachCandidatePosition(s, plan, data, args, func(pos int) bool {
-			if pos < 0 || pos >= len(data.Rows) {
+			if pos < 0 || pos >= data.Rows.Len() {
 				return true
 			}
-			row := data.Rows[pos]
+			row := data.Rows.At(pos)
 			if row.Deleted != 0 || (postFilter && !simpleSelectMatches(t, plan, row, args)) {
 				return true
 			}
@@ -1163,20 +1223,24 @@ func execSimpleSelectPlan(s *persistedState, query string, args []any) (*Rows, b
 	if positions == nil && plan.order.col != "" {
 		positions = simpleSelectOrderPositions(s, plan, data)
 	}
+	if positions == nil && plan.order.col != "" {
+		// No index serves the ORDER BY: the general executor sorts (streaming).
+		return nil, false, nil
+	}
 	if positions != nil && plan.order.desc {
 		reverseInts(positions)
 	}
-	capHint := len(data.Rows)
+	capHint := data.Rows.Len()
 	if positions != nil {
 		capHint = len(positions)
 	}
 	out = make([]any, 0, capHint*width)
 	if positions != nil {
 		for _, pos := range positions {
-			if pos < 0 || pos >= len(data.Rows) {
+			if pos < 0 || pos >= data.Rows.Len() {
 				continue
 			}
-			row := data.Rows[pos]
+			row := data.Rows.At(pos)
 			if row.Deleted != 0 || !simpleSelectMatches(t, plan, row, args) {
 				continue
 			}
@@ -1185,7 +1249,7 @@ func execSimpleSelectPlan(s *persistedState, query string, args []any) (*Rows, b
 	} else if plan.order.col != "" {
 		return nil, false, nil
 	} else {
-		for _, row := range data.Rows {
+		for _, row := range data.Rows.All() {
 			if row.Deleted != 0 || !simpleSelectMatches(t, plan, row, args) {
 				continue
 			}
@@ -1303,15 +1367,15 @@ func simpleSelectAccessCoversConditions(t *catalog.Table, plan simpleSelectPlan,
 }
 
 func simpleSelectStreamCap(table *catalog.Table, plan simpleSelectPlan, data *tableData, args []any) int {
-	if data == nil || len(data.Rows) == 0 {
+	if data == nil || data.Rows.Len() == 0 {
 		return 0
 	}
 	if simpleSelectHasUniqueEquality(table, plan) {
 		return 1
 	}
 	if _, _, _, ok := simpleSelectRange(plan.conds, args); ok {
-		if len(data.Rows) < 128 {
-			return len(data.Rows)
+		if data.Rows.Len() < 128 {
+			return data.Rows.Len()
 		}
 		return 128
 	}
@@ -2054,7 +2118,7 @@ func execCreateTable(s *persistedState, st *ast.CreateTableStmt, strict bool, ra
 		return Result{}, err
 	}
 	s.Pragmas.SchemaVer++
-	s.Tables[catalog.Normalize(name)] = &tableData{}
+	s.Tables[catalog.Normalize(name)] = &tableData{Rows: rowStore{mgr: s.mgr}}
 	s.Tables[catalog.Normalize(name)].rebuildRuntime(t)
 	return Result{}, nil
 }
@@ -2077,7 +2141,7 @@ func execCreateTableAsSelect(s *persistedState, st *ast.CreateTableStmt, rawSQL 
 	if err := s.Catalog.CreateTable(t, st.IfNotExists); err != nil {
 		return Result{}, err
 	}
-	data := &tableData{}
+	data := &tableData{Rows: rowStore{mgr: s.mgr}}
 	s.Tables[catalog.Normalize(name)] = data
 	for {
 		values, ok := rows.Next()
@@ -2091,12 +2155,12 @@ func execCreateTableAsSelect(s *persistedState, st *ast.CreateTableStmt, rawSQL 
 			}
 		}
 		rowid := t.NextRowID
-		data.Rows = append(data.Rows, storedRowVersion(t, rowid, row, s.NextTx))
+		data.Rows.Append(storedRowVersion(t, rowid, row, s.NextTx))
 		t.NextRowID++
 	}
 	data.rebuildRuntime(t)
 	s.Pragmas.SchemaVer++
-	return Result{RowsAffected: int64(len(data.Rows))}, nil
+	return Result{RowsAffected: int64(data.Rows.Len())}, nil
 }
 
 func columnCollationFromCreate(rawSQL, colName string) string {
@@ -2592,8 +2656,8 @@ func validateUniqueIndexExisting(s *persistedState, t *catalog.Table, data *tabl
 	if t == nil || data == nil || !idx.Unique || len(idx.Columns) == 0 {
 		return nil
 	}
-	for i := range data.Rows {
-		left := data.Rows[i]
+	for i := range data.Rows.Len() {
+		left := data.Rows.At(i)
 		if left.Deleted != 0 {
 			continue
 		}
@@ -2604,8 +2668,8 @@ func validateUniqueIndexExisting(s *persistedState, t *catalog.Table, data *tabl
 		if !leftIncluded {
 			continue
 		}
-		for j := i + 1; j < len(data.Rows); j++ {
-			right := data.Rows[j]
+		for j := i + 1; j < data.Rows.Len(); j++ {
+			right := data.Rows.At(j)
 			if right.Deleted != 0 {
 				continue
 			}
@@ -2701,9 +2765,9 @@ func execAlterTable(s *persistedState, st *ast.AlterTableStmt) (Result, error) {
 				col.DefaultSQL = formatDefaultSQL(col.Default)
 			}
 			t.Columns = append(t.Columns, col)
-			for i := range s.Tables[t.Name].Rows {
+			for i := range s.Tables[t.Name].Rows.Len() {
 				s.Tables[t.Name].copyRow(i)
-				row := &s.Tables[t.Name].Rows[i]
+				row := s.Tables[t.Name].Rows.Ref(i)
 				if row.Values != nil {
 					row.Values[col.Name] = col.Default
 				}
@@ -2747,9 +2811,9 @@ func execAlterTable(s *persistedState, st *ast.AlterTableStmt) (Result, error) {
 						}
 					}
 					if data := s.Tables[t.Name]; data != nil {
-						for ri := range data.Rows {
+						for ri := range data.Rows.Len() {
 							data.copyRow(ri)
-							row := &data.Rows[ri]
+							row := data.Rows.Ref(ri)
 							if row.Values != nil {
 								if v, exists := row.Values[colName]; exists {
 									delete(row.Values, colName)
@@ -2809,9 +2873,9 @@ func execAlterTable(s *persistedState, st *ast.AlterTableStmt) (Result, error) {
 			for i := range t.ForeignKeys {
 				t.ForeignKeys[i].Columns = removeString(t.ForeignKeys[i].Columns, name)
 			}
-			for i := range s.Tables[t.Name].Rows {
+			for i := range s.Tables[t.Name].Rows.Len() {
 				s.Tables[t.Name].copyRow(i)
-				row := &s.Tables[t.Name].Rows[i]
+				row := s.Tables[t.Name].Rows.Ref(i)
 				if row.Values != nil {
 					delete(row.Values, name)
 				}
@@ -3156,11 +3220,11 @@ func execInsert(s *persistedState, st *ast.InsertStmt, args []any) (Result, erro
 				return false, 0, err
 			}
 		}
-		data.Rows = append(data.Rows, storedRowVersion(t, rowid, row, s.NextTx))
+		data.Rows.Append(storedRowVersion(t, rowid, row, s.NextTx))
 		if rowid >= t.NextRowID {
 			t.NextRowID = rowid + 1
 		}
-		data.addRuntime(t, len(data.Rows)-1)
+		data.addRuntime(t, data.Rows.Len()-1)
 		if err := afterRowChange(s, t.Name, "insert", nil, nil, row); err != nil {
 			return false, 0, err
 		}
@@ -3369,7 +3433,7 @@ func addRowNamedSource(out map[string]any, value any) bool {
 // applyUpsert runs the DO UPDATE half of an upsert against the row at position
 // i, the row the insert collided with.
 func applyUpsert(s *persistedState, t *catalog.Table, data *tableData, i int, incoming map[string]any, assigns []ast.Assignment, where ast.Expr, returning []ast.SelectColumn, args []any) (applied bool, err error) {
-	row := &data.Rows[i]
+	row := data.Rows.Ref(i)
 	row.ensureValues(t)
 	if where != nil {
 		scope := cloneValues(row.Values)
@@ -3426,7 +3490,7 @@ func applyUpsert(s *persistedState, t *catalog.Table, data *tableData, i int, in
 		}
 	}
 	data.copyRow(i)
-	row = &data.Rows[i]
+	row = data.Rows.Ref(i)
 	row.Values = next
 	row.syncPositioned(t)
 	if keysChanged {
@@ -3460,7 +3524,7 @@ func conflictCandidates(t *catalog.Table, data *tableData, incoming map[string]a
 	}
 	seen := map[int]bool{}
 	add := func(pos int) bool {
-		if pos >= 0 && pos < len(data.Rows) && !seen[pos] {
+		if pos >= 0 && pos < data.Rows.Len() && !seen[pos] {
 			seen[pos] = true
 			positions = append(positions, pos)
 		}
@@ -3511,22 +3575,22 @@ func conflictCandidates(t *catalog.Table, data *tableData, incoming map[string]a
 func deleteReplaceConflicts(s *persistedState, t *catalog.Table, data *tableData, incoming map[string]any) (indexed bool) {
 	if positions, ok := conflictCandidates(t, data, incoming); ok {
 		for _, i := range positions {
-			row := data.Rows[i]
+			row := data.Rows.At(i)
 			if row.Deleted == 0 && rowConflictsForReplace(s, t, rowValuesOf(t, row), incoming) {
 				data.copyRow(i)
-				data.Rows[i].Deleted = s.NextTx
+				data.Rows.Mut(i).Deleted = s.NextTx
 			}
 		}
 		return true
 	}
-	for i := range data.Rows {
-		row := &data.Rows[i]
+	for i := range data.Rows.Len() {
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
 		if rowConflictsForReplace(s, t, row.Values, incoming) {
 			data.copyRow(i)
-			row = &data.Rows[i]
+			row = data.Rows.Ref(i)
 			row.Deleted = s.NextTx
 		}
 	}
@@ -3643,9 +3707,13 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 	}
 	changed := false
 	runtimeTouched := updateTouchesRuntime(t, st.Set)
+	// Rowids this statement has handed out and given up, so a key moved onto
+	// another row's is refused (the runtime tree is only rebuilt afterwards).
+	movedTo := map[int64]struct{}{}
+	vacated := map[int64]struct{}{}
 	updCols := changedColumns(st.Set)
 	for _, i := range positions {
-		row := &data.Rows[i]
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
@@ -3732,11 +3800,16 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		}
 		oldValues := cloneValues(row.Values)
 		data.copyRow(i)
-		row = &data.Rows[i]
+		row = data.Rows.Ref(i)
 		row.Values = next
 		// An INTEGER PRIMARY KEY is the rowid: changing it moves the row.
 		if pk := integerPrimaryKeyColumn(t); pk != "" && !t.WithoutRowID {
 			if id, ok := asInt(next[pk]); ok && id != row.RowID {
+				if err := checkRowIDFree(t, data, i, id, movedTo, vacated, pk); err != nil {
+					return Result{}, err
+				}
+				movedTo[id] = struct{}{}
+				vacated[row.RowID] = struct{}{}
 				row.RowID = id
 				if id >= t.NextRowID {
 					t.NextRowID = id + 1
@@ -3767,6 +3840,24 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		data.rebuildRuntime(t)
 	}
 	return Result{RowsAffected: affected}, nil
+}
+
+// checkRowIDFree refuses moving the row at pos to rowid id when another live
+// row already has it. vacated holds ids earlier rows of the same statement left.
+func checkRowIDFree(t *catalog.Table, data *tableData, pos int, id int64, movedTo, vacated map[int64]struct{}, pk string) error {
+	conflict := fmt.Errorf("unique constraint failed: %s.%s", t.Name, pk)
+	if _, taken := movedTo[id]; taken {
+		return conflict
+	}
+	if _, free := vacated[id]; free {
+		return nil
+	}
+	if p, ok := data.lookupRowID(id); ok && p != pos && p < data.Rows.Len() {
+		if r := data.Rows.Ref(p); r.Deleted == 0 && r.RowID == id {
+			return conflict
+		}
+	}
+	return data.pendingRowIDConflictErr(conflict, id)
 }
 
 func updateTouchesRuntime(t *catalog.Table, assigns []ast.Assignment) bool {
@@ -3816,7 +3907,7 @@ func whereHasSubquery(where ast.Expr) bool {
 func prefilterWhere(s *persistedState, t *catalog.Table, data *tableData, positions []int, where ast.Expr, args []any, bindPos int) ([]int, error) {
 	var out []int
 	for _, i := range positions {
-		row := &data.Rows[i]
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
@@ -3885,7 +3976,7 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 	}
 	changed := false
 	for _, i := range positions {
-		row := &data.Rows[i]
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
@@ -3914,7 +4005,7 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 				continue
 			}
 			data.copyRow(i)
-			row = &data.Rows[i]
+			row = data.Rows.Ref(i)
 			row.Deleted = s.NextTx
 			changed = true
 			affected++
@@ -3956,8 +4047,8 @@ func mutationCandidatePositions(s *persistedState, table string, data *tableData
 	if positions := candidatePositions(s, table, data, where, args); positions != nil {
 		return positions
 	}
-	positions := make([]int, len(data.Rows))
-	for i := range data.Rows {
+	positions := make([]int, data.Rows.Len())
+	for i := range data.Rows.Len() {
 		positions[i] = i
 	}
 	return positions
@@ -3978,8 +4069,8 @@ func validateDeleteReferences(s *persistedState, table string, old map[string]an
 				return errors.New("foreign key mismatch")
 			}
 			childData := s.Tables[child.Name]
-			for i := range childData.Rows {
-				row := &childData.Rows[i]
+			for i := range childData.Rows.Len() {
+				row := childData.Rows.Ref(i)
 				if row.Deleted != 0 {
 					continue
 				}
@@ -3989,7 +4080,7 @@ func validateDeleteReferences(s *persistedState, table string, old map[string]an
 				}
 				if match {
 					childData.copyRow(i)
-					row = &childData.Rows[i]
+					row = childData.Rows.Ref(i)
 					switch fk.OnDelete {
 					case "cascade":
 						row.Deleted = s.NextTx
@@ -4043,8 +4134,8 @@ func applyUpdateReferences(s *persistedState, table string, old, next map[string
 				continue
 			}
 			childData := s.Tables[child.Name]
-			for i := range childData.Rows {
-				row := &childData.Rows[i]
+			for i := range childData.Rows.Len() {
+				row := childData.Rows.Ref(i)
 				if row.Deleted != 0 {
 					continue
 				}
@@ -4056,7 +4147,7 @@ func applyUpdateReferences(s *persistedState, table string, old, next map[string
 					continue
 				}
 				childData.copyRow(i)
-				row = &childData.Rows[i]
+				row = childData.Rows.Ref(i)
 				switch fk.OnUpdate {
 				case "cascade":
 					for i, refCol := range refCols {
@@ -4095,7 +4186,8 @@ func withStmtArgs(s *persistedState, args []any) func() {
 	}
 	prev := s.stmtArgs
 	s.stmtArgs = args
-	return func() { s.stmtArgs = prev }
+	s.namedKey, s.namedArgs = nil, nil // the caller may reuse the slice with new values
+	return func() { s.stmtArgs = prev; s.namedKey, s.namedArgs = nil, nil }
 }
 
 func execSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error) {
@@ -4220,7 +4312,7 @@ func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any
 		}
 		specs[i] = sp
 	}
-	for _, row := range data.Rows {
+	for _, row := range data.Rows.All() {
 		if row.Deleted != 0 || !predicate(row) {
 			continue
 		}
@@ -4308,14 +4400,129 @@ func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any
 	return isql.NewRows(cols, [][]any{out}), true, nil
 }
 
-func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error) {
-	tables, contexts, err := buildRowSetForSelect(s, st, args)
+// streamingAggregate returns an aggregator that can consume the rows of a
+// plain single-table scan one at a time, or nil when the statement needs the
+// general path.
+func streamingAggregate(s *persistedState, st *ast.SelectStmt, args []any) (*aggState, *ast.SimpleTable) {
+	if streamingDisabled {
+		return nil, nil
+	}
+	if st.SetOp != nil || len(st.From) != 1 || len(s.outerRows) != 0 || s.compositeRead {
+		return nil, nil
+	}
+	simple, ok := st.From[0].(*ast.SimpleTable)
+	if !ok {
+		return nil, nil
+	}
+	name := qname(simple.Name)
+	n := catalog.Normalize(name)
+	if _, isCTE := s.ctes[n]; isCTE || n == "sqlite_schema" || n == "sqlite_master" {
+		return nil, nil
+	}
+	if _, isVT := hasVirtualTables(s, name); isVT {
+		return nil, nil
+	}
+	t, ok := s.Catalog.Table(name)
+	if !ok || s.Tables[catalog.Normalize(name)] == nil {
+		return nil, nil
+	}
+	cols, exprs, err := selectList([]*catalog.Table{t}, st.Columns)
+	if err != nil {
+		return nil, nil
+	}
+	if len(st.GroupBy) == 0 && !hasAggregate(exprs) {
+		return nil, nil
+	}
+	if _, winCalls, err := collectWindowCalls(st, exprs); err != nil || len(winCalls) > 0 {
+		return nil, nil
+	}
+	agg := newAggState(s, st, cols, exprs, nil, args)
+	if agg == nil {
+		return nil, nil
+	}
+	return agg, simple
+}
+
+// finishAggregated orders, de-duplicates and limits aggregated output rows.
+func finishAggregated(s *persistedState, st *ast.SelectStmt, tables []*catalog.Table, cols []string, out [][]any, args []any) (*Rows, error) {
+	var err error
+	if len(st.OrderBy) > 0 {
+		sort.SliceStable(out, func(i, j int) bool {
+			li := rowFromOutput(cols, out[i])
+			lj := rowFromOutput(cols, out[j])
+			for _, item := range st.OrderBy {
+				var lv, rv any
+				if n, isOrdinal := orderOrdinal(item.Expr, len(cols)); isOrdinal {
+					// ORDER BY 2 means the second output column.
+					lv, rv = out[i][n-1], out[j][n-1]
+				} else {
+					lv, _ = evalExprState(s, item.Expr, li, &binder{args: args})
+					rv, _ = evalExprState(s, item.Expr, lj, &binder{args: args})
+				}
+				c := orderCompare(lv, rv, item, collationForExpr(tables, item.Expr))
+				if c == 0 {
+					continue
+				}
+				return c < 0
+			}
+			return false
+		})
+	}
+	if st.Distinct {
+		out = distinctRowsKeepFirst(len(cols), out)
+	}
+	out, err = applyLimit(out, st.Limit, args, st)
 	if err != nil {
 		return nil, err
 	}
+	return isql.NewRows(cols, out), nil
+}
+
+func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error) {
+	if rows, ok, err := execJoinPipeline(s, st, args); ok || err != nil {
+		return rows, err
+	}
+	stream, streamRef := streamingAggregate(s, st, args)
+	defer func() { s.litMemo = nil }()
+	var rowStream *selectStream
+	if stream != nil {
+		s.litMemo = make(map[*ast.Literal]any)
+		s.scanSink = func(vals map[string]any) error { return stream.add(vals, false) }
+		s.scanSinkRef = streamRef
+	} else if rowStream, streamRef = streamingSelect(s, st, args); rowStream != nil {
+		s.litMemo = make(map[*ast.Literal]any)
+		s.scanSink = func(vals map[string]any) error { return rowStream.add(vals, false) }
+		s.scanSinkRef = streamRef
+	}
+	tables, contexts, err := buildRowSetForSelect(s, st, args)
+	s.scanSink, s.scanSinkRef = nil, nil
+	if err != nil {
+		return nil, err
+	}
+
 	prevTables := s.currentTables
 	s.currentTables = tables
 	defer func() { s.currentTables = prevTables }()
+	if rowStream != nil {
+		// Rows from an index-narrowed scan arrive as contexts.
+		for _, row := range contexts {
+			if err := rowStream.add(row.Values, true); err != nil {
+				if errors.Is(err, errStopScan) {
+					break
+				}
+				return nil, err
+			}
+		}
+		out := rowStream.finish()
+		if st.Distinct {
+			out = distinctRowsKeepFirst(len(rowStream.cols), out)
+		}
+		out, err = applyLimit(out, st.Limit, args, st)
+		if err != nil {
+			return nil, err
+		}
+		return isql.NewRows(rowStream.cols, out), nil
+	}
 	bind := binder{args: args}
 	cols, exprs, err := selectList(tables, st.Columns)
 	if err != nil {
@@ -4339,7 +4546,21 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 	aggregated := len(st.GroupBy) > 0 || hasAggregate(exprs)
 	if aggregated {
 		auxExprs := collectNestedAggregates(winCalls)
-		out, cols, extraOut, err := aggregateRows(s, contexts, st, cols, exprs, auxExprs, args)
+		var out [][]any
+		var extraOut [][]any
+		var err error
+		if stream != nil {
+			// Rows from an index-narrowed scan arrive as contexts; the rest
+			// were already folded in as they were read.
+			for _, row := range contexts {
+				if err = stream.add(row.Values, true); err != nil {
+					return nil, err
+				}
+			}
+			out, cols, extraOut, err = stream.finish()
+		} else {
+			out, cols, extraOut, err = aggregateRows(s, contexts, st, cols, exprs, auxExprs, args)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -4367,36 +4588,7 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 			}
 			substituteWindowValues(out, exprs, winKeys, winVals)
 		}
-		if len(st.OrderBy) > 0 {
-			sort.SliceStable(out, func(i, j int) bool {
-				li := rowFromOutput(cols, out[i])
-				lj := rowFromOutput(cols, out[j])
-				for _, item := range st.OrderBy {
-					var lv, rv any
-					if n, isOrdinal := orderOrdinal(item.Expr, len(cols)); isOrdinal {
-						// ORDER BY 2 means the second output column.
-						lv, rv = out[i][n-1], out[j][n-1]
-					} else {
-						lv, _ = evalExprState(s, item.Expr, li, &binder{args: args})
-						rv, _ = evalExprState(s, item.Expr, lj, &binder{args: args})
-					}
-					c := orderCompare(lv, rv, item, collationForExpr(tables, item.Expr))
-					if c == 0 {
-						continue
-					}
-					return c < 0
-				}
-				return false
-			})
-		}
-		if st.Distinct {
-			out = distinctRowsKeepFirst(len(cols), out)
-		}
-		out, err = applyLimit(out, st.Limit, args, st)
-		if err != nil {
-			return nil, err
-		}
-		return isql.NewRows(cols, out), nil
+		return finishAggregated(s, st, tables, cols, out, args)
 	}
 
 	var winVals map[ast.Expr][]any
@@ -4613,13 +4805,13 @@ func fastSingleTableSelect(s *persistedState, st *ast.SelectStmt, args []any) (*
 	}
 	positions := candidatePositions(s, name, data, st.Where, args)
 	width := len(projectors)
-	capHint := len(data.Rows)
+	capHint := data.Rows.Len()
 	if positions != nil {
 		capHint = len(positions)
 	}
 	out := make([]any, 0, capHint*width)
 	if positions == nil {
-		for _, row := range data.Rows {
+		for _, row := range data.Rows.All() {
 			if row.Deleted != 0 || !predicate(row) {
 				continue
 			}
@@ -4629,10 +4821,10 @@ func fastSingleTableSelect(s *persistedState, st *ast.SelectStmt, args []any) (*
 		}
 	} else {
 		for _, pos := range positions {
-			if pos < 0 || pos >= len(data.Rows) {
+			if pos < 0 || pos >= data.Rows.Len() {
 				continue
 			}
-			row := data.Rows[pos]
+			row := data.Rows.At(pos)
 			// Candidates are a superset (an index range, one conjunct of an AND):
 			// the whole predicate decides.
 			if row.Deleted != 0 || !predicate(row) {
@@ -4850,11 +5042,11 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 		allInt   bool
 		overflow bool
 	}
-	groupValueByJoin := make(map[int64]int, len(groupData.Rows))
-	groupIndex := make(map[any]int, len(groupData.Rows))
-	groups := make([]aggregate, 0, min(len(groupData.Rows), 256))
-	usedJoin := make(map[int64]struct{}, min(len(sumData.Rows), len(groupData.Rows)))
-	for _, row := range sumData.Rows {
+	groupValueByJoin := make(map[int64]int, groupData.Rows.Len())
+	groupIndex := make(map[any]int, groupData.Rows.Len())
+	groups := make([]aggregate, 0, min(groupData.Rows.Len(), 256))
+	usedJoin := make(map[int64]struct{}, min(sumData.Rows.Len(), groupData.Rows.Len()))
+	for _, row := range sumData.Rows.All() {
 		if row.Deleted != 0 {
 			continue
 		}
@@ -4871,7 +5063,7 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 		}
 		usedJoin[key] = struct{}{}
 	}
-	for _, row := range groupData.Rows {
+	for _, row := range groupData.Rows.All() {
 		if row.Deleted != 0 {
 			continue
 		}
@@ -4905,7 +5097,7 @@ func fastJoinAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any) 
 		}
 		groupValueByJoin[key] = groupID
 	}
-	for _, row := range sumData.Rows {
+	for _, row := range sumData.Rows.All() {
 		if row.Deleted != 0 {
 			continue
 		}
@@ -5792,7 +5984,7 @@ func queryPragma(s *persistedState, query string) (*Rows, bool, error) {
 			if data == nil {
 				continue
 			}
-			for _, row := range data.Rows {
+			for _, row := range data.Rows.All() {
 				if row.Deleted != 0 {
 					continue
 				}
@@ -5845,7 +6037,7 @@ func queryPragma(s *persistedState, query string) (*Rows, bool, error) {
 		var pages int64
 		for _, data := range s.Tables {
 			if data != nil {
-				pages += int64(len(data.Rows)/100 + 1)
+				pages += int64(data.Rows.Len()/100 + 1)
 			}
 		}
 		return isql.NewRows([]string{"page_count"}, [][]any{{pages}}), true, nil
@@ -6204,6 +6396,12 @@ func buildRowSetForSelect(s *persistedState, st *ast.SelectStmt, args []any) ([]
 			}
 		}
 	}
+	if len(refs) == 1 && len(s.outerRows) == 0 && prefilterableWhere(where) {
+		if simple, ok := refs[0].(*ast.SimpleTable); ok {
+			s.scanWhere, s.scanRef, s.scanArgs = where, simple, args
+			defer func() { s.scanWhere, s.scanRef, s.scanArgs = nil, nil, nil }()
+		}
+	}
 	return buildRowSetWhere(s, refs, where)
 }
 
@@ -6372,10 +6570,10 @@ func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, star
 	}
 	rows := make([]rowContext, 0, len(positions))
 	for _, pos := range positions {
-		if pos < 0 || pos >= len(data.Rows) || data.Rows[pos].Deleted != 0 {
+		if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
 			continue
 		}
-		rows = append(rows, rowToContext(name, simple, t, data.Rows[pos], s.leafColumns[simple]))
+		rows = append(rows, rowToContext(name, simple, t, data.Rows.At(pos), s.leafColumns[simple]))
 	}
 	return rows, true, nil
 }
@@ -6409,25 +6607,33 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 			return nil, true, nil
 		}
 		pos, ok := data.lookupRowID(id)
-		if !ok || data.Rows[pos].Deleted != 0 {
+		if !ok || data.Rows.Ref(pos).Deleted != 0 {
 			return nil, true, nil
 		}
-		row := rowToContext(name, simple, t, data.Rows[pos], s.leafColumns[simple])
+		row := rowToContext(name, simple, t, data.Rows.At(pos), s.leafColumns[simple])
 		return []rowContext{row}, true, nil
 	}
 	idxName := usableIndexForColumn(s, name, col)
+	leading := false
 	if idxName == "" {
-		return nil, false, nil
+		if idxName = compositeLeadingIndex(s, name, col); idxName == "" {
+			return nil, false, nil
+		}
+		leading = true
 	}
 	rows := make([]rowContext, 0, 4)
 	if val == nil {
 		return rows, true, nil // col = NULL is never true
 	}
-	data.eachEqual(t, col, idxName, val, func(pos int) bool {
-		if pos < 0 || pos >= len(data.Rows) || data.Rows[pos].Deleted != 0 {
+	each := data.eachEqual
+	if leading {
+		each = data.eachEqualLeading
+	}
+	each(t, col, idxName, val, func(pos int) bool {
+		if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
 			return true
 		}
-		rows = append(rows, rowToContext(name, simple, t, data.Rows[pos], s.leafColumns[simple]))
+		rows = append(rows, rowToContext(name, simple, t, data.Rows.At(pos), s.leafColumns[simple]))
 		return true
 	})
 	return rows, true, nil
@@ -6728,6 +6934,26 @@ func usableIndexForColumn(s *persistedState, table, col string) string {
 	return idx
 }
 
+// compositeLeadingIndex names a plain multi-column index whose first column is
+// col, usable for equality on col alone (a prefix probe). It skips unique
+// bookkeeping indexes, partial and expression indexes, and non-binary columns.
+func compositeLeadingIndex(s *persistedState, table, col string) string {
+	t, ok := s.Catalog.Table(table)
+	if !ok {
+		return ""
+	}
+	if c, _, ok := t.Column(col); !ok || (c.Collation != "" && c.Collation != "BINARY") {
+		return ""
+	}
+	for _, idx := range t.Indexes {
+		if len(idx.Columns) > 1 && idx.Columns[0] == col && !idx.Partial && idx.Where == "" && idx.Expression == "" &&
+			!strings.HasPrefix(idx.Name, uniqueColumnPrefix) && !strings.HasPrefix(idx.Name, uniqueIndexPrefix) {
+			return idx.Name
+		}
+	}
+	return ""
+}
+
 func usableAccessForColumn(s *persistedState, table, col string) (string, bool) {
 	t, ok := s.Catalog.Table(table)
 	if !ok {
@@ -6774,6 +7000,12 @@ func isSchemaTableName(name string) bool {
 }
 
 func buildSimpleRows(s *persistedState, r *ast.SimpleTable, keep func(rowVersion) bool) ([]*catalog.Table, []rowContext, error) {
+	// Consume the prefilter request first: views, CTEs and nested selects
+	// reached from here must not see a WHERE meant for this scan.
+	pre, preRef := s.scanWhere, s.scanRef
+	s.scanWhere, s.scanRef = nil, nil
+	sink, sinkRef := s.scanSink, s.scanSinkRef
+	s.scanSink, s.scanSinkRef = nil, nil
 	name := qname(r.Name)
 	if n := catalog.Normalize(name); (n == "sqlite_schema" || n == "sqlite_master") && s.ctes[n] == nil {
 		if _, real := s.Catalog.Table(name); !real {
@@ -6800,18 +7032,58 @@ func buildSimpleRows(s *persistedState, r *ast.SimpleTable, keep func(rowVersion
 		return nil, nil, fmt.Errorf("table does not exist: %s", name)
 	}
 	data := s.Tables[catalog.Normalize(name)]
-	var rows []rowContext
-	if keep == nil {
-		rows = make([]rowContext, 0, len(data.Rows))
+	if sink != nil && sinkRef == r && keep == nil {
+		// Streaming consumer: hand each live row over on one reused map.
+		scratch := make(map[string]any, len(t.Columns)*2+6)
+		prevTables := s.currentTables
+		s.currentTables = []*catalog.Table{t}
+		defer func() { s.currentTables = prevTables }()
+		needed := s.leafColumns[r]
+		for _, row := range data.Rows.All() {
+			if row.Deleted != 0 {
+				continue
+			}
+			clear(scratch)
+			fillRowContext(scratch, name, r, t, row, needed)
+			if err := sink(scratch); err != nil {
+				if errors.Is(err, errStopScan) {
+					break
+				}
+				return nil, nil, err
+			}
+		}
+		return []*catalog.Table{t}, nil, nil
 	}
-	for _, row := range data.Rows {
+	var rows []rowContext
+	var scratch map[string]any
+	var scratchBind binder
+	if pre != nil && preRef == r && keep == nil {
+		scratch = make(map[string]any, len(t.Columns)*2+6)
+		scratchBind = binder{args: s.scanArgs}
+		// Comparison affinity is resolved through the tables in scope.
+		prevTables := s.currentTables
+		s.currentTables = []*catalog.Table{t}
+		defer func() { s.currentTables = prevTables }()
+	} else if keep == nil {
+		rows = make([]rowContext, 0, data.Rows.Len())
+	}
+	needed := s.leafColumns[r]
+	for _, row := range data.Rows.All() {
 		if row.Deleted != 0 {
 			continue
 		}
 		if keep != nil && !keep(row) {
 			continue
 		}
-		rows = append(rows, rowToContext(name, r, t, row, s.leafColumns[r]))
+		if scratch != nil {
+			clear(scratch)
+			fillRowContext(scratch, name, r, t, row, needed)
+			b := scratchBind
+			if ok, err := matchWhereState(s, pre, scratch, &b); err == nil && !ok {
+				continue
+			}
+		}
+		rows = append(rows, rowToContext(name, r, t, row, needed))
 	}
 	return []*catalog.Table{t}, rows, nil
 }
@@ -6875,10 +7147,6 @@ func viewRowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row []a
 }
 
 func rowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row rowVersion, needed map[string]uint8) rowContext {
-	alias := name
-	if r.Alias != nil {
-		alias = catalog.Normalize(r.Alias.Unquoted)
-	}
 	entryCount := len(t.Columns) * 2
 	if needed != nil {
 		entryCount = 0
@@ -6892,6 +7160,20 @@ func rowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row rowVers
 		}
 	}
 	vals := make(map[string]any, entryCount+6)
+	fillRowContext(vals, name, r, t, row, needed)
+	return rowContext{Values: vals}
+}
+
+var rowidAliasNames = [...]string{"rowid", "_rowid_", "oid"}
+
+// fillRowContext writes the keys of one row into vals. It is the body of
+// rowToContext, split out so a scan can reuse one scratch map to test a row
+// before deciding to keep it.
+func fillRowContext(vals map[string]any, name string, r *ast.SimpleTable, t *catalog.Table, row rowVersion, needed map[string]uint8) {
+	alias := name
+	if r.Alias != nil {
+		alias = catalog.Normalize(r.Alias.Unquoted)
+	}
 	for _, col := range t.Columns {
 		use := leafBareKey | leafQualifiedKey
 		if needed != nil {
@@ -6910,7 +7192,7 @@ func rowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row rowVers
 			vals[alias+"."+col.Name] = v
 		}
 	}
-	for _, rowidName := range []string{"rowid", "_rowid_", "oid"} {
+	for _, rowidName := range rowidAliasNames {
 		use := uint8(leafBareKey | leafQualifiedKey)
 		if needed != nil {
 			use = needed[rowidName]
@@ -6922,7 +7204,36 @@ func rowToContext(name string, r *ast.SimpleTable, t *catalog.Table, row rowVers
 			vals[alias+"."+rowidName] = row.RowID
 		}
 	}
-	return rowContext{Values: vals}
+}
+
+// prefilterableWhere reports whether a WHERE clause can be tested on a scratch
+// row before the row is materialised: only columns, literals, parameters and
+// operators, so repeating the test later (the executor re-applies the whole
+// WHERE) cannot change the outcome.
+func prefilterableWhere(where ast.Expr) bool {
+	if where == nil {
+		return false
+	}
+	ok := true
+	walkExprNodes(where, func(e ast.Expr) {
+		switch e.(type) {
+		case *ast.Ident, *ast.QualifiedIdent, *ast.Literal, *ast.NullLit, *ast.Param,
+			*ast.BinaryExpr, *ast.UnaryExpr, *ast.BetweenExpr, *ast.InExpr,
+			*ast.LikeExpr, *ast.IsExpr, *ast.IsNullExpr, *ast.CollateExpr, *ast.CastExpr:
+		default:
+			ok = false
+		}
+	})
+	if !ok {
+		return false
+	}
+	// IN (subquery) and similar keep their own state; only literal lists.
+	walkExprNodes(where, func(e ast.Expr) {
+		if in, isIn := e.(*ast.InExpr); isIn && in.Subq != nil {
+			ok = false
+		}
+	})
+	return ok
 }
 
 func crossRows(left, right []rowContext) []rowContext {
@@ -7006,7 +7317,7 @@ func validateRowFrom(s *persistedState, t *catalog.Table, data *tableData, value
 				}
 				continue
 			}
-			for _, row := range data.Rows {
+			for _, row := range data.Rows.All() {
 				if row.Deleted == 0 && row.RowID != self && valuesEqual(row.Values[col.Name], v, col.Collation) {
 					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, col.Name)
 				}
@@ -7128,7 +7439,7 @@ func validateForeignKey(s *persistedState, fk catalog.ForeignKey, values map[str
 			return nil
 		}
 	}
-	for _, row := range refData.Rows {
+	for _, row := range refData.Rows.All() {
 		if row.Deleted != 0 {
 			continue
 		}
@@ -7419,17 +7730,32 @@ func (b *binder) rawParamNode(e *ast.Param) (any, error) {
 	return b.rawParam(e.Raw)
 }
 
+// ensureNamed builds the named-argument map once per statement: row-level
+// evaluation makes a new binder per row, and rebuilding the map each time
+// dominated join and filter cost.
+func (b *binder) ensureNamed() {
+	if b.named != nil {
+		return
+	}
+	if st := b.state; st != nil && len(b.args) > 0 && len(st.namedArgs) > 0 && len(st.namedKey) == len(b.args) && &st.namedKey[0] == &b.args[0] {
+		b.named = st.namedArgs
+		return
+	}
+	b.named = make(map[string]any)
+	for _, arg := range b.args {
+		addNamedSource(b.named, arg)
+	}
+	if st := b.state; st != nil && len(b.args) > 0 {
+		st.namedKey, st.namedArgs = b.args, b.named
+	}
+}
+
 func (b *binder) param(raw []byte) (any, error) {
 	name := parameterName(raw)
 	if name == "" {
 		return b.next()
 	}
-	if b.named == nil {
-		b.named = make(map[string]any)
-		for _, arg := range b.args {
-			addNamedSource(b.named, arg)
-		}
-	}
+	b.ensureNamed()
 	if v, ok := b.named[name]; ok {
 		return normalizeSQLiteBindValue(v)
 	}
@@ -7449,12 +7775,7 @@ func (b *binder) rawParam(raw []byte) (any, error) {
 		b.pos++
 		return value, nil
 	}
-	if b.named == nil {
-		b.named = make(map[string]any)
-		for _, arg := range b.args {
-			addNamedSource(b.named, arg)
-		}
-	}
+	b.ensureNamed()
 	if value, ok := b.named[name]; ok {
 		return value, nil
 	}
@@ -7778,6 +8099,16 @@ func parameterName(raw []byte) string {
 func evalExpr(expr ast.Expr, row map[string]any, b *binder) (any, error) {
 	switch e := expr.(type) {
 	case *ast.Literal:
+		if b != nil && b.state != nil && b.state.litMemo != nil {
+			if v, ok := b.state.litMemo[e]; ok {
+				return v, nil
+			}
+			v, err := literal(e)
+			if err == nil {
+				b.state.litMemo[e] = v
+			}
+			return v, err
+		}
 		return literal(e)
 	case *ast.NullLit:
 		return nil, nil
@@ -9047,7 +9378,37 @@ func resolveGroupAlias(g ast.Expr, row map[string]any, cols []string, exprs []as
 	return g
 }
 
+// groupKeyPart renders a GROUP BY value so equal values (of the same Go type)
+// share a key. It matches the former "%T:%v" form without fmt for the common
+// scalar types.
+func groupKeyPart(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "<nil>:<nil>"
+	case int64:
+		return "int64:" + strconv.FormatInt(x, 10)
+	case string:
+		return "string:" + x
+	case float64:
+		return "float64:" + strconv.FormatFloat(x, 'g', -1, 64)
+	case bool:
+		if x {
+			return "bool:true"
+		}
+		return "bool:false"
+	}
+	return fmt.Sprintf("%T:%v", v, v)
+}
+
 func aggregateRows(s *persistedState, contexts []rowContext, st *ast.SelectStmt, cols []string, exprs, extra []ast.Expr, args []any) ([][]any, []string, [][]any, error) {
+	if agg := newAggState(s, st, cols, exprs, extra, args); agg != nil {
+		for _, row := range contexts {
+			if err := agg.add(row.Values, true); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		return agg.finish()
+	}
 	groups := map[string][]rowContext{}
 	order := []string{}
 	for _, row := range contexts {
@@ -9068,10 +9429,13 @@ func aggregateRows(s *persistedState, contexts []rowContext, st *ast.SelectStmt,
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				keyParts = append(keyParts, fmt.Sprintf("%T:%v", v, v))
+				keyParts = append(keyParts, groupKeyPart(v))
 			}
 		}
-		key := strings.Join(keyParts, "\x00")
+		key := keyParts[0]
+		if len(keyParts) > 1 {
+			key = strings.Join(keyParts, "\x00")
+		}
 		if _, ok := groups[key]; !ok {
 			order = append(order, key)
 		}
@@ -9213,6 +9577,9 @@ func evalAggregateExpr(s *persistedState, expr ast.Expr, group []rowContext, arg
 			row = group[0].Values
 		}
 		return evalFunc(fn, row, &binder{args: args, state: s})
+	}
+	if v, ok := s.aggPre[fn]; ok {
+		return v, nil
 	}
 	name := ""
 	if fn.Name != nil && len(fn.Name.Parts) > 0 {
@@ -9732,7 +10099,7 @@ func buildFilteredRows(s *persistedState, r *ast.SimpleTable, f *leafFilter) ([]
 	name := qname(r.Name)
 	t, _ := s.Catalog.Table(name)
 	data := s.Tables[catalog.Normalize(name)]
-	capHint := len(data.Rows)
+	capHint := data.Rows.Len()
 	if f.hasPositions {
 		capHint = len(f.positions)
 	}
@@ -9744,12 +10111,12 @@ func buildFilteredRows(s *persistedState, r *ast.SimpleTable, f *leafFilter) ([]
 	}
 	if f.hasPositions {
 		for _, p := range f.positions {
-			if p >= 0 && p < len(data.Rows) {
-				emit(data.Rows[p])
+			if p >= 0 && p < data.Rows.Len() {
+				emit(data.Rows.At(p))
 			}
 		}
 	} else {
-		for _, row := range data.Rows {
+		for _, row := range data.Rows.All() {
 			emit(row)
 		}
 	}

@@ -265,12 +265,17 @@ func (d *DB) ConsumeLog(ctx context.Context, name string, opts ConsumeOptions, h
 const eventsDDL = `CREATE TABLE IF NOT EXISTS _cq_events (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, ekey TEXT, payload TEXT, ts INTEGER, available_at INTEGER)`
 const eventsIdx = `CREATE INDEX IF NOT EXISTS _cq_events_topic ON _cq_events(topic, id)`
 const groupsDDL = `CREATE TABLE IF NOT EXISTS _cq_groups (grp TEXT NOT NULL, topic TEXT NOT NULL, low INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (grp, topic))`
+
+// Claims and acks address a delivery by event id; the (grp, event_id) key
+// cannot be probed by its second column alone.
+const deliveriesIdx = `CREATE INDEX IF NOT EXISTS _cq_deliveries_event ON _cq_deliveries(event_id)`
+
 const deliveriesDDL = `CREATE TABLE IF NOT EXISTS _cq_deliveries (grp TEXT NOT NULL, event_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, claimed_until INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, dead INTEGER NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY (grp, event_id))`
 
 // EnableEvents creates the event tables. Call it once at start-up; Tx.Emit
 // needs it to have run.
 func (d *DB) EnableEvents(ctx context.Context) error {
-	return d.ensureSys(ctx, "events", eventsDDL, eventsIdx, deliveriesDDL, groupsDDL)
+	return d.ensureSys(ctx, "events", eventsDDL, eventsIdx, deliveriesDDL, deliveriesIdx, groupsDDL)
 }
 
 // Message is one event delivered to a consumer.
@@ -459,11 +464,19 @@ func (d *DB) groupLow(ctx context.Context, group, topic string) (int64, error) {
 // statement, so there is no gap for that to slip through.
 func (d *DB) setGroupLow(ctx context.Context, group, topic string, low int64) {
 	d.Exec(ctx, `INSERT INTO _cq_groups(grp, topic, low) VALUES (?, ?, 0) ON CONFLICT(grp, topic) DO NOTHING`, group, topic)
-	d.Exec(ctx, `UPDATE _cq_groups SET low = ? WHERE grp = ? AND topic = ? AND low < ?
-		AND NOT EXISTS (SELECT 1 FROM _cq_events e
-			WHERE e.topic = ? AND e.id > (SELECT g.low FROM _cq_groups g WHERE g.grp = ? AND g.topic = ?) AND e.id <= ?
-			AND NOT EXISTS (SELECT 1 FROM _cq_deliveries x WHERE x.grp = ? AND x.event_id = e.id AND (x.done = 1 OR x.dead = 1)))`,
-		low, group, topic, low, topic, group, topic, low, group)
+	cur, err := d.groupLow(ctx, group, topic)
+	if err != nil || cur >= low {
+		return
+	}
+	// Compare-and-set on the mark we just read, and count the finished
+	// deliveries against the events of the range. Both counts are plain range
+	// scans; the earlier correlated NOT EXISTS rebuilt a row context for every
+	// event and scanned every delivery once per event.
+	d.Exec(ctx, `UPDATE _cq_groups SET low = ? WHERE grp = ? AND topic = ? AND low = ?
+		AND (SELECT COUNT(*) FROM _cq_events e WHERE e.topic = ? AND e.id > ? AND e.id <= ?)
+		  = (SELECT COUNT(*) FROM _cq_deliveries x JOIN _cq_events e2 ON e2.id = x.event_id
+		     WHERE x.grp = ? AND x.event_id > ? AND x.event_id <= ? AND (x.done = 1 OR x.dead = 1) AND e2.topic = ?)`,
+		low, group, topic, cur, topic, cur, low, group, cur, low, topic)
 }
 
 // Consume delivers the events of topic to handler as a member of a consumer

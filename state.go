@@ -23,7 +23,7 @@ type rowVersion struct {
 
 type positionArena struct {
 	remaining []any
-	chunkCap int
+	chunkCap  int
 }
 
 func (a *positionArena) alloc(width int) []any {
@@ -55,24 +55,32 @@ func (a *positionArena) alloc(width int) []any {
 }
 
 type tableData struct {
-	Rows           []rowVersion                `json:"rows"`
-	Pending        []rowVersion                `json:"-"`
-	pendingCapHint int                         `json:"-"`
-	pendingRowID   map[int64]struct{}          `json:"-"`
-	pendingLast    int64                       `json:"-"`
-	pendingAsc     bool                        `json:"-"`
-	rowids         *btree.Tree                 `json:"-"`
-	indexes        map[string]*btree.Tree      `json:"-"`
-	positionArena  positionArena               `json:"-"`
-	baseRows       int                         `json:"-"`
-	deferRuntime   bool                        `json:"-"`
-	rowsShared     bool                        `json:"-"`
-	lazyRecords    []pager.Record              `json:"-"`
-	lazyPath       string                      `json:"-"`
-	lazyPageSize   int                         `json:"-"`
-	lazyOpts       pager.Options               `json:"-"`
-	lazyCount      int                         `json:"-"`
-	pendIdx        map[string]*pendingKeyIndex `json:"-"`
+	Rows           rowStore           `json:"rows"`
+	Pending        []rowVersion       `json:"-"`
+	pendingCapHint int                `json:"-"`
+	pendingRowID   map[int64]struct{} `json:"-"`
+	pendingLast    int64              `json:"-"`
+	pendingAsc     bool               `json:"-"`
+	rowids         *btree.Tree        `json:"-"`
+	// rowidsDense: Rows[i].RowID == rowidBase+i for every i, so rowids stays
+	// empty and a rowid lookup is arithmetic (no ~100 B/row tree). Only
+	// meaningful while rowids != nil.
+	rowidsDense   bool
+	rowidBase     int64
+	indexes       map[string]*btree.Tree `json:"-"`
+	positionArena positionArena          `json:"-"`
+	baseRows      int                    `json:"-"`
+	deferRuntime  bool                   `json:"-"`
+	pendingShared bool                   `json:"-"`
+	// treesValid: rowids/indexes were forked from a state whose Rows these
+	// are, so folding Pending in is enough to make the runtime usable.
+	treesValid   bool                        `json:"-"`
+	lazyRecords  []pager.Record              `json:"-"`
+	lazyPath     string                      `json:"-"`
+	lazyPageSize int                         `json:"-"`
+	lazyOpts     pager.Options               `json:"-"`
+	lazyCount    int                         `json:"-"`
+	pendIdx      map[string]*pendingKeyIndex `json:"-"`
 }
 
 type persistedState struct {
@@ -104,8 +112,26 @@ type persistedState struct {
 	// plans and makes table lookup honor schema-qualified names.
 	compositeRead bool
 	// leafKeep holds filters pushed into join inputs for the SELECT being built.
-	leafKeep    map[*ast.SimpleTable]*leafFilter
+	leafKeep map[*ast.SimpleTable]*leafFilter
+	// leafCovered reports that computeLeafFilters turned the whole WHERE into
+	// per-table conditions.
+	leafCovered bool
 	leafColumns map[*ast.SimpleTable]map[string]uint8
+	// scanWhere/scanArgs ask the next single-table scan to drop rows that
+	// fail a side-effect-free WHERE before building their row context.
+	scanWhere ast.Expr
+	// mgr is the row-chunk spill manager of the owning database, if any.
+	mgr *chunkMgr
+	// aggPre answers aggregate calls from streamed accumulators (sql_stream_agg.go).
+	aggPre map[*ast.FuncCall]any
+	// litMemo caches evaluated literals during a streaming scan.
+	litMemo map[*ast.Literal]any
+	// scanSink, when set, receives each row of the next single-table scan
+	// (on a reused map) instead of the scan materialising row contexts.
+	scanSink    func(vals map[string]any) error
+	scanSinkRef *ast.SimpleTable
+	scanRef     *ast.SimpleTable
+	scanArgs    []any
 
 	// outerRows is the correlated-subquery scope stack: each entry is the
 	// outer query row visible inside a subquery. Never serialized.
@@ -119,6 +145,9 @@ type persistedState struct {
 	// nested SELECTs (derived tables, IN/EXISTS subqueries) can resolve their
 	// placeholders. Never serialized.
 	stmtArgs []any
+	// namedKey/namedArgs memoise the named-argument map of stmtArgs.
+	namedKey  []any
+	namedArgs map[string]any
 
 	// currentTables carries the FROM tables of the SELECT being evaluated
 	// so comparisons can apply column collation and affinity.
@@ -200,6 +229,7 @@ func (s persistedState) clone() persistedState {
 		NextTx:        s.NextTx,
 		Pragmas:       s.Pragmas,
 		compositeRead: s.compositeRead,
+		mgr:           s.mgr,
 	}
 	for name, tbl := range s.Catalog.Tables {
 		cp := *tbl
@@ -238,7 +268,7 @@ func (s persistedState) clone() persistedState {
 	}
 	for name, data := range s.Tables {
 		td := &tableData{
-			Rows: data.Rows[:len(data.Rows):len(data.Rows)],
+			Rows: data.Rows.Fork(),
 			// Staged rows are immutable after insertion. Cap the shared slice at
 			// its length so the next append allocates and cannot overwrite another
 			// transaction's pending rows.
@@ -258,70 +288,61 @@ func (s persistedState) clone() persistedState {
 				td.pendingRowID[rowid] = struct{}{}
 			}
 		}
-		td.rowids = data.rowids
-		td.indexes = data.indexes
-		td.baseRows = len(data.Rows)
+		td.baseRows = data.Rows.Len()
 		td.deferRuntime = true
-		td.rowsShared = true
+		if (!data.deferRuntime || data.treesValid) && data.rowids != nil && data.indexes != nil &&
+			len(data.lazyRecords) == 0 && data.lazyPath == "" {
+			// The runtime structures are persistent: fork them in O(1). The
+			// clone folds its pending rows into them on first use instead of
+			// rebuilding them from every row.
+			td.rowids = data.rowids.Fork()
+			td.rowidsDense, td.rowidBase = data.rowidsDense, data.rowidBase
+			td.indexes = make(map[string]*btree.Tree, len(data.indexes))
+			for name, tr := range data.indexes {
+				td.indexes[name] = tr.Fork()
+			}
+			td.treesValid = true
+		} else {
+			td.rowids = data.rowids
+			td.rowidsDense, td.rowidBase = data.rowidsDense, data.rowidBase
+			td.indexes = data.indexes
+		}
+		td.pendingShared = len(data.Pending) > 0
 		td.pendingLast = data.pendingLast
 		td.pendingAsc = data.pendingAsc
-		data.rowsShared = true
+		data.pendingShared = len(data.Pending) > 0
 		out.Tables[name] = td
 	}
 	return out
 }
 
+// copyRow makes row pos safe to modify in place: its chunk becomes private to
+// this state, and a chunk copy gives every row in it a private Pos and Values.
 func (t *tableData) copyRow(pos int) {
-	if t == nil || pos < 0 || pos >= len(t.Rows) {
+	if t == nil || pos < 0 || pos >= t.Rows.Len() {
 		return
 	}
-	if t.rowsShared {
-		rows := make([]rowVersion, len(t.Rows))
-		copy(rows, t.Rows)
-		t.Rows = rows
-		t.rowsShared = false
-	}
-	t.Rows[pos].Values = cloneValues(t.Rows[pos].Values)
-	t.Rows[pos].Pos = clonePositionedValues(t.Rows[pos].Pos)
+	t.Rows.Mut(pos)
 }
 
 func (t *tableData) copyRowForColumnUpdate(pos int, colIdx int, colName string, value any) {
-	if t == nil || pos < 0 || pos >= len(t.Rows) {
+	if t == nil || pos < 0 || pos >= t.Rows.Len() {
 		return
 	}
-	cloneRowValues := t.rowsShared
-	if t.rowsShared {
-		rows := make([]rowVersion, len(t.Rows))
-		copy(rows, t.Rows)
-		t.Rows = rows
-		t.rowsShared = false
-	}
-	row := &t.Rows[pos]
-	if cloneRowValues {
-		row.Pos = clonePositionedValues(row.Pos)
-	}
+	row := t.Rows.Mut(pos)
 	if colIdx >= 0 && colIdx < len(row.Pos) {
 		row.Pos[colIdx] = value
 	}
 	if row.Values != nil {
-		if cloneRowValues {
-			row.Values = cloneValues(row.Values)
-		}
 		row.Values[colName] = value
 	}
 }
 
 func (t *tableData) markRowDeleted(pos int, txid uint64) {
-	if t == nil || pos < 0 || pos >= len(t.Rows) {
+	if t == nil || pos < 0 || pos >= t.Rows.Len() {
 		return
 	}
-	if t.rowsShared {
-		rows := make([]rowVersion, len(t.Rows))
-		copy(rows, t.Rows)
-		t.Rows = rows
-		t.rowsShared = false
-	}
-	t.Rows[pos].Deleted = txid
+	t.Rows.Mut(pos).Deleted = txid
 }
 
 func (t *tableData) runtimeDeferred() bool {
@@ -456,9 +477,8 @@ func (s *persistedState) deferRuntime() {
 		}
 		data.rowids = nil
 		data.indexes = nil
-		data.baseRows = len(data.Rows)
+		data.baseRows = data.Rows.Len()
 		data.deferRuntime = true
-		data.rowsShared = false
 	}
 }
 
@@ -472,9 +492,31 @@ func (s *persistedState) hasDeferredRuntime() bool {
 }
 
 func (s *persistedState) ensureRuntime() {
-	if s.hasDeferredRuntime() {
-		s.rebuildRuntime()
+	if !s.hasDeferredRuntime() {
+		return
 	}
+	for _, data := range s.Tables {
+		if data != nil && data.deferRuntime && !data.canFoldPending() {
+			s.rebuildRuntime()
+			return
+		}
+	}
+	for name, data := range s.Tables {
+		if data == nil || !data.deferRuntime {
+			continue
+		}
+		if schema := s.Catalog.Tables[name]; schema != nil {
+			data.materializePending(schema)
+		}
+		data.deferRuntime = false
+		data.treesValid = false
+	}
+}
+
+// canFoldPending reports whether the runtime structures already describe Rows,
+// so staged rows can simply be added to them.
+func (t *tableData) canFoldPending() bool {
+	return t.treesValid && t.rowids != nil && t.indexes != nil && len(t.lazyRecords) == 0 && t.lazyPath == ""
 }
 
 func (s *persistedState) materializePending() {
@@ -528,10 +570,10 @@ func (t *tableData) stageRow(schema *catalog.Table, row rowVersion) int {
 		}
 		t.Pending = append(t.Pending, row)
 		t.trackPendingRowID(row.RowID)
-		return len(t.Rows) + len(t.Pending) - 1
+		return t.Rows.Len() + len(t.Pending) - 1
 	}
-	t.Rows = append(t.Rows, row)
-	pos := len(t.Rows) - 1
+	t.Rows.Append(row)
+	pos := t.Rows.Len() - 1
 	t.addRuntime(schema, pos)
 	return pos
 }
@@ -540,20 +582,30 @@ func (t *tableData) materializePending(schema *catalog.Table) {
 	if t == nil || len(t.Pending) == 0 {
 		return
 	}
-	if t.rowsShared {
-		rows := make([]rowVersion, len(t.Rows), len(t.Rows)+len(t.Pending))
-		copy(rows, t.Rows)
-		t.Rows = rows
-		t.rowsShared = false
+	start := t.Rows.Len()
+	if t.deferRuntime && t.canFoldPending() {
+		// The trees describe Rows already: keep them in step as rows arrive.
+		t.deferRuntime = false
+		defer func() { t.deferRuntime = true }()
 	}
-	start := len(t.Rows)
-	t.Rows = append(t.Rows, t.Pending...)
+	if t.pendingShared {
+		// Another state staged the same rows: give this one private copies.
+		for i := range t.Pending {
+			r := t.Pending[i]
+			r.Pos = clonePositionedValues(r.Pos)
+			r.Values = cloneValues(r.Values)
+			t.Rows.Append(r)
+		}
+		t.pendingShared = false
+	} else {
+		t.Rows.AppendSlice(t.Pending)
+	}
 	t.Pending = nil
 	t.pendIdx = nil
 	t.pendingRowID = nil
 	t.pendingLast = 0
 	t.pendingAsc = false
-	for i := start; i < len(t.Rows); i++ {
+	for i := start; i < t.Rows.Len(); i++ {
 		t.addRuntime(schema, i)
 	}
 }
@@ -604,9 +656,11 @@ func (t *tableData) pendingRowIDConflict(rowid int64) bool {
 
 func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 	t.materializeLazy(schema)
-	t.rowids = btree.New()
+	t.treesValid = false
+	t.rowids = t.newTree()
+	t.rowidsDense, t.rowidBase = denseRowIDs(&t.Rows)
 	t.indexes = make(map[string]*btree.Tree, len(schema.Indexes))
-	t.baseRows = len(t.Rows)
+	t.baseRows = t.Rows.Len()
 	t.deferRuntime = false
 	// rowsShared is intentionally preserved: Rows may still alias another
 	// state's slice (transaction snapshot), and copyRow relies on the flag
@@ -615,13 +669,15 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 	idxs := runtimeIndexes(schema)
 	for _, idx := range idxs {
 		if len(idx.Columns) > 0 {
-			t.indexes[idx.Name] = btree.New()
+			t.indexes[idx.Name] = t.newTree()
 		}
 	}
-	for i, row := range t.Rows {
-		t.Rows[i].ensurePositioned(schema)
-		row = t.Rows[i]
-		t.addRowIDPosition(row.RowID, i)
+	for i, row := range t.Rows.All() {
+		t.Rows.Ref(i).ensurePositioned(schema)
+		row = t.Rows.At(i)
+		if !t.rowidsDense {
+			t.addRowIDPosition(row.RowID, i)
+		}
 		if row.Deleted != 0 {
 			continue
 		}
@@ -636,6 +692,32 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 
 func (t *tableData) materializeLazy(schema *catalog.Table) error {
 	if t == nil || (len(t.lazyRecords) == 0 && t.lazyPath == "") {
+		return nil
+	}
+	if len(t.lazyRecords) == 0 && t.Rows.mgr != nil {
+		// Bounded memory: decode straight into the (spilling) row store.
+		pg, err := pager.OpenWithOptions(t.lazyPath, t.lazyPageSize, t.lazyOpts)
+		if err != nil {
+			return err
+		}
+		rows := rowStore{mgr: t.Rows.mgr}
+		err = pg.EachRecord(func(rec pager.Record) error {
+			row, derr := decodeRowVersionLazy(schema, rec.Values)
+			if derr != nil {
+				return derr
+			}
+			rows.Append(row)
+			return nil
+		})
+		closeErr := pg.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		t.Rows = rows
+		t.lazyPath, t.lazyPageSize, t.lazyCount = "", 0, 0
 		return nil
 	}
 	records := t.lazyRecords
@@ -653,13 +735,13 @@ func (t *tableData) materializeLazy(schema *catalog.Table) error {
 			return closeErr
 		}
 	}
-	rows := make([]rowVersion, 0, len(records))
+	rows := rowStore{mgr: t.Rows.mgr}
 	for _, rec := range records {
 		row, err := decodeRowVersionLazy(schema, rec.Values)
 		if err != nil {
 			return err
 		}
-		rows = append(rows, row)
+		rows.Append(row)
 	}
 	t.Rows = rows
 	t.lazyRecords = nil
@@ -715,10 +797,10 @@ func (t *tableData) addRuntime(schema *catalog.Table, pos int) {
 		t.rebuildRuntime(schema)
 		return
 	}
-	if pos < 0 || pos >= len(t.Rows) {
+	if pos < 0 || pos >= t.Rows.Len() {
 		return
 	}
-	row := t.Rows[pos]
+	row := t.Rows.At(pos)
 	t.addRowIDPosition(row.RowID, pos)
 	if row.Deleted != 0 {
 		return
@@ -831,15 +913,100 @@ func runtimeIndexes(t *catalog.Table) []catalog.Index {
 	return append(append(make([]catalog.Index, 0, len(t.Indexes)+len(extra)), t.Indexes...), extra...)
 }
 
+// denseRowIDs reports whether rows hold consecutive rowids in position order,
+// and the first rowid. An empty table is dense (the base is set by its first row).
+func denseRowIDs(rows *rowStore) (bool, int64) {
+	if rows.Len() == 0 {
+		return true, 0
+	}
+	base := rows.Ref(0).RowID
+	for i, r := range rows.All() {
+		if r.RowID != base+int64(i) {
+			return false, 0
+		}
+	}
+	return true, base
+}
+
+// newTree makes an empty index tree whose leaves spill with the table's rows.
+func (t *tableData) newTree() *btree.Tree {
+	tr := btree.New()
+	if t.Rows.mgr != nil {
+		tr.SetSpiller(t.Rows.mgr)
+	}
+	return tr
+}
+
+// sealTrees makes the table's index trees immutable so their leaves can spill.
+func (t *tableData) sealTrees() {
+	if t.rowids != nil {
+		t.rowids.Seal()
+	}
+	for _, tr := range t.indexes {
+		tr.Seal()
+	}
+}
+
 func (t *tableData) addRowIDPosition(rowid int64, pos int) {
 	if t.rowids == nil {
-		t.rowids = btree.New()
+		t.rowids = t.newTree()
+		t.rowidsDense = false
+	}
+	if t.rowidsDense {
+		if pos == 0 {
+			t.rowidBase = rowid
+			return
+		}
+		if rowid == t.rowidBase+int64(pos) {
+			return
+		}
+		t.undenseRowIDs(pos)
 	}
 	t.rowids.PutInt64(rowid, pos)
 }
 
+// undenseRowIDs switches to the tree for the first n rows (the tree may be
+// shared with another state, so it is replaced, never written).
+func (t *tableData) undenseRowIDs(n int) {
+	tr := t.newTree()
+	if n > t.Rows.Len() {
+		n = t.Rows.Len()
+	}
+	for i := 0; i < n; i++ {
+		tr.PutInt64(t.Rows.Ref(i).RowID, i)
+	}
+	t.rowids = tr
+	t.rowidsDense = false
+}
+
+// appendDenseRowIDs records n appended rows (positions start..start+n-1) when
+// they continue the dense run; it reports false when the tree is needed.
+func (t *tableData) appendDenseRowIDs(start, n int, rowID func(i int) int64) bool {
+	if !t.rowidsDense || t.rowids == nil || n == 0 {
+		return false
+	}
+	base := t.rowidBase
+	if start == 0 {
+		base = rowID(0)
+	}
+	for i := 0; i < n; i++ {
+		if rowID(i) != base+int64(start+i) {
+			return false
+		}
+	}
+	t.rowidBase = base
+	return true
+}
+
 func (t *tableData) lookupRowID(rowid int64) (int, bool) {
 	if t == nil || t.rowids == nil {
+		return 0, false
+	}
+	if t.rowidsDense {
+		p := rowid - t.rowidBase
+		if p >= 0 && p < int64(t.Rows.Len()) && t.Rows.Ref(int(p)).RowID == rowid {
+			return int(p), true
+		}
 		return 0, false
 	}
 	var (
@@ -851,12 +1018,46 @@ func (t *tableData) lookupRowID(rowid int64) (int, bool) {
 	}) {
 		return 0, false
 	}
+	if ok && pos >= 0 && pos < t.Rows.Len() && t.Rows.Ref(pos).RowID != rowid {
+		return 0, false // stale: that row has since moved to another key
+	}
 	return pos, ok
+}
+
+// denseRange returns the positions [lo, hi) holding rowids in [start, end).
+func (t *tableData) denseRange(start, end *int64) (lo, hi int) {
+	n := int64(t.Rows.Len())
+	l, h := int64(0), n
+	if start != nil && *start > t.rowidBase {
+		l = *start - t.rowidBase
+	}
+	if end != nil {
+		if *end <= t.rowidBase {
+			h = 0
+		} else if e := *end - t.rowidBase; e < n {
+			h = e
+		}
+	}
+	if l > n {
+		l = n
+	}
+	if h < l {
+		h = l
+	}
+	return int(l), int(h)
 }
 
 func (t *tableData) rangeRowIDs(start *int64, end *int64) []int {
 	if t == nil || t.rowids == nil {
 		return nil
+	}
+	if t.rowidsDense {
+		lo, hi := t.denseRange(start, end)
+		out := make([]int, 0, hi-lo)
+		for p := lo; p < hi; p++ {
+			out = append(out, p)
+		}
+		return out
 	}
 	var startKey, endKey []byte
 	if start != nil {
@@ -879,6 +1080,15 @@ func (t *tableData) eachRangeRowID(start *int64, end *int64, fn func(int) bool) 
 	if t == nil || t.rowids == nil {
 		return false
 	}
+	if t.rowidsDense {
+		lo, hi := t.denseRange(start, end)
+		for p := lo; p < hi; p++ {
+			if !fn(p) {
+				break
+			}
+		}
+		return true
+	}
 	var startKey, endKey []byte
 	if start != nil {
 		startKey = encodeInt64Key(*start)
@@ -897,15 +1107,15 @@ func (t *tableData) eachRangeRowID(start *int64, end *int64, fn func(int) bool) 
 }
 
 func (t *tableData) addIndexPosition(schema *catalog.Table, idx catalog.Index, pos int) {
-	if pos < 0 || pos >= len(t.Rows) {
+	if pos < 0 || pos >= t.Rows.Len() {
 		return
 	}
 	tr := t.indexes[idx.Name]
 	if tr == nil {
-		tr = btree.New()
+		tr = t.newTree()
 		t.indexes[idx.Name] = tr
 	}
-	key := []byte(indexRuntimeKeyRow(idx, schema, t.Rows[pos]))
+	key := []byte(indexRuntimeKeyRow(idx, schema, t.Rows.At(pos)))
 	var prefix [8]byte
 	var suffix [8]byte
 	found := false
@@ -1011,35 +1221,95 @@ func indexRuntimeKeyFrom(idx catalog.Index, value func(string) any) string {
 	if len(idx.Columns) == 1 {
 		return runtimeValueKey(value(idx.Columns[0]))
 	}
-	key := make([]any, 0, len(idx.Columns))
+	// Each column's key is length-prefixed, so a probe on the leading column
+	// alone is a prefix scan of the tree.
+	var small [64]byte
+	key := small[:0]
 	for _, col := range idx.Columns {
-		key = append(key, value(col))
+		start := len(key)
+		key = append(key, 0, 0, 0, 0)
+		key = appendRuntimeKey(key, value(col))
+		n := uint32(len(key) - start - 4)
+		key[start], key[start+1], key[start+2], key[start+3] = byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
 	}
-	return fmt.Sprintf("%#v", key)
+	return string(key)
+}
+
+// compositeKeyPart appends one column's key, preceded by its 4-byte length.
+func compositeKeyPart(buf []byte, part string) []byte {
+	n := uint32(len(part))
+	buf = append(buf, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+	return append(buf, part...)
+}
+
+// prefixEnd is the smallest key greater than every key that starts with p
+// (nil when there is none).
+func prefixEnd(p []byte) []byte {
+	e := append([]byte(nil), p...)
+	for i := len(e) - 1; i >= 0; i-- {
+		e[i]++
+		if e[i] != 0 {
+			return e[:i+1]
+		}
+	}
+	return nil
+}
+
+// eachIndexPrefix calls fn for every position under keys that start with prefix.
+func (t *tableData) eachIndexPrefix(indexName string, prefix []byte, fn func(int) bool) {
+	if t == nil || t.indexes == nil || t.indexes[indexName] == nil {
+		return
+	}
+	stop := false
+	t.indexes[indexName].ViewScan(prefix, prefixEnd(prefix), func(_, raw []byte) bool {
+		eachEncodedIndexPosition(raw, func(pos int) bool {
+			if !fn(pos) {
+				stop = true
+				return false
+			}
+			return true
+		})
+		return !stop
+	})
 }
 
 func runtimeValueKey(v any) string {
+	var small [24]byte
+	return string(appendRuntimeKey(small[:0], v))
+}
+
+// appendRuntimeKey appends runtimeValueKey(v) to dst without building the
+// intermediate strings.
+func appendRuntimeKey(dst []byte, v any) []byte {
 	switch x := v.(type) {
 	case nil:
-		return "n:"
+		return append(dst, "n:"...)
 	case int:
-		return "i:" + string(encodeInt64Key(int64(x)))
+		return appendIntKey(dst, int64(x))
 	case int64:
-		return "i:" + string(encodeInt64Key(x))
+		return appendIntKey(dst, x)
 	case float64:
-		return "f:" + strconv.FormatFloat(x, 'g', -1, 64)
+		dst = append(dst, "f:"...)
+		return strconv.AppendFloat(dst, x, 'g', -1, 64)
 	case string:
-		return "s:" + x
+		dst = append(dst, "s:"...)
+		return append(dst, x...)
 	case bool:
 		if x {
-			return "b:1"
+			return append(dst, "b:1"...)
 		}
-		return "b:0"
+		return append(dst, "b:0"...)
 	case []byte:
-		return "x:" + string(x)
+		dst = append(dst, "x:"...)
+		return append(dst, x...)
 	default:
-		return fmt.Sprintf("%#v", v)
+		return append(dst, fmt.Sprintf("%#v", v)...)
 	}
+}
+
+func appendIntKey(dst []byte, v int64) []byte {
+	u := uint64(v) ^ (uint64(1) << 63)
+	return append(dst, 'i', ':', byte(u>>56), byte(u>>48), byte(u>>40), byte(u>>32), byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
 }
 
 func encodeIndexPositions(positions []int) []byte {
@@ -1100,4 +1370,12 @@ func eachEncodedIndexPosition(data []byte, fn func(int) bool) {
 			return
 		}
 	}
+}
+
+// pendingRowIDConflictErr returns err when a staged row already has rowid id.
+func (t *tableData) pendingRowIDConflictErr(err error, id int64) error {
+	if t.pendingRowIDConflict(id) {
+		return err
+	}
+	return nil
 }

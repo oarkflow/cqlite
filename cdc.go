@@ -390,7 +390,7 @@ func (d *DB) emitSimpleChanges(txid uint64, table string, rollback *simpleDirect
 	}
 	// After-images from current state (Rows + Pending, last wins).
 	afterRows := make(map[int64]rowVersion, len(changedIDs))
-	for _, row := range data.Rows {
+	for _, row := range data.Rows.All() {
 		if changedIDs[row.RowID] {
 			afterRows[row.RowID] = row
 		}

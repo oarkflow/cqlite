@@ -24,10 +24,10 @@ func violations(s *persistedState, t *catalog.Table, data *tableData, incoming m
 		data.rebuildRuntime(t)
 	}
 	live := func(pos int) (rowVersion, bool) {
-		if pos < 0 || pos >= len(data.Rows) || data.Rows[pos].Deleted != 0 {
+		if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
 			return rowVersion{}, false
 		}
-		return data.Rows[pos], true
+		return data.Rows.At(pos), true
 	}
 	lowest := func(positions []int, ok func(rowVersion) bool) (int, bool) {
 		sort.Ints(positions)
@@ -68,7 +68,7 @@ func violations(s *persistedState, t *catalog.Table, data *tableData, incoming m
 				return true
 			})
 		} else {
-			for i := range data.Rows {
+			for i := range data.Rows.Len() {
 				positions = append(positions, i)
 			}
 		}

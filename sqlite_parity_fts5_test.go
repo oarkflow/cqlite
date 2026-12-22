@@ -123,7 +123,7 @@ func TestFTS5OptimizeCompactsShadowVersions(t *testing.T) {
 	obsolete := 0
 	for _, name := range vt.Shadows {
 		data := d.state.Tables[name]
-		for _, row := range data.Rows {
+		for _, row := range data.Rows.All() {
 			if row.Deleted != 0 {
 				obsolete++
 			}
@@ -143,7 +143,7 @@ func TestFTS5OptimizeCompactsShadowVersions(t *testing.T) {
 			d.mu.RUnlock()
 			t.Fatalf("%s retains %d pending shadow rows after optimize", name, len(data.Pending))
 		}
-		for _, row := range data.Rows {
+		for _, row := range data.Rows.All() {
 			if row.Deleted != 0 {
 				d.mu.RUnlock()
 				t.Fatalf("%s retains tombstoned row %d after optimize", name, row.RowID)

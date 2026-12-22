@@ -712,15 +712,15 @@ func liveRows(data *tableData) []rowVersion {
 	if data == nil {
 		return nil
 	}
-	byID := make(map[int64]rowVersion, len(data.Rows))
-	order := make([]int64, 0, len(data.Rows))
+	byID := make(map[int64]rowVersion, data.Rows.Len())
+	order := make([]int64, 0, data.Rows.Len())
 	add := func(row rowVersion) {
 		if _, exists := byID[row.RowID]; !exists {
 			order = append(order, row.RowID)
 		}
 		byID[row.RowID] = row
 	}
-	for _, row := range data.Rows {
+	for _, row := range data.Rows.All() {
 		add(row)
 	}
 	for _, row := range data.Pending {

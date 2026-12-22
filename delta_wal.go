@@ -110,17 +110,13 @@ func encodeDeltaWALChanges(before, after *persistedState) ([]byte, map[string]ma
 		}
 		if len(afterData.lazyRecords) > 0 || afterData.lazyPath != "" {
 			// Untouched lazy table: no row changes by construction.
-			if beforeData != nil && beforeData.lazyPath == afterData.lazyPath && len(beforeData.Rows) == len(afterData.Rows) {
+			if beforeData != nil && beforeData.lazyPath == afterData.lazyPath && beforeData.Rows.Len() == afterData.Rows.Len() {
 				continue
 			}
 			_ = afterData.materializeLazy(schema)
 		}
-		var beforeRows []rowVersion
-		if beforeData != nil {
-			beforeRows = beforeData.Rows
-		}
 		td := tableDelta{name: name}
-		td.upserts, td.deletes = diffRows(beforeRows, afterData.Rows)
+		td.upserts, td.deletes = diffRowStores(storeOf(beforeData), &afterData.Rows)
 		if len(td.upserts) > 0 || len(td.deletes) > 0 {
 			sort.Slice(td.deletes, func(i, j int) bool { return td.deletes[i] < td.deletes[j] })
 			deltas = append(deltas, td)
@@ -210,14 +206,99 @@ func scalarValuesEqual(a, b any) bool {
 	}
 }
 
-// diffRows returns upserted rows and deleted rowids between two row
-// slices. The common append/update-in-place shape is handled index-wise
-// without building hash maps over the whole table.
-func diffRows(before, after []rowVersion) (upserts []rowVersion, deletes []int64) {
-	if len(after) >= len(before) {
+// diffRowStores is diffRows over two row stores. Chunks the stores still share
+// are untouched by construction, so only chunks that were copied (or appended)
+// are compared: the cost follows the changes, not the table.
+func diffRowStores(before, after *rowStore) (upserts []rowVersion, deletes []int64) {
+	if after.n >= before.n {
+		aligned := true
+	chunks:
+		for ci := 0; ci<<rowChunkShift < before.n; ci++ {
+			cb, ca := before.chunks[ci], after.chunks[ci]
+			if cb == ca {
+				continue
+			}
+			lim := before.n - ci<<rowChunkShift
+			if lim > rowChunkSize {
+				lim = rowChunkSize
+			}
+			cbRows, caRows := cb.get(), ca.get()
+			for j := 0; j < lim; j++ {
+				b, a := &cbRows[j], &caRows[j]
+				if b.RowID != a.RowID {
+					aligned = false
+					break chunks
+				}
+				if b.Deleted == a.Deleted && b.Created == a.Created &&
+					len(b.Pos) == len(a.Pos) && (len(b.Pos) == 0 || &b.Pos[0] == &a.Pos[0]) {
+					continue
+				}
+				if !rowsEqual(*b, *a) {
+					upserts = append(upserts, *a)
+				}
+			}
+		}
+		if aligned {
+			for i := before.n; i < after.n; i++ {
+				upserts = append(upserts, *after.Ref(i))
+			}
+			return upserts, nil
+		}
+	}
+	return diffRowSeqs(rowSeq{st: before}, rowSeq{st: after})
+}
+
+// diffTableData diffs two tables' rows (staged rows included).
+func diffTableData(before, after *tableData) ([]rowVersion, []int64) {
+	var empty rowStore
+	b, a := &empty, &empty
+	if before != nil {
+		b = &before.Rows
+	}
+	if after != nil {
+		a = &after.Rows
+	}
+	if (before == nil || len(before.Pending) == 0) && (after == nil || len(after.Pending) == 0) {
+		return diffRowStores(b, a)
+	}
+	var bs, as rowSeq
+	bs.st, as.st = b, a
+	if before != nil {
+		bs.pend = before.Pending
+	}
+	if after != nil {
+		as.pend = after.Pending
+	}
+	return diffRowSeqs(bs, as)
+}
+
+// rowSeq is a table's rows as one sequence: the row store followed by its
+// staged inserts. It lets the diff read rows in place instead of copying the
+// whole table into a slice.
+type rowSeq struct {
+	st   *rowStore
+	pend []rowVersion
+}
+
+func (q rowSeq) Len() int { return q.st.n + len(q.pend) }
+
+func (q rowSeq) At(i int) rowVersion {
+	if i < q.st.n {
+		return q.st.At(i)
+	}
+	return q.pend[i-q.st.n]
+}
+
+// diffRowSeqs returns upserted rows and deleted rowids between two row
+// sequences. The common append/update-in-place shape is handled index-wise
+// without building a hash map over the whole table; otherwise the map holds
+// positions (8 bytes a row), not copies of the rows.
+func diffRowSeqs(before, after rowSeq) (upserts []rowVersion, deletes []int64) {
+	nb, na := before.Len(), after.Len()
+	if na >= nb {
 		prefixAligned := true
-		for i := range before {
-			b, a := &before[i], &after[i]
+		for i := 0; i < nb; i++ {
+			b, a := before.At(i), after.At(i)
 			if b.RowID != a.RowID {
 				prefixAligned = false
 				break
@@ -228,28 +309,31 @@ func diffRows(before, after []rowVersion) (upserts []rowVersion, deletes []int64
 				(len(b.Pos) == 0 || &b.Pos[0] == &a.Pos[0]) {
 				continue
 			}
-			if !rowsEqual(*b, *a) {
-				upserts = append(upserts, *a)
+			if !rowsEqual(b, a) {
+				upserts = append(upserts, a)
 			}
 		}
 		if prefixAligned {
-			upserts = append(upserts, after[len(before):]...)
+			for i := nb; i < na; i++ {
+				upserts = append(upserts, after.At(i))
+			}
 			return upserts, nil
 		}
 		upserts = nil
 	}
-	beforeRows := make(map[int64]rowVersion, len(before))
-	for _, r := range before {
-		beforeRows[r.RowID] = r
+	beforePos := make(map[int64]int, nb)
+	for i := 0; i < nb; i++ {
+		beforePos[before.At(i).RowID] = i
 	}
-	seen := make(map[int64]bool, len(after))
-	for _, r := range after {
+	seen := make(map[int64]bool, na)
+	for i := 0; i < na; i++ {
+		r := after.At(i)
 		seen[r.RowID] = true
-		if old, ok := beforeRows[r.RowID]; !ok || !rowsEqual(old, r) {
+		if pos, ok := beforePos[r.RowID]; !ok || !rowsEqual(before.At(pos), r) {
 			upserts = append(upserts, r)
 		}
 	}
-	for id := range beforeRows {
+	for id := range beforePos {
 		if !seen[id] {
 			deletes = append(deletes, id)
 		}
@@ -355,8 +439,8 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 		if err != nil {
 			return err
 		}
-		posByRowID := make(map[int64]int, len(data.Rows))
-		for i, r := range data.Rows {
+		posByRowID := make(map[int64]int, data.Rows.Len())
+		for i, r := range data.Rows.All() {
 			posByRowID[r.RowID] = i
 		}
 		for i := uint64(0); i < upserts; i++ {
@@ -374,10 +458,10 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 			}
 			row.RowID = rowID
 			if pos, ok := posByRowID[rowID]; ok {
-				data.Rows[pos] = row
+				data.Rows.Set(pos, row)
 			} else {
-				posByRowID[rowID] = len(data.Rows)
-				data.Rows = append(data.Rows, row)
+				posByRowID[rowID] = data.Rows.Len()
+				data.Rows.Append(row)
 			}
 			if rowID >= schema.NextRowID {
 				schema.NextRowID = rowID + 1
@@ -396,13 +480,13 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 				}
 				remove[id] = true
 			}
-			kept := data.Rows[:0]
-			for _, r := range data.Rows {
+			kept := make([]rowVersion, 0, data.Rows.Len())
+			for _, r := range data.Rows.All() {
 				if !remove[r.RowID] {
 					kept = append(kept, r)
 				}
 			}
-			data.Rows = kept
+			data.Rows = newRowStore(kept)
 		}
 	}
 	dropped, err := next()
@@ -426,4 +510,12 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 // snapshot cannot be mutated through the live state.
 func deepCloneState(s persistedState) persistedState {
 	return s.clone()
+}
+
+// rowsOf returns a table's row store, or an empty one for nil.
+func storeOf(td *tableData) *rowStore {
+	if td == nil {
+		return &rowStore{}
+	}
+	return &td.Rows
 }

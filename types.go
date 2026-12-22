@@ -71,6 +71,11 @@ type Options struct {
 	Passphrase string
 	// Compression selects payload compression for WAL/pager records.
 	Compression Compression
+	// MemoryLimit bounds the bytes of table rows held in memory (an estimate).
+	// Beyond it, row chunks that cannot change are written to a spill file next
+	// to the database and read back on demand, so a table can be larger than
+	// RAM. Zero keeps every row in memory. Indexes are not bounded by it.
+	MemoryLimit int64
 	// Resource limits. Zero means the documented default.
 	MaxSQLBytes   int           // default 1 MiB
 	MaxParams     int           // default 32766
@@ -132,6 +137,11 @@ type Stats struct {
 	OpenedAt     time.Time
 	// CheckpointedTx is the newest transaction included in the checkpoint.
 	CheckpointedTx uint64
+	// ResidentRowBytes and SpillBytes describe row-chunk spilling when
+	// Options.MemoryLimit is set: the estimated bytes of rows in memory and
+	// the size of the spill file.
+	ResidentRowBytes int64
+	SpillBytes       int64
 	// WALBytes is the current write-ahead log size.
 	WALBytes int64
 	// PageSize and CachePages describe the pager configuration in effect.

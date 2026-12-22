@@ -135,11 +135,15 @@ type groupInfo struct {
 
 func liveVRows(d *tableData) []*rowVersion {
 	var out []*rowVersion
-	for _, rows := range []([]rowVersion){d.Rows, d.Pending} {
-		for i := range rows {
-			if rows[i].Deleted == 0 {
-				out = append(out, &rows[i])
-			}
+	for _, row := range d.Rows.All() {
+		if row.Deleted == 0 {
+			r := row
+			out = append(out, &r)
+		}
+	}
+	for i := range d.Pending {
+		if d.Pending[i].Deleted == 0 {
+			out = append(out, &d.Pending[i])
 		}
 	}
 	return out
@@ -279,10 +283,10 @@ func (c *columnarInstance) seal() error {
 	c.gdata.stageRow(c.gtbl, newRowVersion(c.gtbl, gid, map[string]any{
 		"gid": gid, "first_id": live[0].RowID, "n_rows": int64(len(rows)), "data": blob,
 	}, c.s.NextTx))
-	for i := range c.tdata.Rows {
-		if c.tdata.Rows[i].Deleted == 0 {
+	for i := range c.tdata.Rows.Len() {
+		if c.tdata.Rows.Ref(i).Deleted == 0 {
 			c.tdata.copyRow(i)
-			c.tdata.Rows[i].Deleted = c.s.NextTx
+			c.tdata.Rows.Mut(i).Deleted = c.s.NextTx
 		}
 	}
 	for i := range c.tdata.Pending {

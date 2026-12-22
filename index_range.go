@@ -348,3 +348,28 @@ func (t *tableData) eachEqual(tbl *catalog.Table, col, indexName string, val any
 		}
 	}
 }
+
+// eachEqualLeading is eachEqual for a composite index whose first column is
+// col: every tuple starting with val.
+func (t *tableData) eachEqualLeading(tbl *catalog.Table, col, indexName string, val any, fn func(int) bool) {
+	c, _, found := tbl.Column(col)
+	keep := true
+	for _, k := range equalityKeys(c, found, val) {
+		t.eachIndexPrefix(indexName, compositeKeyPart(nil, k), func(pos int) bool {
+			keep = fn(pos)
+			return keep
+		})
+		if !keep {
+			return
+		}
+	}
+}
+
+func (t *tableData) lookupEqualLeading(tbl *catalog.Table, col, indexName string, val any) []int {
+	out := []int{}
+	t.eachEqualLeading(tbl, col, indexName, val, func(pos int) bool {
+		out = append(out, pos)
+		return true
+	})
+	return out
+}

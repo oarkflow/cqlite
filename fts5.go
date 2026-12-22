@@ -385,8 +385,8 @@ func (f *fts5Instance) Row(rowid int64) ([]any, bool) {
 		if rowidName == "" {
 			rowidName = "rowid"
 		}
-		for i := range data.Rows {
-			row := &data.Rows[i]
+		for i := range data.Rows.Len() {
+			row := data.Rows.Ref(i)
 			if row.Deleted != 0 {
 				continue
 			}
@@ -420,10 +420,10 @@ func (f *fts5Instance) Row(rowid int64) ([]any, bool) {
 		return nil, false
 	}
 	pos, ok := data.lookupRowID(rowid)
-	if !ok || pos < 0 || pos >= len(data.Rows) || data.Rows[pos].Deleted != 0 {
+	if !ok || pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
 		return nil, false
 	}
-	row := data.Rows[pos]
+	row := data.Rows.At(pos)
 	row.ensureValues(tbl)
 	out := make([]any, len(f.vt.Columns))
 	for i := range f.vt.Columns {
@@ -439,9 +439,9 @@ func (f *fts5Instance) RowIDs() []int64 {
 			return nil
 		}
 		var out []int64
-		for i := range data.Rows {
-			if data.Rows[i].Deleted == 0 {
-				out = append(out, data.Rows[i].RowID)
+		for i := range data.Rows.Len() {
+			if data.Rows.Ref(i).Deleted == 0 {
+				out = append(out, data.Rows.Ref(i).RowID)
 			}
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
@@ -457,8 +457,8 @@ func (f *fts5Instance) RowIDs() []int64 {
 			rowidName = "rowid"
 		}
 		var out []int64
-		for i := range data.Rows {
-			row := &data.Rows[i]
+		for i := range data.Rows.Len() {
+			row := data.Rows.Ref(i)
 			if row.Deleted != 0 {
 				continue
 			}
@@ -479,8 +479,8 @@ func (f *fts5Instance) RowIDs() []int64 {
 	}
 	tbl := f.shadowSchema(f.contentTable())
 	var out []int64
-	for i := range data.Rows {
-		row := &data.Rows[i]
+	for i := range data.Rows.Len() {
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
@@ -496,8 +496,8 @@ func (f *fts5Instance) hasDoc(rowid int64) bool {
 	if data == nil {
 		return false
 	}
-	for i := range data.Rows {
-		row := &data.Rows[i]
+	for i := range data.Rows.Len() {
+		row := data.Rows.Ref(i)
 		if row.RowID == rowid && row.Deleted == 0 {
 			return true
 		}
@@ -518,14 +518,13 @@ func (f *fts5Instance) optimize() error {
 			continue
 		}
 		data.materializePending(table)
-		live := make([]rowVersion, 0, len(data.Rows))
-		for _, row := range data.Rows {
+		live := make([]rowVersion, 0, data.Rows.Len())
+		for _, row := range data.Rows.All() {
 			if row.Deleted == 0 {
 				live = append(live, row)
 			}
 		}
-		data.Rows = live
-		data.rowsShared = false
+		data.Rows = newRowStore(live)
 		data.baseRows = len(live)
 		data.rebuildRuntime(table)
 	}
@@ -662,14 +661,14 @@ func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
 			positions = data.lookupIndexPositions(termIndex.Name, runtimeIndexLookupKey(*termIndex, termValue))
 		}
 		for _, pos := range positions {
-			if pos < 0 || pos >= len(data.Rows) {
+			if pos < 0 || pos >= data.Rows.Len() {
 				continue
 			}
 			if _, seen := seenRows[pos]; seen {
 				continue
 			}
 			seenRows[pos] = struct{}{}
-			row := &data.Rows[pos]
+			row := data.Rows.Ref(pos)
 			if row.Deleted != 0 {
 				continue
 			}
@@ -690,8 +689,8 @@ func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
 
 func (f *fts5Instance) loadAllPostings(data *tableData, tbl *catalog.Table) ftsPostings {
 	out := ftsPostings{}
-	for i := range data.Rows {
-		row := &data.Rows[i]
+	for i := range data.Rows.Len() {
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
@@ -791,17 +790,17 @@ func (f *fts5Instance) shadowDeleteWhere(table string, rowid int64) error {
 		return nil
 	}
 	if data.rowids != nil {
-		if pos, ok := data.lookupRowID(rowid); ok && pos >= 0 && pos < len(data.Rows) {
-			if data.Rows[pos].Deleted == 0 {
+		if pos, ok := data.lookupRowID(rowid); ok && pos >= 0 && pos < data.Rows.Len() {
+			if data.Rows.Ref(pos).Deleted == 0 {
 				data.copyRow(pos)
-				data.Rows[pos].Deleted = f.s.NextTx
+				data.Rows.Mut(pos).Deleted = f.s.NextTx
 			}
 		}
 	} else {
-		for i := range data.Rows {
-			if data.Rows[i].RowID == rowid && data.Rows[i].Deleted == 0 {
+		for i := range data.Rows.Len() {
+			if data.Rows.Ref(i).RowID == rowid && data.Rows.Ref(i).Deleted == 0 {
 				data.copyRow(i)
-				data.Rows[i].Deleted = f.s.NextTx
+				data.Rows.Mut(i).Deleted = f.s.NextTx
 			}
 		}
 	}
@@ -827,11 +826,11 @@ func (f *fts5Instance) shadowDeleteTerms(docid int64) error {
 		if data.indexes != nil && data.indexes[idx.Name] != nil {
 			positions := data.lookupIndexPositions(idx.Name, runtimeIndexLookupKey(idx, docid))
 			for _, pos := range positions {
-				if pos < 0 || pos >= len(data.Rows) || data.Rows[pos].Deleted != 0 {
+				if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
 					continue
 				}
 				data.copyRow(pos)
-				data.Rows[pos].Deleted = f.s.NextTx
+				data.Rows.Mut(pos).Deleted = f.s.NextTx
 			}
 			for i := range data.Pending {
 				if data.Pending[i].Deleted != 0 {
@@ -846,8 +845,8 @@ func (f *fts5Instance) shadowDeleteTerms(docid int64) error {
 			return nil
 		}
 	}
-	for i := range data.Rows {
-		row := &data.Rows[i]
+	for i := range data.Rows.Len() {
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
@@ -855,7 +854,7 @@ func (f *fts5Instance) shadowDeleteTerms(docid int64) error {
 		id, _ := asInt(row.Values["docid"])
 		if id == docid {
 			data.copyRow(i)
-			data.Rows[i].Deleted = f.s.NextTx
+			data.Rows.Mut(i).Deleted = f.s.NextTx
 		}
 	}
 	return nil
@@ -1120,14 +1119,14 @@ func (f *fts5Instance) bm25For(node ftsNode, docid int64, postings ftsPostings, 
 // averageDocLength is the mean token count per document across all columns.
 func (f *fts5Instance) averageDocLength() float64 {
 	data := f.s.Tables[catalog.Normalize(f.docsizeTable())]
-	if data == nil || len(data.Rows) == 0 {
+	if data == nil || data.Rows.Len() == 0 {
 		return 1
 	}
 	tbl := f.shadowSchema(f.docsizeTable())
 	total := 0.0
 	n := 0
-	for i := range data.Rows {
-		row := &data.Rows[i]
+	for i := range data.Rows.Len() {
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
@@ -1151,8 +1150,8 @@ func (f *fts5Instance) docLength(docid int64) int {
 		return 0
 	}
 	tbl := f.shadowSchema(f.docsizeTable())
-	for i := range data.Rows {
-		row := &data.Rows[i]
+	for i := range data.Rows.Len() {
+		row := data.Rows.Ref(i)
 		if row.Deleted != 0 || row.RowID != docid {
 			continue
 		}

@@ -121,10 +121,10 @@ func (r *rtreeInstance) Delete(rowid int64) error {
 	if data == nil {
 		return nil
 	}
-	for i := range data.Rows {
-		if data.Rows[i].RowID == rowid && data.Rows[i].Deleted == 0 {
+	for i := range data.Rows.Len() {
+		if data.Rows.Ref(i).RowID == rowid && data.Rows.Ref(i).Deleted == 0 {
 			data.copyRow(i)
-			data.Rows[i].Deleted = r.s.NextTx
+			data.Rows.Mut(i).Deleted = r.s.NextTx
 		}
 	}
 	for i := range data.Pending {
@@ -145,20 +145,27 @@ func (r *rtreeInstance) Row(rowid int64) ([]any, bool) {
 	if tbl == nil || data == nil {
 		return nil, false
 	}
-	for _, rows := range [][]rowVersion{data.Rows, data.Pending} {
-		for i := range rows {
-			row := &rows[i]
-			if row.RowID != rowid || row.Deleted != 0 {
-				continue
+	found := func(row *rowVersion) ([]any, bool) {
+		if row.RowID != rowid || row.Deleted != 0 {
+			return nil, false
+		}
+		row.ensureValues(tbl)
+		out := make([]any, len(r.vt.Columns))
+		for i := range out {
+			if i < len(tbl.Columns) {
+				out[i] = row.Values[tbl.Columns[i].Name]
 			}
-			row.ensureValues(tbl)
-			out := make([]any, len(r.vt.Columns))
-			for i := range out {
-				if i < len(tbl.Columns) {
-					out[i] = row.Values[tbl.Columns[i].Name]
-				}
-			}
-			out[0] = rowid
+		}
+		out[0] = rowid
+		return out, true
+	}
+	for _, row := range data.Rows.All() {
+		if out, ok := found(&row); ok {
+			return out, true
+		}
+	}
+	for i := range data.Pending {
+		if out, ok := found(&data.Pending[i]); ok {
 			return out, true
 		}
 	}
@@ -172,13 +179,17 @@ func (r *rtreeInstance) RowIDs() []int64 {
 	}
 	seen := map[int64]bool{}
 	var ids []int64
-	for _, rows := range [][]rowVersion{data.Rows, data.Pending} {
-		for i := range rows {
-			if rows[i].Deleted == 0 && !seen[rows[i].RowID] {
-				seen[rows[i].RowID] = true
-				ids = append(ids, rows[i].RowID)
-			}
+	add := func(row *rowVersion) {
+		if row.Deleted == 0 && !seen[row.RowID] {
+			seen[row.RowID] = true
+			ids = append(ids, row.RowID)
 		}
+	}
+	for _, row := range data.Rows.All() {
+		add(&row)
+	}
+	for i := range data.Pending {
+		add(&data.Pending[i])
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids

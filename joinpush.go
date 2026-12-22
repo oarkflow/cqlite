@@ -82,6 +82,7 @@ func collectLeaves(refs []ast.TableRef, out *[]joinLeaf, s *persistedState, opaq
 // computeLeafFilters installs per-table filters derived from where.
 func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, args []any) {
 	s.leafKeep = nil
+	s.leafCovered = where == nil
 	if where == nil || len(s.outerRows) > 0 {
 		return
 	}
@@ -140,6 +141,7 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 		return v, true
 	}
 	conds := make([][]leafCond, len(leaves))
+	handled := 0 // conjuncts turned into leaf conditions
 	flip := map[lexer.TokenType]lexer.TokenType{lexer.EQ: lexer.EQ, lexer.LT: lexer.GT, lexer.LTE: lexer.GTE, lexer.GT: lexer.LT, lexer.GTE: lexer.LTE}
 	for _, c := range splitConjuncts(where) {
 		switch x := c.(type) {
@@ -150,10 +152,12 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 			if i, col, ok := resolve(x.Left); ok {
 				if v, ok := constant(x.Right); ok {
 					conds[i] = append(conds[i], leafCond{col: col, op: x.Op, vals: []any{v}})
+					handled++
 				}
 			} else if i, col, ok := resolve(x.Right); ok {
 				if v, ok := constant(x.Left); ok {
 					conds[i] = append(conds[i], leafCond{col: col, op: flip[x.Op], vals: []any{v}})
+					handled++
 				}
 			}
 		case *ast.InExpr:
@@ -176,6 +180,7 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 			}
 			if all {
 				conds[i] = append(conds[i], leafCond{col: col, in: true, vals: vals})
+				handled++
 			}
 		case *ast.BetweenExpr:
 			if x.Not {
@@ -189,9 +194,11 @@ func computeLeafFilters(s *persistedState, refs []ast.TableRef, where ast.Expr, 
 			hi, ok2 := constant(x.Hi)
 			if ok1 && ok2 {
 				conds[i] = append(conds[i], leafCond{col: col, btw: true, lo: lo, hi: hi})
+				handled++
 			}
 		}
 	}
+	s.leafCovered = handled == len(splitConjuncts(where))
 	// Propagate WHERE filters through plain inner-join equalities before row
 	// contexts are built. For example, d.name = ? plus d.id = rx.doctor_id
 	// becomes an indexed filter on rx.doctor_id. This prevents materialising a
@@ -293,12 +300,12 @@ func filteredJoinValues(s *persistedState, leaf joinLeaf, conds []leafCond, col 
 	}
 	if filter.hasPositions {
 		for _, pos := range filter.positions {
-			if pos >= 0 && pos < len(data.Rows) && !add(data.Rows[pos]) {
+			if pos >= 0 && pos < data.Rows.Len() && !add(data.Rows.At(pos)) {
 				break
 			}
 		}
 	} else {
-		for _, row := range data.Rows {
+		for _, row := range data.Rows.All() {
 			if !add(row) {
 				break
 			}
@@ -431,10 +438,19 @@ func equalityPositions(s *persistedState, t *catalog.Table, data *tableData, col
 	} else {
 		idx := usableIndexForColumn(s, t.Name, col)
 		if idx == "" {
-			return nil, false
-		}
-		for _, v := range vals {
-			out = append(out, data.lookupEqual(t, col, idx, coerceForColumn(t, col, v))...)
+			cidx := compositeLeadingIndex(s, t.Name, col)
+			if cidx == "" {
+				return nil, false
+			}
+			for _, v := range vals {
+				if v = coerceForColumn(t, col, v); v != nil {
+					out = append(out, data.lookupEqualLeading(t, col, cidx, v)...)
+				}
+			}
+		} else {
+			for _, v := range vals {
+				out = append(out, data.lookupEqual(t, col, idx, coerceForColumn(t, col, v))...)
+			}
 		}
 	}
 	sort.Ints(out)
@@ -451,7 +467,7 @@ func equalityPositions(s *persistedState, t *catalog.Table, data *tableData, col
 // narrowRightByKeys restricts the right table of a join to the rows whose key
 // matches a left row. It returns false when it cannot do so safely.
 func narrowRightByKeys(s *persistedState, r *ast.JoinTable, lr []rowContext, lt []*catalog.Table) bool {
-	if hashJoinsDisabled || len(lr) == 0 || len(lr) > 64 || r.On == nil || r.Natural || len(r.Using) > 0 {
+	if hashJoinsDisabled || len(lr) == 0 || r.On == nil || r.Natural || len(r.Using) > 0 {
 		return false
 	}
 	if r.Kind != ast.InnerJoin && r.Kind != ast.LeftJoin {
@@ -472,6 +488,11 @@ func narrowRightByKeys(s *persistedState, r *ast.JoinTable, lr []rowContext, lt 
 	if data == nil || data.runtimeDeferred() {
 		return false
 	}
+	// A handful of key probes beats reading the table; many do not. Probing
+	// costs about as much as reading eight rows, so go through the index when
+	// the left side is under an eighth of the right table (or tiny).
+	// The test below runs on distinct keys: many left rows sharing a few keys
+	// (fact rows pointing at a dimension) still probe cheaply.
 	rightKeys := map[string]any{}
 	for _, c := range lf.table.Columns {
 		rightKeys[c.Name] = nil
@@ -490,7 +511,7 @@ func narrowRightByKeys(s *persistedState, r *ast.JoinTable, lr []rowContext, lt 
 		if !found || collationForExpr(append(append([]*catalog.Table{}, lt...), lf.table), p.lexpr) != "BINARY" || collationForExpr(lt, p.lexpr) != "BINARY" || (c.Collation != "" && c.Collation != "BINARY") {
 			continue
 		}
-		if !isPrimaryKeyColumn(lf.table, col) && usableIndexForColumn(s, lf.table.Name, col) == "" {
+		if !isPrimaryKeyColumn(lf.table, col) && usableIndexForColumn(s, lf.table.Name, col) == "" && compositeLeadingIndex(s, lf.table.Name, col) == "" {
 			continue
 		}
 		numeric := c.Type == catalog.Integer || c.Type == catalog.Real || c.Type == catalog.Numeric
@@ -516,6 +537,12 @@ func narrowRightByKeys(s *persistedState, r *ast.JoinTable, lr []rowContext, lt 
 		}
 		if !safe {
 			continue
+		}
+		if len(vals) > 64 {
+			vals = distinctKeyValues(vals)
+			if len(vals) > 64 && len(vals)*8 > data.Rows.Len() {
+				continue
+			}
 		}
 		pos, ok := equalityPositions(s, lf.table, data, col, vals)
 		if !ok {
@@ -551,6 +578,23 @@ func intersectSorted(a, b []int) []int {
 			i++
 			j++
 		}
+	}
+	return out
+}
+
+// distinctKeyValues drops repeated join keys so each is probed once.
+func distinctKeyValues(vals []any) []any {
+	seen := make(map[any]struct{}, len(vals))
+	out := vals[:0:0]
+	for _, v := range vals {
+		switch v.(type) {
+		case int64, float64, string:
+			if _, dup := seen[v]; dup {
+				continue
+			}
+			seen[v] = struct{}{}
+		}
+		out = append(out, v)
 	}
 	return out
 }

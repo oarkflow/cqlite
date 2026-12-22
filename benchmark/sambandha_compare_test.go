@@ -223,6 +223,11 @@ func BenchmarkSambandhaInsertRelationshipVsSQLite(b *testing.B) {
 	db := setupSambandhaBench(b)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		if i > 0 && i%2000 == 0 { // the 2,000 patients are used up: start from a fresh database
+			b.StopTimer()
+			db = setupSambandhaBench(b)
+			b.StartTimer()
+		}
 		_, err := db.Exec(`INSERT INTO Prescription {
 			doctor: Person(email = 'p7@x.com'),
 			patient: Person(email = ?),

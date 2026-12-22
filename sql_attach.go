@@ -273,9 +273,10 @@ func compositeTableData(src *tableData) *tableData {
 	cp := *src
 	cp.rowids = nil
 	cp.indexes = nil
-	cp.baseRows = len(cp.Rows)
+	cp.baseRows = cp.Rows.Len()
 	cp.deferRuntime = true
-	cp.rowsShared = true
+	cp.Rows = src.Rows.Fork()
+	cp.treesValid = false
 	return &cp
 }
 

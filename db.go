@@ -93,6 +93,7 @@ type DB struct {
 	nextGen          uint64
 	stats            map[string]*TableStats
 	plans            planCache
+	mgr              *chunkMgr // spills row chunks when Options.MemoryLimit is set
 	commitLog        []commitWriteSet
 }
 
@@ -256,6 +257,21 @@ func openWithPath(path string, opts Options) (*DB, error) {
 		dirtyTables:  make(map[string]bool),
 	}
 	d.writeGate <- struct{}{}
+	if opts.MemoryLimit == 0 {
+		opts.MemoryLimit = defaultMemoryLimit
+	}
+	if opts.MemoryLimit > 0 {
+		mgr, err := newChunkMgr(opts.MemoryLimit, storagePath)
+		if err != nil {
+			_ = log.Close()
+			_ = pg.Close()
+			_ = releaseDatabaseLock(lock)
+			cleanup()
+			return nil, err
+		}
+		d.mgr = mgr
+		d.state.mgr = mgr
+	}
 	// A handle may open while another process is committing. Remember the WAL
 	// boundary before recovery so a commit that lands between the clean-marker
 	// check and the end of replay cannot be mistaken for already-applied data.
@@ -657,6 +673,7 @@ func (d *DB) Exec(ctx context.Context, query string, args ...any) (Result, error
 }
 
 func (d *DB) execGuarded(ctx context.Context, query string, args ...any) (Result, error) {
+	defer d.memSafepoint()
 	if handled, err := d.execMaintenance(ctx, query); handled {
 		return Result{}, err
 	}
@@ -791,10 +808,43 @@ func (d *DB) execLocal(ctx context.Context, query string, args ...any) (Result, 
 	if res, ok, err := d.execDirect(ctx, query, args...); ok || err != nil {
 		return res, err
 	}
+	// An autocommit statement owns its transaction: nothing the caller saw
+	// depends on the snapshot, so losing an optimistic conflict (another writer
+	// committed in between, or changed the schema) is answered by running the
+	// statement again on the fresh state instead of failing it.
+	var res Result
+	for attempt := 0; ; attempt++ {
+		var err error
+		res, err = d.execAutocommitOnce(ctx, query, attempt >= 3, args...)
+		if err == nil {
+			return res, nil
+		}
+		if !errors.Is(err, ErrConflict) || attempt >= 100 {
+			return Result{}, err
+		}
+		select {
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		case <-time.After(time.Duration(attempt%8+1) * 100 * time.Microsecond):
+		}
+	}
+}
+
+// execAutocommitOnce runs one autocommit attempt. A starved statement
+// (exclusive) keeps the write gate from begin to commit, so no local writer can
+// commit in between and it cannot lose again to a stream of short writers.
+func (d *DB) execAutocommitOnce(ctx context.Context, query string, exclusive bool, args ...any) (Result, error) {
+	if exclusive {
+		if err := d.acquireWriteGate(ctx); err != nil {
+			return Result{}, err
+		}
+		defer d.releaseWriteGate()
+	}
 	tx, err := d.Begin(ctx, TxOptions{})
 	if err != nil {
 		return Result{}, err
 	}
+	tx.gateHeld = exclusive
 	res, err := tx.Exec(ctx, query, args...)
 	if err != nil {
 		_ = tx.Rollback()
@@ -1151,7 +1201,6 @@ type tableRollback struct {
 	pendingAsc   bool
 	baseRows     int
 	deferRuntime bool
-	rowsShared   bool
 	lazyRecords  []pager.Record
 	lazyPath     string
 	lazyPageSize int
@@ -1215,7 +1264,7 @@ func (r *simpleDirectRollback) snapshotTable(name string) {
 		return
 	}
 	snap.exists = true
-	snap.rowsLen = len(data.Rows)
+	snap.rowsLen = data.Rows.Len()
 	snap.pendingLen = len(data.Pending)
 	if len(data.pendingRowID) > 0 {
 		snap.pendingRowID = make(map[int64]struct{}, len(data.pendingRowID))
@@ -1227,7 +1276,6 @@ func (r *simpleDirectRollback) snapshotTable(name string) {
 	snap.pendingAsc = data.pendingAsc
 	snap.baseRows = data.baseRows
 	snap.deferRuntime = data.deferRuntime
-	snap.rowsShared = data.rowsShared
 	if len(data.lazyRecords) > 0 {
 		snap.lazyRecords = append([]pager.Record(nil), data.lazyRecords...)
 	}
@@ -1238,12 +1286,12 @@ func (r *simpleDirectRollback) snapshotTable(name string) {
 }
 
 func (r *simpleDirectRollback) recordRow(table string, data *tableData, pos int, columnIndex int, columnName string, oldValue any) {
-	if r == nil || data == nil || pos < 0 || pos >= len(data.Rows) {
+	if r == nil || data == nil || pos < 0 || pos >= data.Rows.Len() {
 		return
 	}
 	table = catalog.Normalize(table)
 	r.snapshotTable(table)
-	row := data.Rows[pos]
+	row := data.Rows.At(pos)
 	r.changes = append(r.changes, rowRollback{
 		table:       table,
 		pos:         pos,
@@ -1259,6 +1307,10 @@ func (r *simpleDirectRollback) restore() {
 		return
 	}
 	r.state.NextTx = r.nextTx
+	changed := make(map[string]bool, len(r.changes))
+	for _, c := range r.changes {
+		changed[c.table] = true
+	}
 	for name, snap := range r.tables {
 		tbl := r.state.Catalog.Tables[name]
 		if tbl != nil {
@@ -1273,8 +1325,13 @@ func (r *simpleDirectRollback) restore() {
 			data = &tableData{}
 			r.state.Tables[name] = data
 		}
-		if len(data.Rows) > snap.rowsLen {
-			data.Rows = data.Rows[:snap.rowsLen]
+		if !changed[name] && data.Rows.Len() == snap.rowsLen && len(data.Pending) == snap.pendingLen {
+			// Declined before touching this table: its rows and runtime
+			// structures are as they were, so leave them alone.
+			continue
+		}
+		if data.Rows.Len() > snap.rowsLen {
+			data.Rows.Truncate(snap.rowsLen)
 		}
 		if len(data.Pending) > snap.pendingLen {
 			data.Pending = data.Pending[:snap.pendingLen]
@@ -1286,7 +1343,6 @@ func (r *simpleDirectRollback) restore() {
 		data.pendingAsc = snap.pendingAsc
 		data.baseRows = snap.baseRows
 		data.deferRuntime = snap.deferRuntime
-		data.rowsShared = snap.rowsShared
 		data.lazyRecords = snap.lazyRecords
 		data.lazyPath = snap.lazyPath
 		data.lazyPageSize = snap.lazyPageSize
@@ -1298,11 +1354,11 @@ func (r *simpleDirectRollback) restore() {
 	for i := len(r.changes) - 1; i >= 0; i-- {
 		change := r.changes[i]
 		data := r.state.Tables[change.table]
-		if data == nil || change.pos < 0 || change.pos >= len(data.Rows) {
+		if data == nil || change.pos < 0 || change.pos >= data.Rows.Len() {
 			continue
 		}
 		if change.columnIndex >= 0 {
-			row := &data.Rows[change.pos]
+			row := data.Rows.Ref(change.pos)
 			if change.columnIndex < len(row.Pos) {
 				row.Pos[change.columnIndex] = change.oldValue
 			}
@@ -1310,7 +1366,7 @@ func (r *simpleDirectRollback) restore() {
 				row.Values[change.columnName] = change.oldValue
 			}
 		} else {
-			data.Rows[change.pos] = change.row
+			data.Rows.Set(change.pos, change.row)
 		}
 		data.rowids = nil
 		data.indexes = nil
@@ -1334,14 +1390,14 @@ func (r *simpleDirectRollback) changedRowIDs(state *persistedState, table string
 		return ids
 	}
 	if snap.exists {
-		for _, row := range data.Rows[min(snap.rowsLen, len(data.Rows)):] {
-			ids[row.RowID] = true
+		for i := min(snap.rowsLen, data.Rows.Len()); i < data.Rows.Len(); i++ {
+			ids[data.Rows.Ref(i).RowID] = true
 		}
 		for _, row := range data.Pending[min(snap.pendingLen, len(data.Pending)):] {
 			ids[row.RowID] = true
 		}
 	} else {
-		for _, row := range data.Rows {
+		for _, row := range data.Rows.All() {
 			ids[row.RowID] = true
 		}
 		for _, row := range data.Pending {
@@ -1415,10 +1471,41 @@ func (d *DB) applyWriteSetLocked(tables map[string]map[int64]bool) {
 		for id := range ids {
 			set[id] = true
 		}
+		if len(set) > dirtyRowCap {
+			if d.dirtyFull == nil {
+				d.dirtyFull = make(map[string]bool)
+			}
+			d.dirtyFull[name] = true
+			delete(d.dirtyRows, name)
+		}
 	}
 }
 
+// commitLogRowCap bounds the rowids a retained commit-log entry lists per
+// table. A bulk commit past it is logged as "whole table changed" (nil), which
+// conflict detection treats conservatively, instead of pinning a set the size
+// of the load in memory for the next 512 commits.
+const commitLogRowCap = 4096
+
+// dirtyRowCap bounds the rowids tracked per table between checkpoints; past it
+// the table is rewritten whole at the next checkpoint.
+const dirtyRowCap = 1 << 18
+
 func (d *DB) appendCommitLogLocked(ws commitWriteSet) {
+	for name, ids := range ws.tables {
+		if len(ids) > commitLogRowCap {
+			compact := make(map[string]map[int64]bool, len(ws.tables))
+			for n, set := range ws.tables {
+				if len(set) > commitLogRowCap {
+					set = nil
+				}
+				compact[n] = set
+			}
+			ws.tables = compact
+			_ = name
+			break
+		}
+	}
 	d.commitLog = append(d.commitLog, ws)
 	if len(d.commitLog) > 1024 {
 		d.commitLog = append([]commitWriteSet(nil), d.commitLog[len(d.commitLog)-512:]...)
@@ -1444,14 +1531,7 @@ func (d *DB) recordCommitLocked(txid uint64, before *persistedState) {
 	if before != nil {
 		for name, afterData := range d.state.Tables {
 			beforeData := before.Tables[name]
-			var beforeRows, afterRows []rowVersion
-			if beforeData != nil {
-				beforeRows = beforeData.Rows
-			}
-			if afterData != nil {
-				afterRows = afterData.Rows
-			}
-			upserts, deletes := diffRows(beforeRows, afterRows)
+			upserts, deletes := diffRowStores(storeOf(beforeData), storeOf(afterData))
 			if len(upserts) > 0 || len(deletes) > 0 {
 				changed := make(map[int64]bool, len(upserts)+len(deletes))
 				for _, r := range upserts {
@@ -1537,19 +1617,6 @@ func (d *DB) checkWriteConflicts(tx *Tx) error {
 	return nil
 }
 
-// allRows is a table's rows including staged inserts.
-func allRows(td *tableData) []rowVersion {
-	if td == nil {
-		return nil
-	}
-	if len(td.Pending) == 0 {
-		return td.Rows
-	}
-	out := make([]rowVersion, 0, len(td.Rows)+len(td.Pending))
-	out = append(out, td.Rows...)
-	return append(out, td.Pending...)
-}
-
 // changedRows returns, per table, the rowids that after changed relative to
 // base: rows that existed and were modified or deleted, and rows that are new.
 func changedRows(base, after persistedState) map[string]map[int64]bool {
@@ -1559,8 +1626,7 @@ func changedRows(base, after persistedState) map[string]map[int64]bool {
 		if baseData == nil || afterData == nil {
 			continue
 		}
-		before, now := allRows(baseData), allRows(afterData)
-		upserts, deletes := diffRows(before, now)
+		upserts, deletes := diffTableData(baseData, afterData)
 		if len(upserts) == 0 && len(deletes) == 0 {
 			continue
 		}
@@ -1623,7 +1689,7 @@ func (d *DB) rowsChangedSince(tx *Tx) map[string]map[int64]bool {
 			out[name] = nil
 			continue
 		}
-		upserts, deletes := diffRows(allRows(baseData), allRows(cur))
+		upserts, deletes := diffTableData(baseData, cur)
 		if len(upserts)+len(deletes) == 0 {
 			continue
 		}
@@ -1742,11 +1808,11 @@ func encodeStateWAL(s *persistedState) ([]byte, error) {
 		if !ok {
 			return nil, errors.New("table name too long for state WAL")
 		}
-		if uint64(len(data.Rows)) > uint64(math.MaxUint32) {
+		if uint64(data.Rows.Len()) > uint64(math.MaxUint32) {
 			return nil, errors.New("too many rows for state WAL")
 		}
-		out = binary.LittleEndian.AppendUint32(out, uint32(len(data.Rows)))
-		for _, row := range data.Rows {
+		out = binary.LittleEndian.AppendUint32(out, uint32(data.Rows.Len()))
+		for _, row := range data.Rows.All() {
 			rowData, err := encodeRowVersion(table, row)
 			if err != nil {
 				return nil, err
@@ -1806,7 +1872,7 @@ func decodeStateWAL(data []byte) (persistedState, bool, error) {
 		if table == nil {
 			return persistedState{}, true, fmt.Errorf("state WAL references unknown table: %s", name)
 		}
-		td := &tableData{Rows: make([]rowVersion, 0, rows)}
+		td := &tableData{}
 		for j := 0; j < rows; j++ {
 			var rowData []byte
 			rowData, data, err = readBytes32(data)
@@ -1817,7 +1883,7 @@ func decodeStateWAL(data []byte) (persistedState, bool, error) {
 			if err != nil {
 				return persistedState{}, true, err
 			}
-			td.Rows = append(td.Rows, row)
+			td.Rows.Append(row)
 		}
 		state.Tables[name] = td
 	}
@@ -1879,7 +1945,7 @@ func appendSimpleWALPlan(data []byte, plan simpleDMLPlan, args []any) ([]byte, b
 			return nil, false
 		}
 	}
-	if plan.kind == 'u' {
+	if plan.kind == 'u' || plan.kind == 'S' {
 		data, ok = appendString16OK(data, plan.col)
 		if !ok {
 			return nil, false
@@ -1919,7 +1985,7 @@ func decodeSimpleWALRecord(data []byte) (simpleWALRecord, bool, error) {
 		if err != nil {
 			return simpleWALRecord{}, true, err
 		}
-	case 'u':
+	case 'u', 'S':
 		plan.col, rest, err = readString16(rest)
 		if err != nil {
 			return simpleWALRecord{}, true, err
@@ -1974,6 +2040,14 @@ func applySimpleWALRecord(s *persistedState, rec simpleWALRecord) error {
 			where: rec.plan.where,
 			inc:   rec.plan.inc,
 		}, rec.args, nil)
+	case 'S':
+		s.ensureRuntime()
+		res, fast, err = fastIncrementUpdate(s, simpleIncrementUpdate{
+			table: rec.plan.table,
+			col:   rec.plan.col,
+			where: rec.plan.where,
+			set:   true,
+		}, rec.args, nil)
 	case 'd':
 		s.ensureRuntime()
 		res, fast, err = fastDeleteWhere(s, rec.plan.table, rec.plan.where, rec.args, nil)
@@ -1985,6 +2059,14 @@ func applySimpleWALRecord(s *persistedState, rec simpleWALRecord) error {
 		return err
 	}
 	if !fast {
+		if rec.plan.kind == 'S' {
+			query := fmt.Sprintf("UPDATE %s SET %s = ? WHERE %s = ?",
+				quoteWALIdentifier(rec.plan.table), quoteWALIdentifier(rec.plan.col), quoteWALIdentifier(rec.plan.where))
+			if _, err := execute(context.Background(), s, query, rec.args...); err != nil {
+				return fmt.Errorf("replay update for %s: %w", rec.plan.table, err)
+			}
+			return nil
+		}
 		if rec.plan.kind == 'u' {
 			if table, ok := s.Catalog.Table(rec.plan.table); ok && integerPrimaryKeyColumn(table) == rec.plan.where {
 				query := fmt.Sprintf("UPDATE %s SET %s = %s + %d WHERE %s = ?",
@@ -2543,6 +2625,7 @@ func (d *DB) queryMaintenancePragma(ctx context.Context, query string) (*Rows, b
 }
 
 func (d *DB) queryGuarded(ctx context.Context, query string, args ...any) (*Rows, error) {
+	defer d.memSafepoint()
 	if d.hasAttached.Load() {
 		if stmt, release, err := parseOneUnpooled(query); err == nil {
 			defer release()
@@ -2816,6 +2899,7 @@ func (d *DB) Close() error {
 		return nil
 	}
 	defer d.unmapMarker()
+	defer d.mgr.Close()        // after the final checkpoint has read every chunk
 	defer extIndexes.Delete(d) // drop in-memory vector/geo/GeoJSON indexes with the handle
 	if err := d.acquireWriteGate(context.Background()); err != nil {
 		return err
@@ -2954,18 +3038,23 @@ func (d *DB) Stats() Stats {
 		if data == nil {
 			continue
 		}
-		if data.deferRuntime && len(data.Rows) == 0 {
+		if data.deferRuntime && data.Rows.Len() == 0 {
 			rows += int64(data.baseRows)
 			continue
 		}
-		for _, r := range data.Rows {
+		for _, r := range data.Rows.All() {
 			if r.Deleted == 0 {
 				rows++
 			}
 		}
 	}
 	walBytes, _ := d.wal.Size()
+	var resident, spilled int64
+	if d.mgr != nil {
+		resident, spilled = d.mgr.Resident(), d.mgr.SpillBytes()
+	}
 	return Stats{
+		ResidentRowBytes: resident, SpillBytes: spilled,
 		Tables: len(d.state.Catalog.Tables), Transactions: d.applied, OpenedAt: d.opened,
 		CheckpointedTx: d.checkpointed, WALBytes: walBytes,
 		PageSize: d.opts.PageSize, CachePages: d.opts.CacheSize,
@@ -3031,6 +3120,7 @@ func (d *DB) loadSnapshot() error {
 			if err != nil {
 				return err
 			}
+			td.Rows.mgr = d.mgr
 			d.state.Tables[name] = td
 			for _, idx := range schema.Indexes {
 				igen := meta.Generation
@@ -3209,10 +3299,12 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 		return ctx.Err()
 	default:
 	}
-	if err := d.acquireWriteGate(ctx); err != nil {
-		return err
+	if !tx.gateHeld {
+		if err := d.acquireWriteGate(ctx); err != nil {
+			return err
+		}
+		defer d.releaseWriteGate()
 	}
-	defer d.releaseWriteGate()
 	if err := d.checkOpen(); err != nil {
 		return err
 	}
@@ -3310,7 +3402,7 @@ func (d *DB) validatePendingOnly(tx *Tx, revalidateConflicts bool) (bool, error)
 		if data == nil {
 			continue
 		}
-		if !data.deferRuntime || !data.rowsShared || len(data.Rows) != data.baseRows {
+		if !data.deferRuntime || data.Rows.Modified() || data.Rows.Len() != data.baseRows {
 			return false, nil
 		}
 		if len(data.Pending) > 0 {
@@ -3372,34 +3464,40 @@ func (d *DB) applyPendingOnly(tx *Tx, next uint64) error {
 			liveData.rebuildRuntime(liveTable)
 		}
 		if len(liveTable.Indexes) == 0 && !liveData.deferRuntime && liveData.rowids != nil && liveData.indexes != nil {
-			start := len(liveData.Rows)
-			liveData.Rows = reserveRowsForAppend(liveData.Rows, len(data.Pending))
-			liveData.Rows = append(liveData.Rows, data.Pending...)
+			start := liveData.Rows.Len()
+			liveData.Rows.AppendSlice(data.Pending)
 			liveData.pendingCapHint = len(data.Pending)
 			if liveData.pendingCapHint > 256 {
 				liveData.pendingCapHint = 256
 			}
-			// The B-tree retains inserted byte slices; share one backing buffer
-			// across this batch instead of allocating a key and value per row.
-			indexBytes := make([]byte, len(data.Pending)*16)
-			liveData.rowids.PutManyOwnedFunc(len(data.Pending), func(i int) ([]byte, []byte) {
-				pos := start + i
-				liveData.Rows[pos].Created = next
-				rowID := liveData.Rows[pos].RowID
-				base := i * 16
-				key := indexBytes[base : base+8]
-				value := indexBytes[base+8 : base+16]
-				binary.BigEndian.PutUint64(key, uint64(rowID)^(uint64(1)<<63))
-				binary.LittleEndian.PutUint64(value, uint64(pos))
-				return key, value
-			})
+			for i := range data.Pending {
+				liveData.Rows.Mut(start + i).Created = next
+			}
+			if !liveData.appendDenseRowIDs(start, len(data.Pending), func(i int) int64 { return liveData.Rows.Ref(start + i).RowID }) {
+				if liveData.rowidsDense {
+					liveData.undenseRowIDs(start)
+				}
+				// The B-tree retains inserted byte slices; share one backing buffer
+				// across this batch instead of allocating a key and value per row.
+				indexBytes := make([]byte, len(data.Pending)*16)
+				liveData.rowids.PutManyOwnedFunc(len(data.Pending), func(i int) ([]byte, []byte) {
+					pos := start + i
+					rowID := liveData.Rows.Ref(pos).RowID
+					base := i * 16
+					key := indexBytes[base : base+8]
+					value := indexBytes[base+8 : base+16]
+					binary.BigEndian.PutUint64(key, uint64(rowID)^(uint64(1)<<63))
+					binary.LittleEndian.PutUint64(value, uint64(pos))
+					return key, value
+				})
+			}
 			liveTable.NextRowID = txTable.NextRowID
 			continue
 		}
 		for _, row := range data.Pending {
 			row.Created = next
-			liveData.Rows = append(liveData.Rows, row)
-			liveData.addRuntime(liveTable, len(liveData.Rows)-1)
+			liveData.Rows.Append(row)
+			liveData.addRuntime(liveTable, liveData.Rows.Len()-1)
 		}
 		liveTable.NextRowID = txTable.NextRowID
 	}
@@ -3720,7 +3818,7 @@ func (d *DB) writeTablePages(name string, schema *catalog.Table, table *tableDat
 		return err
 	}
 	if table != nil {
-		for _, row := range table.Rows {
+		for _, row := range table.Rows.All() {
 			if row.Deleted != 0 {
 				continue
 			}
@@ -3754,7 +3852,15 @@ func (d *DB) loadTablePagesWithOptions(name string, schema *catalog.Table, gener
 	defer pg.Close()
 	data, err := pg.ReadBlob()
 	if err != nil {
-		if !includeValues && walHasRecords(filepath.Join(d.path, "db.wal")) {
+		if !includeValues && (d.mgr != nil || walHasRecords(filepath.Join(d.path, "db.wal"))) {
+			if d.mgr != nil {
+				// Not read into memory, but still checked now: a damaged
+				// table must fail the open, not a later query.
+				verr := pg.VerifyPages()
+				if verr != nil && !errors.Is(verr, os.ErrNotExist) {
+					return nil, fmt.Errorf("reading table pages for %s generation %d: %w", name, generation, verr)
+				}
+			}
 			count, countErr := pg.ReadRecordCount()
 			if countErr != nil {
 				if errors.Is(err, os.ErrNotExist) {
@@ -3792,7 +3898,7 @@ func (d *DB) loadTablePagesWithOptions(name string, schema *catalog.Table, gener
 		if !includeValues {
 			return &tableData{lazyRecords: records, deferRuntime: true, baseRows: len(records)}, nil
 		}
-		table := &tableData{Rows: make([]rowVersion, 0, len(records))}
+		table := &tableData{}
 		for _, rec := range records {
 			var row rowVersion
 			if includeValues {
@@ -3803,7 +3909,7 @@ func (d *DB) loadTablePagesWithOptions(name string, schema *catalog.Table, gener
 			if err != nil {
 				return nil, err
 			}
-			table.Rows = append(table.Rows, row)
+			table.Rows.Append(row)
 		}
 		return table, nil
 	}
@@ -3823,19 +3929,26 @@ func (d *DB) writeIndexPages(name string, table *catalog.Table, data *tableData,
 		if err != nil {
 			return err
 		}
-		records := make([]pager.Record, 0, len(data.Rows))
-		for _, row := range data.Rows {
+		w, err := pg.NewRecordWriter()
+		if err != nil {
+			_ = pg.Close()
+			return err
+		}
+		for _, row := range data.Rows.All() {
 			if row.Deleted != 0 {
 				continue
 			}
 			payload, err := encodeIndexRecord(row.RowID, indexKeyRow(idx, table, row))
+			if err == nil {
+				err = w.Write(pager.Record{Key: row.RowID, Values: payload})
+			}
 			if err != nil {
+				_ = w.Close()
 				_ = pg.Close()
 				return err
 			}
-			records = append(records, pager.Record{Key: row.RowID, Values: payload})
 		}
-		if err := pg.WriteRecords(records); err != nil {
+		if err := w.Close(); err != nil {
 			_ = pg.Close()
 			return err
 		}
@@ -4011,6 +4124,7 @@ type Tx struct {
 	writes         persistedState
 	base           persistedState // the snapshot the transaction started from, for conflict detection
 	baseApplied    uint64
+	gateHeld       bool // the caller holds the write gate across begin..commit
 	savepoints     []savepoint
 	ops            []logicalRecord
 	pendingInserts []pendingInsertRun
@@ -4209,6 +4323,7 @@ func (t *Tx) Commit() error {
 // release the writer lock until either the database busy timeout or ctx ends.
 // A canceled wait leaves the transaction open so the caller may retry.
 func (t *Tx) CommitContext(ctx context.Context) error {
+	defer t.db.memSafepoint()
 	if err := t.check(); err != nil {
 		return err
 	}
@@ -4409,4 +4524,28 @@ func isReturningWrite(query string) bool {
 		}
 	}
 	return false
+}
+
+// defaultMemoryLimit applies when Options.MemoryLimit is zero. Tests set it to
+// run the whole suite under constant spilling; it is otherwise zero (unlimited).
+var defaultMemoryLimit int64
+
+// memSafepoint runs between statements. Over the memory limit it lets go of
+// the chunks the live tables own (they copy on their next write) so that they
+// can be spilled, then evicts until under the limit.
+func (d *DB) memSafepoint() {
+	m := d.mgr
+	if m == nil || !m.over() {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.state.mgr = m
+	for _, data := range d.state.Tables {
+		if data != nil && data.Rows.mgr != nil {
+			data.Rows.sealAll()
+			data.sealTrees()
+		}
+	}
+	m.enforce(nil)
 }

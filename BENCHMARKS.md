@@ -1,660 +1,585 @@
 # Benchmarks
 
-Measured on an Apple M2 Pro (10 cores), Go 1.27, `:memory:` databases unless a
-benchmark says otherwise (one commits to disk). Each number is the mean of at
-least two runs of `-benchtime=100ms..300ms`; A/B comparisons interleave the two
-builds (3 rounds × 2 runs) and use `benchstat`. The machine was not idle, so
-differences under about 5% are noise.
+Complete results of every benchmark in the repository, regenerated on 2026-12-22.
 
-Reproduce:
+| | |
+|---|---|
+| Machine | Apple M2 Pro, 10 cores, Go 1.27.5, darwin/arm64 |
+| Databases | `:memory:` unless a benchmark says otherwise (`FileCommit`, SQLite comparison, spill) |
+| Comparison engine | SQLite through `github.com/mattn/go-sqlite3` v1.14.44 (CGO), same machine, same run |
+| Noise | The machine was not idle; treat differences under about 5% as noise |
+
+Each table is the output of one run with `-benchmem`; time is per operation, memory and allocations are per
+operation. Nothing here is hand-edited: the tables were generated from the raw `go test` output.
+
+## Reproduce
 
 ```bash
-make bench-modern                    # every modern-layer benchmark, HTTP and geo
-make bench-compare BASE=HEAD         # core + geo A/B against a git ref
-go test -run '^$' -bench . -benchmem ./server/httpapi ./internal/geo
+go test -run '^$' -bench 'BenchmarkCore' -benchmem -benchtime=200ms .                 # core engine
+go test -run '^$' -bench 'Benchmark(Log|Events|Workflow|Jobs|Sec|Temporal|Branch|View|Sync|Live|Advisor|Cache|AutoIndex|Search|KV|UpdateVersioned|Import|Export|Change)' -benchmem -benchtime=100ms .   # modern layer
+go test -run '^$' -bench 'BenchmarkScale|BenchmarkSpill' -benchmem -benchtime=200x .  # size scaling and spill
+cd benchmark && go test -run '^$' -bench 'SQLite' -benchmem -benchtime=1s .           # vs SQLite
+cd benchmark && BENCH_SCALES=10000,100000 go test -run '^$' -bench BenchmarkScale -benchmem -benchtime=1s -timeout 9m .
+go test -run '^$' -bench . -benchmem ./cluster ./shard ./graph ./lsm ./columnar ./sambandha ./server/httpapi ./internal/geo ./internal/btree
 ```
 
-Files: `bench_core_test.go` (runs on old and new code), `bench_modern_test.go`,
-`server/httpapi/bench_test.go`, `internal/geo/bench_test.go`,
-`scripts/bench-compare.sh`.
+Files: `bench_core_test.go`, `bench_modern_test.go`, `bench_scale_test.go`, `benchmark/*_test.go`,
+`sqlite_native_benchmark_test.go`, and a `bench_test.go` in each sub-package. `make bench`, `make bench-modern`,
+`make bench-cluster`, `make bench-shard` run the groups.
 
-## What the changes cost
+## Contents
 
-Baseline is commit `91ad9ad` (the tree before the work in `CHANGELOG.md`
-"Unreleased" below the geo section). The core benchmarks are copied into it
-unchanged.
+1. [Against SQLite](#against-sqlite)
+2. [Memory](#memory)
+3. [Cost against table size](#cost-against-table-size)
+4. [Tables larger than memory](#tables-larger-than-memory)
+5. [Core engine](#core-engine)
+6. [Same questions at 10k and 100k rows: SQLite, cQlite, Sambandha](#scale-comparison)
+7. [Sambandha](#sambandha)
+8. [Modern layer](#modern-layer)
+9. [HTTP, geo, B+tree](#http-geo-btree)
+10. [Replication, sharding, graph, LSM, column store](#distributed-and-specialised-stores)
+11. [Remaining gaps](#remaining-gaps)
 
-| Benchmark | Before | After | Change |
+## Against SQLite
+
+One table of 1,000 rows (join aggregate: two tables), `database/sql` prepared statements, `SyncFull` durability unless noted. `cQlite` and `SQLite` are the same workload.
+
+| Workload | cQlite | SQLite | cQlite vs SQLite | cQlite mem/op | SQLite mem/op |
+|---|---:|---:|---:|---:|---:|
+| insert tx | 997 ns | 870 ns | 1.1× slower | 890 B | 288 B |
+| insert autocommit | 28.8 µs | 30.4 µs | 1.1× faster | 1.3 KiB | 255 B |
+| insert batch | 110 µs | 100 µs | 1.1× slower | 157.0 KiB | 25.8 KiB |
+| point lookup pk | 2.5 µs | 2.4 µs | 1.1× slower | 1.1 KiB | 624 B |
+| indexed lookup | 3.0 µs | 4.1 µs | 1.4× faster | 1.4 KiB | 643 B |
+| range scan | 13.7 µs | 22.1 µs | 1.6× faster | 3.9 KiB | 1.9 KiB |
+| full scan | 54.3 µs | 329 µs | 6.1× faster | 55.6 KiB | 61.1 KiB |
+| update by pk | 28.2 µs | 36.9 µs | 1.3× faster | 1.0 KiB | 133 B |
+| update by index | 9.7 µs | 33.7 µs | 3.5× faster | 1.5 KiB | 152 B |
+| delete by pk | 7.2 µs | 6.4 µs | 1.1× slower | 1.0 KiB | 135 B |
+| delete by index | 7.7 µs | 9.8 µs | 1.3× faster | 1.2 KiB | 168 B |
+| join aggregate | 30.8 µs | 167 µs | 5.4× faster | 5.0 KiB | 1.2 KiB |
+| reopen recovery | 180 µs | 366 µs | 2.0× faster | 60.2 KiB | 2.8 KiB |
+| large payload | 94.6 µs | 62.4 µs | 1.5× slower | 183.8 KiB | 303 B |
+| concurrent mixed | 4.4 µs | 4.4 µs | ≈ same | 1.1 KiB | 642 B |
+
+Other SQLite comparisons:
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| SQLiteFTSMatch/custom | 6.8 µs | 4.2 KiB | 70 |  |
+| SQLiteThroughputComparison/custom_fast/insert_autocommit | 7.7 µs | 1.3 KiB | 17 |  |
+| SQLiteThroughputComparison/mattn_fast/insert_autocommit | 6.7 µs | 256 B | 8 |  |
+| SQLiteThroughputComparison/custom_fast/update_by_pk | 7.8 µs | 1.0 KiB | 11 |  |
+| SQLiteThroughputComparison/mattn_fast/update_by_pk | 6.1 µs | 133 B | 5 |  |
+| SQLiteConcurrentFull/custom | 6.7 µs | 1.7 KiB | 25 |  |
+| SQLiteConcurrentFull/mattn | 4.9 µs | 648 B | 19 |  |
+| SQLiteSyncNormalComparison/custom/insert_autocommit | 7.4 µs | 1.3 KiB | 17 |  |
+| SQLiteSyncNormalComparison/mattn/insert_autocommit | 8.9 µs | 256 B | 8 |  |
+| SQLitePreparedFullInsert/custom | 29.7 µs | 1.6 KiB | 19 |  |
+| SQLitePreparedFullInsert/mattn | 32.3 µs | 215 B | 5 |  |
+| SQLiteTraditionalJoinQuery | 33.6 µs | 2.5 KiB | 167 |  |
+| SambandhaPathQueryVsSQLite | 22.2 µs | 39.4 KiB | 326 |  |
+| SQLiteTraditionalJoinAggregate | 1.83 ms | 7.6 KiB | 616 |  |
+| SambandhaAggregateVsSQLite | 138 µs | 156.6 KiB | 1,662 |  |
+| SQLiteTraditionalMultiHopJoin | 61.3 µs | 504 B | 16 |  |
+| SambandhaMultiHopVsSQLite | 2.6 µs | 3.5 KiB | 47 |  |
+| SQLiteTraditionalInsertRelationship | 195 µs | 775 B | 24 |  |
+| SambandhaInsertRelationshipVsSQLite | 7.4 µs | 5.4 KiB | 91 |  |
+
+Reading it:
+
+* **cQlite is ahead** on full scans (6.1×), join + aggregate (5.4×), updates through an index (3.5×), range scans (1.6×), indexed lookups (1.4×), updates by key (1.3×), deletes by index (1.3×) and crash recovery (2.0×).
+* **Level, within about 10%**: durable autocommit insert and mixed concurrent work. The cost there is the `fsync`.
+* **SQLite is ahead** on bulk insert inside one transaction (1.1×), point reads and deletes by key (1.1×), on 100 KB payloads (1.5×; cQlite copies the value into the row) and on four-connection full-durability concurrency (see the second table).
+* **Allocations**: cQlite allocates 3–9× more per operation (for example 1.0 KiB against 133 B for an update by key) because rows are boxed Go values; that is the price of the pure-Go, `any`-typed row model.
+
+## Memory
+
+Resident cost of a 5-column table (INTEGER PK, INTEGER, TEXT, REAL, TEXT) of about 55 raw bytes per row:
+
+| | Bytes per row |
+|---|---:|
+| SQLite (page cache) | about 70 |
+| cQlite, before this work | 614 |
+| cQlite now (`TestResidentBytesPerRow`) | 231 |
+
+Row heap is 56 B of header, a position array of 16 B per column, boxed values and string data. Consecutive integer
+rowids need no rowid tree. See [Tables larger than memory](#tables-larger-than-memory) for bounded heap.
+
+## Cost against table size
+
+The same statement at 1,000, 20,000 and 200,000 rows (`BenchmarkScale*`, `-benchtime=200x`). Each cell is time · memory per operation. A flat row means the cost does not depend on table size.
+
+| Benchmark | 1k rows | 20k rows | 200k rows |
 |---|---:|---:|---:|
-| CoreInsertAutocommit | 29.1 µs | 28.6 µs | ≈ same |
-| CoreInsertBatch100InTx | 105.1 µs | 101.5 µs | ≈ same |
-| CoreSelectByPK | 2.5 µs | 2.6 µs | ≈ same |
-| CoreScanFilter10k | 940.5 µs | 947.4 µs | ≈ same |
-| CoreGroupBy10k | 9.20 ms | 9.29 ms | ≈ same |
-| CoreGroupByAlias10k | 9.57 ms | 9.52 ms | ≈ same |
-| CoreJoin1k | 1.53 s | 1.52 s | ≈ same |
-| CoreUpdateByPK | 9.55 ms | 9.54 ms | ≈ same |
-| CoreUpdateSubqueryWhere | 7.28 s | 7.20 s | ≈ same |
-| CoreUpsert | 59.9 µs | 61.8 µs | ≈ same |
-| CoreUpsertWithTrigger | 76.7 µs | 80.2 µs | ≈ same |
-| CoreScriptThreeStatements | 147.5 µs | 852.3 µs | +478% |
-| CoreFunctionCalls | 271.1 µs | 273.9 µs | ≈ same |
-| CoreTinyQuery | 3.0 µs | 3.1 µs | +5% |
-| CoreRecursiveCTE1000 | 1.03 ms | 1.07 ms | ≈ same |
-| CoreTriggeredInsert | 630.2 µs | 642.9 µs | ≈ same |
-| CorePrepareAndRun | 2.5 µs | 2.5 µs | ≈ same |
-| CoreFTSMatch | 5.7 µs | 5.7 µs | ≈ same |
-| CoreGeoContains | 3.9 µs | 3.9 µs | ≈ same |
-| CoreGeoDistanceToPolygon | 4.2 µs | 4.9 µs | +16% |
-| CoreFileCommit | 30.7 µs | 30.3 µs | ≈ same |
+| UpdateByPK | 49.4 µs · 958 B | 32.5 µs · 958 B | 32.2 µs · 966 B |
+| IncrementByPK | 29.9 µs · 926 B | 28.6 µs · 926 B | 32.9 µs · 926 B |
+| InsertAutocommit | 30.4 µs · 1.5 KiB | 29.8 µs · 1.4 KiB | 37.2 µs · 1.5 KiB |
+| PointRead | 2.9 µs · 1.0 KiB | 2.7 µs · 1.0 KiB | 2.5 µs · 1.0 KiB |
+| FilteredScan | 241 µs · 9.1 KiB | 4.39 ms · 90.4 KiB | 44.95 ms · 2.2 MiB |
+| GroupBy | 302 µs · 105.0 KiB | 4.72 ms · 105.0 KiB | 46.60 ms · 105.8 KiB |
+| CountFiltered | 32.3 µs · 1.4 KiB | 517 µs · 1.4 KiB | 5.16 ms · 1.4 KiB |
+| TopN | 343 µs · 8.3 KiB | 6.38 ms · 8.3 KiB | 63.75 ms · 8.3 KiB |
+| SmallTx | 92.0 µs · 215.3 KiB | 83.4 µs · 234.3 KiB | 167 µs · 375.6 KiB |
 
-* **No regression** in inserts, selects, scans, aggregates, joins, updates,
-  upserts, triggers, FTS, prepared statements or commits. The static checks
-  added to every statement (function names, ambiguous columns, policy guard,
-  statistics hook) cost about 150–200 ns on a 3 µs statement (`CoreTinyQuery`).
-* **Scripts are about 5× slower** (`CoreScriptThreeStatements`): a script of two
-  or more data statements now runs in a transaction so that it is atomic.
-  Transactions begin by snapshotting the table state, which grows with the
-  number of rows not yet checkpointed. Set `Options.NonAtomicScripts` to get the
-  previous speed and semantics. Scripts with a single write are not wrapped.
-* **Upserts that fire triggers** are about 5% slower because `ON CONFLICT DO
-  UPDATE` now fires the UPDATE trigger (it used to skip it: a bug fix).
-* **Distance to a polygon is exact now and costs more**:
+Bulk load into a table with an index on a 10-value column (`ScaleLoadIndexed`, one load per operation):
 
-| Benchmark | Before | After | Change |
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| rows=1000 | 40.82 ms | 1.9 MiB | 8,798 |  |
+| rows=20000 | 61.67 ms | 30.8 MiB | 161,282 |  |
+| rows=100000 | 179 ms | 152.9 MiB | 802,772 |  |
+
+* Point reads and writes, `count(*) WHERE`, `GROUP BY` (100 groups), `ORDER BY … LIMIT 10` and a whole
+  `BEGIN; UPDATE; INSERT; COMMIT` are flat in memory. Scans and loads grow in time only.
+* `FilteredScan` returns the 19% of rows that match, so its memory is the result, not the scan.
+
+## Tables larger than memory
+
+`Options{MemoryLimit: n}` keeps row chunks and index B+tree leaves that nothing can change in place in a spill file,
+reading them back on demand. Measured by `TestTableLargerThanMemoryLimit` and `TestIndexedTableLargerThanMemoryLimit`:
+
+```
+spill_db_test.go:80: after load: resident rows 16707072 B (limit 16777216), spill file 57117242 B, heap +15 MB
+spill_db_test.go:133: after reopen: resident rows 16724250 B, spill file 57665632 B, heap +15 MB
+--- PASS: TestTableLargerThanMemoryLimit (5.48s)
+spill_db_test.go:197: after reopen heap +20 MB
+spill_db_test.go:198: heap unbounded 146 MB, with 12 MB limit 24 MB
+--- PASS: TestIndexedTableLargerThanMemoryLimit (5.65s)
+sql_stream_test.go:230: resident heap: 231 B/row
+--- PASS: TestResidentBytesPerRow (0.21s)
+PASS
+```
+
+| Test | Rows | Limit | Without limit | With limit |
+|---|---:|---:|---:|---:|
+| Plain table, load + reopen | 400,000 (about 120 MB of rows) | 16 MB | all in heap | resident rows 16.7 MB, heap +15 MB (+15 MB after reopen), spill file 57 MB |
+| Table + 2 secondary indexes | 300,000 | 12 MB | heap 146 MB | heap 24 MB (+20 MB after reopen) |
+
+Spilled-table operations (`BenchmarkSpill`: 200,000 rows, 8 MB limit; resident rows stay at 8.1 MB, spill file 28–44 MB):
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| point-read | 152 µs | 478.8 KiB | 5,687 |  |
+| update | 196 µs | 628.8 KiB | 6,095 |  |
+| group-by | 66.81 ms | 81.9 MiB | 996,084 |  |
+
+The whole test suite also passes with `CQLITE_TEST_MEMLIMIT=1`, which forces every chunk and leaf to spill and reload.
+
+## Core engine
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| InsertAutocommit | 24.5 µs | 1.1 KiB | 12 |  |
+| InsertBatch100InTx | 90.2 µs | 67.1 KiB | 348 | 1,108,462 rows/s |
+| SelectByPK | 2.4 µs | 1.0 KiB | 11 |  |
+| ScanFilter10k | 558 µs | 321.7 KiB | 15 |  |
+| GroupBy10k | 2.07 ms | 104.6 KiB | 985 |  |
+| GroupByAlias10k | 2.28 ms | 13.2 KiB | 157 |  |
+| Join1k | 308 µs | 199.7 KiB | 1,842 |  |
+| UpdateByPK | 28.1 µs | 992 B | 12 |  |
+| UpdateSubqueryWhere | 2.37 ms | 2.6 MiB | 39,212 |  |
+| Upsert | 41.8 µs | 26.8 KiB | 75 |  |
+| UpsertWithTrigger | 85.7 µs | 51.4 KiB | 121 |  |
+| ScriptThreeStatements | 67.0 µs | 32.0 KiB | 126 |  |
+| FunctionCalls | 199 µs | 226.1 KiB | 2,997 |  |
+| TinyQuery | 3.3 µs | 1.3 KiB | 22 |  |
+| RecursiveCTE1000 | 1.24 ms | 1.5 MiB | 23,818 |  |
+| TriggeredInsert | 66.9 µs | 46.2 KiB | 77 |  |
+| PrepareAndRun | 2.5 µs | 1.0 KiB | 11 |  |
+| FTSMatch | 346 µs | 413.5 KiB | 4,734 |  |
+| GeoContains | 4.1 µs | 1.8 KiB | 23 |  |
+| GeoDistanceToPolygon | 5.1 µs | 1.9 KiB | 27 |  |
+| FileCommit | 30.6 µs | 1.4 KiB | 13 |  |
+| JoinPointFilter | 12.9 µs | 7.6 KiB | 114 |  |
+
+SQL on a columnar virtual table against a row table (`cf` = columnar, `rf` = row):
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| sum/cf | 3.52 ms | 8.4 MiB | 420,382 |  |
+| sum/rf | 4.69 ms | 2.1 KiB | 24 |  |
+| group-by/cf | 2.66 ms | 6.9 MiB | 120,831 |  |
+| group-by/rf | 63.53 ms | 8.8 KiB | 116 |  |
+| range/cf | 1.80 ms | 1.1 MiB | 21,002 |  |
+| range/rf | 31.98 ms | 6.7 KiB | 74 |  |
+
+Notes: `ScriptThreeStatements` runs in one atomic transaction (set `Options.NonAtomicScripts` to skip). `Join1k` is a hash join
+of 1,000 × 1,000 rows. `UpdateSubqueryWhere` runs its uncorrelated subquery once.
+
+<a id="scale-comparison"></a>
+## Same questions at 10k and 100k rows
+
+A prescriptions dataset (200 doctors, rows/5 patients, 50 drugs, 10 hospitals) answered by SQLite (normalised tables, indexes, joins), cQlite (same SQL), and Sambandha (relationship paths). Every engine is checked against SQLite for the same answers before it is timed.
+
+**10,000 rows**
+
+| Question | SQLite | cQlite | Sambandha | cQlite vs SQLite |
+|---|---:|---:|---:|---:|
+| path lookup | 39.0 µs | 40.5 µs | 30.9 µs | ≈ same |
+| group doctor | 755 µs | 385 µs | 194 µs | 2.0× faster |
+| group drug avg | 735 µs | 278 µs | 154 µs | 2.6× faster |
+| group where | 173 µs | 233 µs | 56.0 µs | 1.3× slower |
+| sum all | 681 µs | 364 µs | 18.4 µs | 1.9× faster |
+| having | 486 µs | 300 µs | 203 µs | 1.6× faster |
+| multi hop | 33.9 µs | 94.0 µs | 2.7 µs | 2.8× slower |
+| insert one | 8.3 µs | 10.3 µs | 10.2 µs | 1.2× slower |
+
+**100,000 rows**
+
+| Question | SQLite | cQlite | Sambandha | cQlite vs SQLite |
+|---|---:|---:|---:|---:|
+| path lookup | 376 µs | 202 µs | 297 µs | 1.9× faster |
+| group doctor | 20.42 ms | 3.27 ms | 765 µs | 6.2× faster |
+| group drug avg | 6.49 ms | 2.54 ms | 961 µs | 2.6× faster |
+| group where | 1.57 ms | 2.38 ms | 406 µs | 1.5× slower |
+| sum all | 5.93 ms | 3.59 ms | 150 µs | 1.7× faster |
+| having | 15.52 ms | 2.88 ms | 944 µs | 5.4× faster |
+| multi hop | 339 µs | 851 µs | 8.2 µs | 2.5× slower |
+| insert one | 9.7 µs | 12.3 µs | 11.1 µs | 1.3× slower |
+
+Memory per operation at 100,000 rows:
+
+| Question | SQLite | cQlite | Sambandha |
 |---|---:|---:|---:|
-| GeoParsePolygon | 1.3 µs | 1.3 µs | ≈ same |
-| GeoContainsPolygon | 26 ns | 26 ns | ≈ same |
-| GeoDistanceOutsidePolygon | 128 ns | 1.3 µs | +903% |
-| GeoDistanceLargeRing | 13.4 µs | 190.8 µs | +1320% |
-| GeoDistanceNearPole | 142 ns | 11.7 µs | +8130% |
-| GeoAntimeridianParse | 1.0 µs | 1.7 µs | +67% |
-| GeoAntimeridianContains | 2 ns | 11 ns | +475% |
-| ContainsBigRing/slab | 28 ns | 29 ns | ≈ same |
-| ContainsBigRing/naive | 68.1 µs | 69.3 µs | ≈ same |
+| path lookup | 92.5 KiB | 159.5 KiB | 449.8 KiB |
+| group doctor | 57.3 KiB | 2.0 MiB | 199.6 KiB |
+| group drug avg | 17.3 KiB | 22.6 KiB | 72.2 KiB |
+| group where | 6.8 KiB | 1.2 MiB | 1.1 MiB |
+| sum all | 1.0 KiB | 2.4 KiB | 3.7 KiB |
+| having | 39.8 KiB | 2.0 MiB | 2.0 MiB |
+| multi hop | 1.0 KiB | 555.7 KiB | 19.4 KiB |
+| insert one | 503 B | 2.7 KiB | 8.0 KiB |
 
-  Containment and parsing are unchanged. Exact distances cost about 10× for a
-  small polygon (1.3 µs), 14× for a 5,000-vertex ring (0.19 ms) and 80× within
-  10° of a pole (11.7 µs), where the cheap planar frame cannot be trusted and
-  every edge is refined on the sphere. Antimeridian polygons parse 67% slower
-  (they are cut in two) and add 9 ns to a containment test.
+## Sambandha
 
-## The modern layer
+Relationship paths against traditional foreign keys and joins (200 doctors, 2,000 patients, 50 drugs, 10 hospitals, 10,000 prescriptions).
 
-Every group has a baseline row (the same work without the feature).
+**Against SQLite** (`benchmark/sambandha_compare_test.go`):
+
+| Workload | SQLite JOIN | Sambandha path | Sambandha vs SQLite |
+|---|---:|---:|---:|
+| Doctor + drug → patients | 34.8 µs | 23.4 µs | 1.5× faster |
+| Group by doctor, sum and count | 1.83 ms | 151 µs | 12.1× faster |
+| Multi-hop distinct drugs | 58.5 µs | 49.3 µs | 1.2× faster |
+| Insert a relationship | 189 µs | 7.3 µs | 25.8× faster |
+
+**Against cQlite SQL** (`./sambandha`):
+
+| Workload | cQlite JOIN | Sambandha path | Sambandha vs cQlite |
+|---|---:|---:|---:|
+| Sum over everything | 374 µs | 17.3 µs | 21.6× faster |
+| Group with a filter | 520 µs | 48.6 µs | 10.7× faster |
+| Group by drug | 310 µs | 119 µs | 2.6× faster |
+| Group with HAVING | 338 µs | 165 µs | 2.1× faster |
+| Doctor + drug → patients | 31.3 µs | 22.2 µs | 1.4× faster |
+| Group by doctor | 487 µs | 134 µs | 3.6× faster |
+| Multi-hop distinct drugs | 833 µs | 2.5 µs | 331.1× faster |
+| Insert a relationship | 175 µs | 7.6 µs | 23.0× faster |
+
+**v2 features** (`benchmark/v2_benchmark_test.go`):
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+
+## Modern layer
 
 ### Change log
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| LogInsertWithoutLog | 73.6 µs | 7.8 KiB | 62 |  |
-| LogInsertWithLog | 135.6 µs | 44.6 KiB | 182 |  |
-| LogUpdateWithLog | 4.69 ms | 5.4 MiB | 88,706 |  |
-| LogReadLog1000 | 1.27 ms | 1.5 MiB | 20,520 | 782,359 entries/s |
-| LogConsumeThroughput | 3.34 ms | 3.5 MiB | 42,552 | 605,470 entries/s |
+|---|---:|---:|---:|:---|
+| LogInsertWithoutLog | 54.5 µs | 30.1 KiB | 68 |  |
+| LogInsertWithLog | 143 µs | 89.5 KiB | 201 |  |
+| LogUpdateWithLog | 98.9 µs | 85.0 KiB | 234 |  |
+| LogReadLog1000 | 1.19 ms | 1.4 MiB | 20,506 | 840,161 entries/s |
+| LogConsumeThroughput | 2.98 ms | 3.4 MiB | 42,105 | 671,889 entries/s |
 
 ### Events, workflows, jobs
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| EventsEmit | 86.0 µs | 22.5 KiB | 108 |  |
-| EventsOutboxInTx | 362.4 µs | 323.8 KiB | 2,366 |  |
-| EventsPollAck | 629.6 µs | 568.9 KiB | 5,534 |  |
-| EventsConsume1Worker | 195.49 ms | 172.0 MiB | 1,725,246 | 1,534 events/s |
-| EventsConsume4Workers | 279.43 ms | 194.5 MiB | 2,227,096 | 1,082 events/s |
-| WorkflowThreeSteps | 1.01 ms | 983.3 KiB | 8,759 | 996 workflows/s |
-| JobsRunDue | 123.5 µs | 33.9 KiB | 228 |  |
+|---|---:|---:|---:|:---|
+| EventsEmit | 97.9 µs | 58.2 KiB | 132 |  |
+| EventsOutboxInTx | 134 µs | 235.6 KiB | 247 |  |
+| EventsPollAck | 455 µs | 282.3 KiB | 1,173 |  |
+| EventsConsume1Worker | 138 ms | 83.2 MiB | 352,683 | 2,176 events/s |
+| EventsConsume4Workers | 205 ms | 98.4 MiB | 458,248 | 1,462 events/s |
+| WorkflowThreeSteps | 365 µs | 331.2 KiB | 773 | 2,737 workflows/s |
+| JobsRunDue | 136 µs | 70.2 KiB | 269 |  |
 
 ### Row-level security
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| SecRawPointQuery | 2.5 µs | 871 B | 11 |  |
-| SecSessionPointQuery | 7.53 ms | 13.2 MiB | 169,916 |  |
-| SecRawScan10k | 9.36 ms | 13.1 MiB | 168,527 |  |
-| SecSessionScan10k | 12.74 ms | 13.2 MiB | 169,940 |  |
-| SecRawUpdate | 3.65 ms | 2.0 MiB | 34,589 |  |
-| SecSessionUpdateVerified | 7.05 ms | 7.5 MiB | 75,853 |  |
-| SecEnforceOffBaseline | 4.0 µs | 1.2 KiB | 25 |  |
-| SecEnforceGuardOverhead | 6.1 µs | 3.5 KiB | 45 |  |
+|---|---:|---:|---:|:---|
+| SecRawPointQuery | 2.6 µs | 1.0 KiB | 11 |  |
+| SecSessionPointQuery | 2.65 ms | 120.0 KiB | 1,501 |  |
+| SecRawScan10k | 268 µs | 1.5 KiB | 20 |  |
+| SecSessionScan10k | 2.65 ms | 125.9 KiB | 1,534 |  |
+| SecRawUpdate | 42.0 µs | 7.1 KiB | 66 |  |
+| SecSessionUpdateVerified | 2.10 ms | 2.7 MiB | 8,818 |  |
+| SecEnforceGuardOverhead | 5.8 µs | 3.8 KiB | 41 |  |
+| SecEnforceOffBaseline | 3.6 µs | 1.4 KiB | 21 |  |
 
 ### Temporal tables
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| TemporalUpdateWithoutHistory | 5.84 ms | 5.4 MiB | 89,022 |  |
-| TemporalUpdateWithHistory | 14.92 ms | 17.4 MiB | 207,174 |  |
-| TemporalQueryAsOfPoint | 1.90 ms | 3.3 MiB | 30,681 |  |
-| TemporalQueryAsOfAggregate | 2.07 ms | 3.4 MiB | 30,706 |  |
-| TemporalHistoryOfRow | 1.39 ms | 3.0 MiB | 23,762 |  |
+|---|---:|---:|---:|:---|
+| TemporalUpdateWithoutHistory | 27.1 µs | 986 B | 12 |  |
+| TemporalUpdateWithHistory | 149 µs | 143.2 KiB | 190 |  |
+| TemporalQueryAsOfPoint | 903 µs | 305.6 KiB | 2,843 |  |
+| TemporalQueryAsOfAggregate | 879 µs | 317.1 KiB | 2,875 |  |
+| TemporalHistoryOfRow | 818 µs | 290.0 KiB | 18,990 |  |
 
 ### Branches
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| BranchCreateHardlink1k | 27.50 ms | 924.1 KiB | 4,069 |  |
-| BranchCreateBackupRestore1k | 25.33 ms | 543.3 KiB | 647 |  |
-| BranchCreateHardlink10k | 26.04 ms | 6.7 MiB | 32,362 |  |
-| BranchCreateBackupRestore10k | 32.61 ms | 837.8 KiB | 1,582 |  |
-| BranchCreateHardlink20k | 43.28 ms | 13.3 MiB | 63,804 |  |
-| BranchCreateBackupRestore20k | 40.26 ms | 806.5 KiB | 2,548 |  |
-| BranchDiffAndMerge | 159.72 ms | 160.5 MiB | 790,014 |  |
+|---|---:|---:|---:|:---|
+| BranchCreateHardlink1k | 31.80 ms | 515.3 KiB | 2,214 |  |
+| BranchCreateHardlink10k | 28.30 ms | 2.3 MiB | 11,316 |  |
+| BranchCreateHardlink20k | 26.90 ms | 4.4 MiB | 21,434 |  |
+| BranchCreateBackupRestore1k | 26.65 ms | 599.2 KiB | 649 |  |
+| BranchCreateBackupRestore10k | 36.62 ms | 746.4 KiB | 1,578 |  |
+| BranchCreateBackupRestore20k | 43.20 ms | 439.9 KiB | 2,537 |  |
+| BranchDiffAndMerge | 56.72 ms | 27.1 MiB | 635,588 |  |
 
 ### Views
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| ViewFullRecomputeGroupBy | 9.00 ms | 14.4 MiB | 186,309 |  |
-| ViewMatViewRefreshOneRowChanged | 29.68 ms | 15.3 MiB | 187,194 |  |
-| ViewAggregateIncrementalApply | 1.71 ms | 2.3 MiB | 9,118 |  |
+|---|---:|---:|---:|:---|
+| ViewFullRecomputeGroupBy | 2.40 ms | 258.1 KiB | 2,785 |  |
+| ViewMatViewRefreshOneRowChanged | 2.47 ms | 427.9 KiB | 5,734 |  |
+| ViewAggregateIncrementalApply | 321 µs | 303.5 KiB | 2,779 |  |
 
 ### Sync and replication
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| SyncReplicate1000Changes | 40.73 ms | 26.6 MiB | 222,900 | 24,982 changes/s |
-| SyncBidirectional500Each | 52.21 ms | 30.9 MiB | 271,835 | 19,264 changes/s |
-| SyncCounterMerge500 | 21.67 ms | 21.6 MiB | 188,166 |  |
+|---|---:|---:|---:|:---|
+| SyncReplicate1000Changes | 34.62 ms | 12.9 MiB | 182,702 | 28,885 changes/s |
+| SyncBidirectional500Each | 39.22 ms | 16.2 MiB | 224,501 | 25,498 changes/s |
+| SyncCounterMerge500 | 23.59 ms | 10.6 MiB | 162,194 |  |
 
 ### Live queries
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| LiveSnapshot10k | 4.05 ms | 6.1 MiB | 50,183 |  |
-| LiveUpdateLatencyIncremental20k | 32.73 ms | 46.6 MiB | 450,798 |  |
-| LiveUpdateLatencyRerun2k | 5.46 s | 7.0 GiB | 32,137,726 |  |
+|---|---:|---:|---:|:---|
+| LiveSnapshot10k | 3.87 ms | 6.1 MiB | 50,183 |  |
+| LiveUpdateLatencyIncremental20k | 103 µs | 5.2 KiB | 51 |  |
+| LiveUpdateLatencyRerun2k | 1.62 ms | 1.7 MiB | 12,196 |  |
 
 ### Advisor, auto-indexing, cache
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| AdvisorStatsOff | 2.5 µs | 869 B | 11 |  |
-| AdvisorStatsOn | 2.6 µs | 869 B | 11 |  |
-| AdvisorRecommend500Shapes | 373.8 µs | 537.9 KiB | 4,030 |  |
-| AutoIndexPass | 121.6 µs | 69.8 KiB | 500 |  |
-| CacheUncachedAggregate10k | 7.63 ms | 13.7 MiB | 179,549 |  |
+|---|---:|---:|---:|:---|
+| AdvisorStatsOff | 2.6 µs | 1.0 KiB | 11 |  |
+| AdvisorStatsOn | 2.5 µs | 1.0 KiB | 11 |  |
+| AdvisorRecommend500Shapes | 379 µs | 538.0 KiB | 4,030 |  |
+| CacheUncachedAggregate10k | 1.70 ms | 97.0 KiB | 879 |  |
 | CacheHitAggregate10k | 3.0 µs | 5.9 KiB | 104 |  |
-| CacheWriteInvalidationOverhead | 1.51 ms | 2.3 MiB | 20,635 |  |
+| CacheWriteInvalidationOverhead | 34.9 µs | 2.4 KiB | 23 |  |
+| AutoIndexPass | 102 µs | 44.9 KiB | 491 |  |
 
 ### Search functions (5,000 rows)
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| SearchTextScan5k | 6.17 ms | 8.6 MiB | 118,533 | 779,687 rows/s |
-| SearchSimilarity32dScan5k | 23.63 ms | 16.9 MiB | 137,948 | 214,033 rows/s |
-| SearchHybridTop10of5k | 32.16 ms | 18.7 MiB | 207,965 | 155,213 rows/s |
-| SearchFuzzyScan5k | 23.27 ms | 15.8 MiB | 203,541 | 208,650 rows/s |
-| SearchTimeBucketGroup5k | 5.32 ms | 7.5 MiB | 119,827 | 1,029,037 rows/s |
+|---|---:|---:|---:|:---|
+| SearchTextScan5k | 3.76 ms | 2.3 MiB | 30,068 | 1,328,797 rows/s |
+| SearchSimilarity32dScan5k | 20.31 ms | 7.7 MiB | 49,481 | 246,131 rows/s |
+| SearchHybridTop10of5k | 23.30 ms | 7.7 MiB | 84,526 | 214,610 rows/s |
+| SearchFuzzyScan5k | 19.46 ms | 9.6 MiB | 115,072 | 256,966 rows/s |
+| SearchTimeBucketGroup5k | 1.53 ms | 483.5 KiB | 21,027 | 3,269,984 rows/s |
 
 ### Utilities
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| KVPutGet | 401.3 µs | 597.7 KiB | 6,980 |  |
-| UpdateVersioned | 44.5 µs | 9.0 KiB | 95 |  |
-| ImportCSV10k | 23.38 ms | 26.9 MiB | 214,118 | 424,004 rows/s |
-| ExportCSV10k | 1.54 ms | 2.2 MiB | 38,921 | 6,509,386 rows/s |
+|---|---:|---:|---:|:---|
+| KVPutGet | 180 µs | 51.2 KiB | 619 |  |
+| UpdateVersioned | 50.9 µs | 25.3 KiB | 99 |  |
+| ImportCSV10k | 24.96 ms | 25.7 MiB | 202,948 | 400,668 rows/s |
+| ExportCSV10k | 1.57 ms | 2.2 MiB | 38,923 | 6,381,309 rows/s |
 
 ### Changes to the engine
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| ChangeAmbiguityCheckJoin | 51.28 ms | 72.0 MiB | 325,638 |  |
-| ChangeLazyRecursiveLimit | 358.1 µs | 624.9 KiB | 8,590 |  |
-| ChangeScriptWithParams | 62.8 µs | 197.2 KiB | 62 |  |
-| ChangePKUpdateMovesRow | 9.56 ms | 13.5 MiB | 184,308 |  |
+|---|---:|---:|---:|:---|
+| ChangeAmbiguityCheckJoin | 56.5 µs | 46.0 KiB | 468 |  |
+| ChangeLazyRecursiveLimit | 437 µs | 643.9 KiB | 8,991 |  |
+| ChangeScriptWithParams | 48.1 µs | 154.8 KiB | 83 |  |
+| ChangePKUpdateMovesRow | 1.57 ms | 1.3 MiB | 1,035 |  |
 
-### Reading the numbers
+## HTTP, geo, B+tree
 
-* **Change log**: an insert with logging costs 1.8× an insert without it
-  (`LogInsertWithLog` vs `LogInsertWithoutLog`); a consumer reads about 600,000
-  entries/s.
-* **Events**: 86 µs to emit, 0.36 ms to emit inside a transaction (outbox),
-  0.63 ms for a poll + ack. A consumer group handles about 1,500 events/s with
-  one worker. **Four workers are slower than one on a small queue** (1,080 vs
-  1,530 events/s): every claim is a write, writes serialise, and the extra
-  workers mostly retry lost claims. Add workers for slow handlers, not for
-  throughput of tiny ones.
-* **Row-level security**: sessions cost about 1.4× on scans and 2× on verified
-  updates. **A point lookup through a session reads the whole table**: 7.5 ms
-  vs 2.5 µs on 10,000 rows with a mask (about 0.8 ms without one). The policy
-  is a CTE that shadows the table, the engine materialises it before the outer
-  `WHERE id = ?` can apply, and the generic row path costs about 0.7 µs per row.
-  Use sessions for report-style reads, not for hot point lookups on large
-  tables, until predicates can be pushed into the shadow CTE.
-  Enforcing policies on plain handles adds 2.2 µs to a statement on an
-  unprotected table (it tokenises the SQL).
-* **Temporal tables**: history roughly 2.5× the cost of an update; `AS OF`
-  queries cost a pass over the history table (1.9 ms for 300 rows × 4
-  versions).
-* **Branches**: no gain below about 20,000 rows, where the fixed cost
-  (checkpoint, locking, the catalog) dominates. At 123 MB (60,000 rows of 1 KB)
-  creating a branch with hard links took 79 ms against 262 ms for backup +
-  restore, and the branch shares those files on disk instead of duplicating
-  them.
-* **Views**: the incremental aggregate view is 5× cheaper than recomputing
-  (1.7 ms vs 9.0 ms). **The diff-refreshed materialized view is 3× slower than
-  a recompute** (29.7 ms vs 9.0 ms) because it recomputes the query, reads the
-  stored table and then writes the differences; it saves writes, not reads.
-* **Live queries**: a single-table live query costs the update itself plus
-  about 1 ms to maintain (32 ms at 20,000 rows, almost all of it the engine's
-  update). A live query over a join re-runs the join: 5.4 s per event on a 2,000-row
-  self-join when this was measured, 12 ms after the hash join (see below).
-* **Cache**: a hit is 3 µs against 7.6 ms for the 10,000-row aggregate
-  (2,500×); the `CacheWriteInvalidationOverhead` row is an update on a 1,000-row table with the cache enabled, to compare with `TemporalUpdateWithoutHistory`-style plain updates.
-* **Advisor**: recording statements costs 3%. A pass of the auto-indexer
-  costs 0.12 ms.
-* **Search**: 5,000 rows scored in 6 ms (text), 24 ms (32-dimension cosine),
-  32 ms (hybrid with sort) or 23 ms (fuzzy), i.e. 150,000–800,000 rows/s.
+### HTTP
 
-## HTTP
-
-Over a loopback `httptest` server, including JSON encoding and one TCP round
-trip per call.
+Over a loopback `httptest` server, including JSON encoding and one TCP round trip per call.
 
 | Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
-|---|---:|---:|---:|---|
-| HTTPQueryPoint | 66.6 µs | 10.9 KiB | 144 |  |
-| HTTPQueryPointViaSession | 145.8 µs | 95.4 KiB | 746 |  |
-| HTTPEventsEmit | 134.7 µs | 34.2 KiB | 232 |  |
-| HTTPEventsPollAck | 760.3 µs | 448.6 KiB | 4,084 |  |
-| HTTPSyncPush100Entries | 12.68 ms | 6.4 MiB | 49,172 | 10,464 entries/s |
-| HTTPAsOf | 416.8 µs | 401.4 KiB | 4,421 |  |
-
-A request through a session costs 2.3× a plain one (the policy rewrite and the
-CTE). Pushing 100 change-log entries takes 10–16 ms (6,000–10,000 entries/s).
-
-## Problems the benchmarks found and fixed
-
-These were measured, then fixed in this change (before → after):
-
-| Benchmark | Before the fix | After | Speed-up |
-|---|---:|---:|---:|
-| EventsEmit | 76.5 µs | 86.0 µs | 1× |
-| EventsOutboxInTx | 412.7 µs | 362.4 µs | 1× |
-| EventsPollAck | 12.66 ms | 629.6 µs | 20× |
-| EventsConsume1Worker | 32.80 s | 195.49 ms | 168× |
-| EventsConsume4Workers | 37.13 s | 279.43 ms | 133× |
-| SyncReplicate1000Changes | 364.25 ms | 40.73 ms | 9× |
-| SyncBidirectional500Each | 1.14 s | 52.21 ms | 22× |
-| SyncCounterMerge500 | 222.41 ms | 21.67 ms | 10× |
-
-* Consumer-group claims joined `_cq_events` with `_cq_deliveries`, and the
-  engine's nested-loop join made each claim quadratic. Claims now scan the
-  events table by primary-key range from a per-group low-water mark and read
-  the delivery rows with one range query.
-* Sync looked up the destination's change log once per incoming entry. It now
-  reads it once per batch.
-* The exact edge-distance pass refined every edge; it now refines only edges
-  within 0.3% of the best planar candidate (all edges near the poles).
-* `integerPrimaryKeyColumn` wrote a per-table cache under a read lock, a data
-  race that the new cross-handle consumer test exposed. The cache saved
-  nothing measurable and is gone.
-
-## Engine fixes made after these measurements
-
-The benchmarks showed four problems in the engine itself. They are fixed;
-before and after, same machine and benchmark files:
-
-| Benchmark | Before | After | |
-|---|---:|---:|---:|
-| `CoreJoin1k` (1,000 × 1,000 equi-join) | 1.52 s | 5.4 ms | 280× |
-| `CoreUpdateByPK` (10,000 rows) | 9.7 ms | 0.19 ms | 50× |
-| `CoreUpdateSubqueryWhere` (2,000 rows) | 7.2 s | 2.9 ms | 2,500× |
-| `ChangeAmbiguityCheckJoin` (200 × 200) | 51 ms | 0.89 ms | 58× |
-| `LiveUpdateLatencyRerun2k` (live query over a join) | 5.4 s | 12 ms | 440× |
-| `TemporalUpdateWithHistory` | 14.9 ms | 0.43 ms | 35× |
-| `LogUpdateWithLog` | 4.7 ms | 0.23 ms | 20× |
-| `SecRawUpdate` (UPDATE ... WHERE id = ? AND grp = ?) | 3.6 ms | 0.045 ms | 80× |
-| `ChangePKUpdateMovesRow` | 9.6 ms | 1.8 ms | 5× |
-
-* **Hash join.** The equality conjuncts of `ON` / `USING` (and of the `WHERE`
-  of comma-separated sources) index one side by key; every candidate pair still
-  goes through the full original predicate, so results, order and outer-join
-  behaviour are those of the nested loop. It is skipped when keys are not
-  safely hashable (mixed types, BLOBs, non-binary collations).
-* **Updates.** `UPDATE ... SET v = ? WHERE id = ?` sliced the argument list, so
-  the primary-key lookup failed and every row was scanned and copied. Equality
-  conjuncts inside `AND` now narrow the candidate rows too, and `OLD.` / `NEW.`
-  values in a trigger count as constants (history and log triggers use this).
-* **Uncorrelated subqueries** run once per statement instead of once per row
-  (static correlation check; anything it cannot prove independent still runs per
-  row; trigger steps clear the cache).
-* Two wrong-result bugs found while testing the join: `ORDER BY ja.id, jb.id`
-  with two output columns named `id` sorted by the wrong one, and a join's `ON`
-  ignored column collations (`COLLATE NOCASE`).
-
-Still slow: `CoreGroupBy10k` (9 ms, the generic path builds a map per row) and
-`CoreScriptThreeStatements` (the price of atomic scripts).
-
-## Replicated database (`cluster`)
-
-Three nodes in one process over the in-memory network (a send and its reply
-each cross it), Raft log in memory unless noted. Writes are sequential from one
-client.
-
-| Benchmark | Result |
-|---|---|
-| `ClusterExecSingleNode` | 0.41 ms/write (2,400 writes/s) |
-| `ClusterExec3NodesMemoryLog` | 0.39 ms/write (2,600 writes/s) |
-| `ClusterExec3NodesDurableLog` (log in a cqlite database) | 0.75 ms/write (1,300 writes/s) |
-| `ClusterExec5NodesMemoryLog` | 0.41 ms/write (2,400 writes/s) |
-| `ClusterLinearizableRead` | 0.13 ms |
-| `ClusterStaleRead` | 2.4 µs |
-
-A write costs the same on 1, 3 or 5 nodes here because the in-memory network
-has no latency; over real links add one round trip to the slowest quorum
-member. Most of the 0.4 ms is applying the statement in a transaction that also
-records the applied index. A linearizable read costs one heartbeat round
-(confirming leadership with a quorum) and no log entry.
-
-## Sharding (`shard`)
-
-Four in-process shards (no network) against one database holding the same rows
-(`make bench-shard`; 4,000 customers, 20,000 orders unless noted). The router
-runs shard queries in parallel, so the scatter gains come from using several
-cores; over a network each shard adds a round trip.
-
-| Benchmark | Router | One database | |
-|---|---:|---:|---|
-| Point read by shard key | 5.3 µs | 2.5 µs | router adds ~2.8 µs (parse and plan) |
-| `ORDER BY ... LIMIT 20` over all shards | 15.7 ms | 52 ms | 3.3× |
-| `GROUP BY` with count, sum, avg | 8.0 ms | 20 ms | 2.5× |
-| Co-located join + `GROUP BY` | 37 ms | 97 ms | 2.6× |
-| Subquery (gathered to the router) | 536 ms | 425 ms | the fallback moves the data |
-| Point `UPDATE` on an unindexed column | 0.69 ms | 2.4 ms | each shard scans a quarter of the rows |
-
-Scan scaling (one aggregate over 100,000 rows, 10 cores): 1 shard 135 ms,
-2 shards 82 ms, 4 shards 43 ms, 8 shards 36 ms.
-
-Writes: a transaction on one shard takes 1.3 ms; the same statements spread over
-two shards take 3.0 ms (two-phase commit adds a validating run, a decision
-record and a commit on each shard). Bulk inserts of 100 rows per statement run at
-19,000 rows/s on one shard and 18,000 rows/s over four shards: the spread
-inserts are atomic (two-phase) and the per-statement work is dominated by the
-engine's insert path, so sharding does not speed up this particular load.
-
-Joins and filters (engine, `make bench` core set): `CoreJoinPointFilter`
-(`c JOIN o ON o.cid = c.id WHERE c.id = ?`, 4,000 x 20,000 rows, index on
-`o.cid`) went from 17 ms to 29 µs. Two changes: WHERE conjuncts on one table
-(`=`, ranges, `IN`, `BETWEEN`) are applied while that table is read, using the
-primary key or an index for equalities; and when the left side has at most 64
-rows, the right table is read through its index on the ON column instead of
-being materialised. Without an index on the join column the right side is still
-read in full: the router benchmark above (`orders.customer_id` has no index)
-takes 16.9 ms on one database and 3.9 ms on a shard, down from 96 ms and 22 ms
-(the filter on `customers` is pushed, the orders scan is not).
-
-## Graph (`graph`)
-
-5,000 nodes, 25,000 edges, in-memory (`go test ./graph -bench Match`).
-
-| Query | Time |
-|---|---:|
-| `(a)-[:KNOWS]->(b) WHERE id(a) = $id` | 0.12 ms |
-| two hops from one node, `count(DISTINCT c)` | 0.55 ms |
-| reachable in 1..3 hops from one node | 74 ms |
-| `(a:Person)-[:KNOWS]->(b) WHERE b.age > 70`, count (all edges) | 332 ms |
-| `ShortestPath` between two nodes (BFS over indexed edge lookups) | 12 ms |
-
-What the first numbers needed: `WHERE` conjuncts that mention only the start node
-of a variable-length path are pushed into the recursive CTE's seed (reach 1..3
-was 29.7 s, a walk from every node), and a single-table SELECT now narrows by
-any indexed conjunct of its WHERE, not only a top-level equality (`src = ? AND
-type IN (...)` scanned the edge table: shortest path 12.7 s, now 12 ms). The
-property filter row is the cost of `json_extract` on every row (about 13 µs);
-properties you filter on constantly belong in a column or an expression index.
-
-## LSM store (`lsm`)
-
-One goroutine, default options (4 MiB memtable, WAL without fsync per write),
-32-byte values (`make bench` style: `go test ./lsm -bench .`).
-
-| Benchmark | Result |
-|---|---|
-| sequential `Put` | 3.0 µs (330,000/s) |
-| random `Put` | 3.8 µs |
-| `Write` of 1,000-put batches | 1.1 million puts/s |
-| `Get`, present (300,000 keys, several files) | 6.2 µs (one 4 KB block read and decoded; there is no block cache) |
-| `Get`, absent | 0.27 µs (key-range and bloom filter checks) |
-| scan of 1,000 keys | 151 µs |
-
-## Column store (`columnar`)
-
-500,000 rows (int, int, float, text, bool, text) in the column store and in a
-cqlite row table; 11 bytes/row encoded against ~40 raw. Same SQL on both
-(`go test ./columnar -bench Analytics`).
-
-| Query | Column store | Row store |
-|---|---:|---:|
-| `sum(amount), count(*)` | 3.1 ms | 450 ms |
-| filter two columns, `sum` | 0.76 ms | 672 ms |
-| `GROUP BY region` with count, avg | 1.6 ms | 549 ms |
-| `GROUP BY cat, region`, sum | 13.7 ms | 648 ms |
-| `id BETWEEN` a narrow range (zone maps skip 30 of 31 groups) | 0.20 ms | 559 ms |
-| append | 6.5 million rows/s | |
-
-The row store's numbers are the engine's generic scan (about 1 µs per row), so the
-ratio says how much a column layout, typed loops and pruning buy; it is not a
-claim about other databases.
-
-### The column store as a SQL table
-
-The same aggregates through SQL on `CREATE VIRTUAL TABLE ... USING columnar`
-and on a row table, 200,000 rows (`go test -bench CoreColumnarSQL`):
-
-| Query | Columnar table | Row table |
-|---|---:|---:|
-| `sum(amount), count(*)` | 3.9 ms | 159 ms |
-| `GROUP BY region` with count, avg, filter | 2.1 ms | 248 ms |
-| `count(*)` over a narrow `id BETWEEN` | 1.6 ms | 198 ms |
-
-Decoded groups are cached by the identity of their BLOB, so the first query after
-a write or a restart pays the decode (gob, about a millisecond per 16,384-row
-group) and later ones do not. The standalone `columnar.Table` is faster still
-because it keeps groups in memory and prunes before decoding.
-
-## Sambandha vs traditional relationship (FK + JOIN) — 2026-12-21
-
-Dataset: 200 doctors, 2,000 patients, 50 drugs, 10 hospitals,
-10,000 prescriptions. Traditional = normalized tables, FK indexes,
-hand-written JOINs. Sambandha = one relation fact, path query.
-Shared VM, Go 1.25.5, benchtime 100x (SQLite) / 50x (cQlite SQL).
-Directional only; rerun on target hardware.
-
-### vs SQLite (mattn/go-sqlite3, synchronous OFF)
-
-| Workload | SQLite JOIN | Sambandha path | Ratio |
-|---|---:|---:|---:|
-| Doctor+drug -> patients | 85,747 ns | 98,977 ns | 0.87x (SQLite ahead) |
-| Group-by doctor SUM/COUNT | 4,291,626 ns | 6,632,542 ns | 0.65x (SQLite ahead) |
-| Multi-hop distinct drugs | 146,199 ns | 492,437 ns | 0.30x (SQLite ahead) |
-| Insert relationship | 408,600 ns | 52,160 ns | 7.8x Sambandha |
-
-### vs cQlite SQL (same engine, traditional tables + JOIN)
-
-| Workload | cQlite JOIN | Sambandha path | Ratio |
-|---|---:|---:|---:|
-| Doctor+drug -> patients | 203,749,376 ns | 98,510 ns | ~2068x Sambandha |
-| Group-by doctor SUM/COUNT | 132,138,267 ns | 5,738,856 ns | ~23x Sambandha |
-| Multi-hop distinct drugs | 130,664,885 ns | 433,820 ns | ~301x Sambandha |
-| Insert relationship | 512,196 ns | 73,249 ns | 7.0x Sambandha |
-
-Honest reading: cQlite's current JOIN execution is the weak baseline
-(it does not use the FK indexes effectively for these joins);
-SQLite's mature join planner still beats Sambandha on read queries
-at this scale, while Sambandha insert (one statement, no ID plumbing,
-delta commit) beats both. Reproduce:
-`go test ./benchmark -run XXX -bench 'SQLiteTraditional|Sambandha.*VsSQLite'`
-and `go test ./sambandha -run XXX -bench 'Traditional|Sambandha'`.
-
-### v2.5.0 columnar execution (median of 3 runs, benchtime 300x)
-
-| Workload | SQLite JOIN | Sambandha path | Ratio |
-|---|---:|---:|---:|
-| Doctor+drug -> patients | 81,692 ns | 76,310 ns | 1.07x Sambandha |
-| Group-by doctor SUM/COUNT | 3,889,245 ns | 2,400,186 ns | 1.62x Sambandha |
-| Multi-hop distinct drugs | 136,977 ns | 139,432 ns | tie (shared-VM noise; separate 500x runs: 87us vs 139us) |
-| Insert relationship | 319,531 ns | 56,665 ns | 5.6x Sambandha |
-
-## One-million-row load and query run — 2026-12-21
-
-Ran `BenchmarkScale` with `BENCH_SCALES=1000000 BENCH_CQLITE_MAX=1000000` and
-`-benchtime=1x` on a 13th Gen Intel Core i9-13900K host. All seven result
-comparisons passed against SQLite. This is a single run, so use it to find
-bottlenecks rather than as a stable cross-engine ranking.
-
-| Engine/workload | Time | Allocated bytes | Allocations |
-|---|---:|---:|---:|
-| cQlite load 1M rows | 2.99–3.01 s | — | — |
-| Sambandha load 1M rows | 14.97–15.13 s | +2,634 MB live heap | — |
-| cQlite joined point query, before fast aggregate change | 6.59 s | 9.14 GB | 46.4M |
-| cQlite group by doctor, before fast aggregate change | 4.95 s | 5.59 GB | 40.2M |
-| cQlite group by drug, before fast aggregate change | 5.28 s | 5.31 GB | 36.0M |
-| cQlite filtered group, before fast aggregate change | 6.60 s | 9.52 GB | 47.1M |
-| cQlite scalar sum/count/avg/min/max, before fast aggregate change | 1.27 s | 2.81 GB | 20.0M |
-| cQlite having, before fast aggregate change | 6.08 s | 7.91 GB | 41.2M |
-| cQlite multi-hop join, before fast aggregate change | 4.33 s | 7.01 GB | 51.7M |
-| cQlite scalar sum/count/avg/min/max, after fast aggregate change | 38.1 ms | 22.6 KB | 47 |
-
-The scalar-aggregate follow-up reloaded all three engines and again passed all
-seven cross-engine result checks. The scalar aggregate now scans positioned
-values directly. Generic joins and grouped queries still allocate multiple
-gigabytes at one million rows and remain major scalability blockers.
-
-### Allocation work and 2026-12-21 follow-up
-
-The latest run used the same i9-13900K host, 100k and 1M rows, and `-benchtime=1x`.
-It passed all seven result comparisons at both sizes. Load memory is Go heap and
-does not include cgo SQLite allocations. It records live heap after GC plus
-cumulative Go allocations during load.
-
-| Engine/load | Rows | Time | Process heap increase | Process live heap after load | Go allocated | Go allocations |
-|---|---:|---:|---:|---:|---:|---:|
-| SQLite | 100k | 0.68 s | 0.8 MB | 0.8 MB | 50.2 MB | 1.46M |
-| Sambandha | 100k, parser arena and hashed unique index | 1.71 s | 175.3 MB | 176.2 MB | 640.8 MB | 10.52M |
-| cQlite | 100k, positional indexed rows and argument arena | 0.33 s | 35.4 MB | 190.9 MB | 208.2 MB | 1.49M |
-| SQLite | 1M | 6.81 s | 0.8 MB | 0.8 MB | 501.0 MB | 14.60M |
-| Sambandha | 1M, before history sharing | 13.37 s | 2,615.1 MB | 2,615.9 MB | 8,723.2 MB | 158.36M |
-| Sambandha | 1M, parser arena and hashed unique index | 11.28 s | 1,713.9 MB | 1,714.7 MB | 6,481.0 MB | 105.16M |
-| cQlite | 1M, positional indexed rows and chunked argument/position arenas | 3.01 s | 311.6 MB | 1,833.8 MB | 4,044.4 MB | 25.52M |
-
-Recent cQlite query results (single execution, after aggregate fast paths):
-
-| Query | Rows | Time | Bytes/op | Allocs/op |
-|---|---:|---:|---:|---:|
-| Scalar sum/count/avg/min/max | 1M | 123.5 ms | 22.6 KB | 47 |
-| Group by doctor | 1M | 111.7 ms | 16.5 MB | 2,804 |
-| Group by drug with average | 1M | 38.1 ms | 43.5 KB | 469 |
-| Joined patient lookup, before in-place join merge | 1M | 5.24 s | 7.88 GB | 40.35M |
-| Joined patient lookup, after in-place join merge | 100k | 559 ms | 661 MB | 3.63M |
-| Joined patient lookup, after map capacity correction | 100k | 507 ms | 531 MB | 3.63M |
-| Joined patient lookup, after map capacity correction | 1M | 3.30 s | 5.31 GB | 36.31M |
-| Joined patient lookup, after projection pruning | 100k | 502 ms | 355 MB | 3.31M |
-| Joined patient lookup, after projection pruning | 1M | 2.92 s | 3.55 GB | 33.12M |
-| Joined patient lookup, after key-form and rowid pruning | 100k | 237–248 ms | 128 MB | 1.79M |
-| Joined patient lookup, after key-form and rowid pruning | 1M | 1.48–1.61 s | 1.28 GB | 17.91M |
-| Joined patient lookup, after key-form and rowid pruning | 2M | 2.75 s | 2.55 GB | 35.81M |
-| Joined patient lookup, with inner-join filter propagation | 100k | 64.5–69.0 ms | 12.1 MB | 200k |
-| Joined patient lookup, with inner-join filter propagation | 1M | 206 ms | 117 MB | 1.99M |
-| Joined patient lookup, with inner-join filter propagation | 2M | 370–564 ms | 234 MB | 3.97M |
-| Multi-hop join, with propagated filter and IN set | 100k | 88.2 ms | 5.8 MB | 45.7k |
-| Multi-hop join, with propagated filter and IN set | 1M | 323 ms | 58.7 MB | 454k |
-| Multi-hop join, with propagated filter and IN set | 2M | 596–832 ms | 118.7 MB | 908.6k |
-| Grouped COUNT with supported HAVING fast path | 100k | 5.3 ms | 2.2 MB | 1.86k |
-| Grouped COUNT with supported HAVING fast path | 1M | 107 ms | 16.6 MB | 3.21k |
-| Grouped COUNT with supported HAVING fast path | 2M | 85–237 ms | 33.0 MB | 4.74k |
-
-The one-candidate join merge reduced the 100k lookup from the immediately
-preceding run's 689 ms / 788 MB / 4.04M allocations to 559 ms / 661 MB / 3.63M.
-The SQL join executor still builds map-backed row contexts; the 1M generic join
-workloads remain too allocation-heavy for billion-row targets. Projection
-pruning cuts lookup allocations by about one third at both tested sizes, while
-runtime improves modestly. Only referenced bare/qualified keys are now stored
-in join row contexts, and rowid aliases are omitted unless referenced. Inner
-join equalities now propagate filters from WHERE-constrained dimensions into
-fact scans; large IN filters use prebuilt scalar key sets, and propagation
-falls back without truncating key lists above the cap. At 1M rows this cut the
-joined lookup to 117 MB / 1.99M allocations and multi-hop join to 58.7 MB /
-454k allocations. A regression test checks that a key set over the cap returns
-all 5,000 matching rows.
-Sambandha's
-history sharing cut its 1M live heap delta by 836 MB and load allocations by
-835 MB. These results are measured improvements, not evidence of billion-row
-readiness.
-
-### Two-million-row stress run — 2026-12-21
-
-Reran the complete load and seven-query correctness gate at 2M rows after the
-current cQlite and Sambandha changes. All comparisons against SQLite passed.
-SQLite loaded in 13.57 s, Sambandha in 22.75 s (3,514.4 MB live Go heap,
-13.47 GB allocated, 210.30M allocations), and cQlite in 5.69 s (623.0 MB heap
-increase, 3,667.4 MB cumulative process live heap, 7.99 GB allocated,
-51.13M allocations). cQlite's joined lookup took 469 ms and allocated 234 MB
-across 3.97M allocations; multi-hop took 496 ms and allocated 118.7 MB across
-908.6k allocations; grouped COUNT with HAVING took 179 ms and allocated 33.0 MB
-across 4.74k allocations. The run completed without an out-of-memory failure. This
-confirms scaling through 2M only; it does not establish billion-row capacity.
-
-### Remaining scale blockers
-
-The measured load heap is still too large for a billion-row target. Linear
-extrapolation from the 1M and 2M runs gives roughly 337 GB of cQlite live heap
-and 1.75 TB of Sambandha live heap per billion rows. These are estimates from
-two points, not billion-row test results.
-
-cQlite still keeps row versions and runtime index structures in Go memory;
-positional storage reduced per-row overhead but did not add partitioned or
-out-of-core query execution. Several general joins and aggregates still build
-large row-context or group maps, while fast paths cover only specific query
-shapes. Sambandha still retains a Node and field/link maps for each fact, and
-its JSON transaction payload is materialized in memory before hashing. Schema
-catalog scaling for billions of tables or columns has not been tested. These
-remain the next architectural work items before a billion-scale capacity claim
-can be made.
-
-The supported `GROUP BY ... HAVING COUNT(*) <op> constant-or-parameter` path
-also avoids constructing a row map per fact: at 1M it took 74.8 ms and
-allocated 16.6 MB / 3.21k objects, versus the prior generic path's 896 ms and
-611 MB / 9.82M allocations. Other HAVING forms still use the generic executor.
-
-Sambandha MERGE checks indexed natural-key candidates directly without a
-temporary result slice or probe map. A statement-local parser arena reuses
-nested object and field storage, unique relation keys use fixed-size hashes
-with exact collision checks, and commit hashing no longer copies the entire
-serialized record. At 100k rows, load allocations fell to 641 MB / 10.52M and
-live heap to 176 MB. At 2M rows, the current load used 13.47 GB of allocations
-and retained 3.51 GB. This is a measured reduction, but retained heap still
-rules out claiming billion-row readiness. cQlite now stores non-unique indexed
-rows positionally and copies transaction arguments into chunked storage. At
-2M this cut load allocations from 8.80 GB / 58.33M to 8.04 GB / 51.19M; its
-live heap increase rose from 623 MB to 673 MB, trading retained arena space
-for fewer allocations.
-
-Ordinary cQlite rows with no uniqueness, foreign-key or check constraint now
-retain only positional values, including rows with non-unique indexes. The
-1M cQlite heap contribution measured about 119 MB. Checkpoint/reopen and
-indexed-lookup tests pass. Validation still creates a temporary input map, so
-cumulative cQlite load allocations did not change.
-
-The position arena starts with a small chunk for one-row transactions and uses
-larger chunks after that on bulk workloads. At 1M rows it reduced cQlite's live
-heap increase from 336.5 MB to 311.6 MB; at 2M rows, from 672.8 MB to 623.0 MB.
-Load object counts changed only slightly, so this is a retained-memory
-improvement, not a solution to the per-row allocation rate.
-
-Sambandha history entries share field/link maps with live nodes until a later
-mutation, which detaches the live maps. Its 1M load retained 836 MB less heap
-and allocated 835 MB fewer bytes after this change. The B+ tree delete path
-removes entries and prunes empty nodes locally instead of rebuilding the full
-tree. Sambandha node creation sizes field/link maps from the node kind and only
-creates a field map when fields exist. Its warm relationship insert benchmark
-went from 16.9 KB / 177 allocs to 8.3 KB / 133 allocs per operation. The
-focused Go suites and scale correctness gates passed. A prior full-repository test run still had SQLite parity failures for
-FTS5 availability, `mod`, `%U`, Unicode case/LIKE behavior, and UNIQUE handling;
-the UNIQUE failure reproduced with the original B+ tree implementation.
-
-Reproduce the full initial run from the `benchmark` module with:
-`BENCH_SCALES=1000000 BENCH_CQLITE_MAX=1000000 go test . -run '^$' -bench 'BenchmarkScale/rows=1000000$' -benchtime=1x -timeout=60m -v`.
-To rerun only scalar aggregate timing plus the full correctness checks, use
-`-bench 'BenchmarkScale/rows=1000000/sum_all$'`.
+|---|---:|---:|---:|:---|
+| QueryPoint | 57.7 µs | 11.1 KiB | 144 |  |
+| QueryPointViaSession | 156 µs | 107.0 KiB | 806 |  |
+| EventsEmit | 146 µs | 74.7 KiB | 262 |  |
+| EventsPollAck | 1.20 ms | 934.8 KiB | 5,284 |  |
+| SyncPush100Entries | 5.39 ms | 1.7 MiB | 21,765 | 18,546 entries/s |
+| AsOf | 299 µs | 140.0 KiB | 1,454 |  |
+
+### Geo
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| GeoParsePolygon | 1.3 µs | 720 B | 9 |  |
+| GeoContainsPolygon | 26 ns | 0 B | 0 |  |
+| GeoDistanceOutsidePolygon | 1.3 µs | 0 B | 0 |  |
+| GeoDistanceLargeRing | 189 µs | 0 B | 0 |  |
+| GeoDistanceNearPole | 11.5 µs | 0 B | 0 |  |
+| GeoAntimeridianParse | 1.6 µs | 1.6 KiB | 24 |  |
+| GeoAntimeridianContains | 9.9 ns | 0 B | 0 |  |
+| ContainsBigRing/slab | 28 ns | 0 B | 0 |  |
+| ContainsBigRing/naive | 66.5 µs | 0 B | 0 |  |
+
+### B+tree
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| Delete100k | 22.17 ms | 0 B | 0 |  |
+
+## Distributed and specialised stores
+
+### Replicated database (`cluster`)
+
+Three nodes in one process over an in-memory network; the Raft log is in memory unless the name says Durable.
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| ExecSingleNode | 126 µs | 207.6 KiB | 289 | 7,944 writes/s |
+| Exec3NodesMemoryLog | 269 µs | 633.2 KiB | 859 | 3,723 writes/s |
+| Exec3NodesDurableLog | 548 µs | 1.2 MiB | 1,291 | 1,824 writes/s |
+| Exec5NodesMemoryLog | 368 µs | 1.0 MiB | 1,421 | 2,720 writes/s |
+| LinearizableRead | 140 µs | 1.9 KiB | 22 |  |
+| StaleRead | 2.7 µs | 1.2 KiB | 11 |  |
+
+### Sharding (`shard`)
+
+Four in-process shards against one database holding the same rows (4,000 customers, 20,000 orders).
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| PointRead/router | 5.6 µs | 12.2 KiB | 49 |  |
+| PointRead/single | 2.5 µs | 1.0 KiB | 10 |  |
+| PointJoin/router | 348 µs | 68.7 KiB | 281 |  |
+| PointJoin/single | 1.30 ms | 174.0 KiB | 209 |  |
+| ScatterOrderLimit/router | 1.30 ms | 69.5 KiB | 706 |  |
+| ScatterOrderLimit/single | 4.68 ms | 11.5 KiB | 134 |  |
+| AggregateGroupBy/router | 1.91 ms | 61.0 KiB | 741 |  |
+| AggregateGroupBy/single | 6.01 ms | 9.5 KiB | 125 |  |
+| ColocatedJoinAggregate/router | 6.07 ms | 19.1 MiB | 287,632 |  |
+| ColocatedJoinAggregate/single | 17.72 ms | 19.3 MiB | 287,030 |  |
+| GatherFallback/router | 310 ms | 515.1 MiB | 375,325 |  |
+| GatherFallback/single | 213 ms | 456.7 MiB | 98,557 |  |
+| AggregateScaling/shards=1 | 39.30 ms | 21.4 KiB | 156 |  |
+| AggregateScaling/shards=2 | 20.08 ms | 31.6 KiB | 348 |  |
+| AggregateScaling/shards=4 | 10.33 ms | 47.8 KiB | 586 |  |
+| AggregateScaling/shards=8 | 8.16 ms | 80.0 KiB | 1,060 |  |
+| PointWrite/router | 571 µs | 753.3 KiB | 9,043 |  |
+| PointWrite/single | 1.92 ms | 2.2 MiB | 34,538 |  |
+| TwoShardTransaction/two-phase | 2.01 ms | 4.1 MiB | 37,191 |  |
+| TwoShardTransaction/one-shard | 1.05 ms | 1.3 MiB | 17,551 |  |
+| BulkInsert/shards=1 | 633 µs | 502.2 KiB | 2,019 | 157,978 rows/s |
+| BulkInsert/shards=4 | 1.82 ms | 3.9 MiB | 9,339 | 54,831 rows/s |
+
+### Graph (`graph`)
+
+5,000 nodes, 25,000 edges.
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| neighbours-by-id | 57.9 µs | 44.6 KiB | 633 |  |
+| two-hop-by-id | 336 µs | 296.5 KiB | 5,371 |  |
+| reach-1..3 | 36.56 ms | 18.5 MiB | 622,022 |  |
+| filter-count | 131 ms | 102.2 MiB | 1,877,711 |  |
+| shortest-path | 12.45 ms | 8.6 MiB | 112,142 |  |
+
+### LSM store (`lsm`)
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| PutSequential | 2.8 µs | 718 B | 10 |  |
+| PutRandom | 3.3 µs | 719 B | 10 |  |
+| PutBatch1000 | 830 µs | 1.0 MiB | 8,973 | 1,963,007 puts/s |
+| GetHit | 6.3 µs | 18.1 KiB | 141 |  |
+| GetMiss | 277 ns | 328 B | 7 |  |
+| Scan1000 | 154 µs | 382.6 KiB | 5,295 |  |
+
+### Column store (`columnar`)
+
+500,000 rows in the column store and in a cQlite row table.
+
+| Benchmark | Time/op | Memory/op | Allocs/op | Throughput |
+|---|---:|---:|---:|:---|
+| sum/columnar | 4.72 ms | 18.8 MiB | 958,947 |  |
+| sum/rowstore | 10.23 ms | 2.3 KiB | 24 |  |
+| filter-sum/columnar | 1.69 ms | 16.4 MiB | 53,975 |  |
+| filter-sum/rowstore | 33.54 ms | 2.2 KiB | 31 |  |
+| group-by-text/columnar | 2.13 ms | 7.4 MiB | 460,300 |  |
+| group-by-text/rowstore | 154 ms | 15.6 KiB | 134 |  |
+| group-by-two/columnar | 21.80 ms | 55.5 MiB | 2,812,399 |  |
+| group-by-two/rowstore | 177 ms | 90.1 KiB | 795 |  |
+| range-prune/columnar | 180 µs | 375.0 KiB | 2,020 |  |
+| range-prune/rowstore | 119 ms | 11.2 KiB | 82 |  |
+| Append | 1.69 ms | 3.0 MiB | 47,368 | 5,912,513 rows/s |
+
+## Remaining gaps
+
+What is known to be slower, larger or unbounded, with the measurement that shows it. Everything above this section is
+current; this section is what is left.
+
+### Done since the last version of this file
+
+| Problem | Before | Now |
+|---|---|---|
+| Autocommit `UPDATE t SET c = ? WHERE k = ?` at 200k rows | 11.3 MB, 2.5 ms | 958 B, 34 µs (flat at any size) |
+| `GROUP BY` / `ORDER BY … LIMIT` memory at 200k rows | 84 MB / 97 MB | 105 KiB / 8.2 KiB |
+| `BEGIN; UPDATE; INSERT; COMMIT` at 200k rows | 52 MB, 20 ms (indexed: 38 MB, 42 ms) | 375 KiB, 0.2 ms |
+| Resident bytes per row | 614 | 231 |
+| Table or index larger than memory | impossible | `Options.MemoryLimit` (rows and index leaves spill) |
+| Open of a table with several checkpoint segments | merged every record in memory | streamed through the spill store |
+| Checkpoint of index pages | one record slice per index (whole table) | streamed |
+| `UPDATE t SET id = ?` onto an existing key | succeeded silently | `unique constraint failed` |
+| Path lookup at 100k rows (join through composite indexes) | 19.2 ms | 0.20 ms (SQLite 0.38 ms) |
+| Multi-hop at 100k rows | 31.6 ms | 0.85 ms (SQLite 0.34 ms) |
+| `group where` at 100k rows (3-table join, filtered) | 35.8 ms, 28.5 MiB, 442k allocs | 2.4 ms, 1.2 MiB, 722 allocs (SQLite 1.6 ms) |
+| Event consumer, 300 events (`EventsConsume1Worker`) | 500 events/s, 647 MiB, 4.1M allocs | 2,180 events/s, 83 MiB, 353k allocs |
+| Autocommit statement losing an optimistic conflict | `ErrConflict` to the caller (lost `CREATE TABLE`, failed `INSERT`) | re-run on fresh state; starved statements take the write gate |
+| Row-store diff when stores share no lineage, or with staged rows | copied the table into slices, map of row copies | reads rows in place, map of 8-byte positions |
+| `insert one` at 100k rows | 41 allocs, 2.7 KB | 28 allocs, 1.8 KB (index keys built without intermediate strings) |
+
+Found and fixed while regenerating this file (measured against the previous commit on the same machine): updates on tables with
+triggers rebuilt the table's runtime structures on every statement (`TemporalUpdateWithHistory` 1.47 ms → 156 µs,
+the previous commit was 282 µs), and a chunk copy cloned every row's value map (fixed by cloning on first write per row).
+
+### Still open
+
+1. **Joins outside the tuple pipeline.** Inner joins on column equalities with a per-table WHERE and either aggregates over
+   columns or a plain column list now run as a tuple pipeline (`sql_joinpipe.go`): the table with the fewest candidate rows
+   drives, the others are reached by index probe or a hash built once, columns are read from positional row values, and
+   the result folds into the streaming aggregate, so nothing is allocated per joined row. At 100k rows `group where` is
+   2.4 ms (SQLite 1.6 ms), `multi hop` 0.85 ms (0.34 ms), `path lookup` 0.20 ms (0.38 ms). Joins the pipeline declines
+   (outer joins, USING/NATURAL, expression arguments to aggregates, subqueries, views, non-binary collations, ORDER BY on
+   a non-aggregate list) still build one `map[string]any` per row and run in the order written.
+2. **Insert cost and allocation volume.** `insert one` is 1.3× slower than SQLite at 100k rows (10.3–12.3 µs against
+   8.3–9.7 µs) and allocates 28 times against 12; bulk insert in a transaction is 1.1× slower, 100 KB payloads 1.7×, and every
+   operation allocates 3–9× more than SQLite. What is left is the `[]any` row model and, per autocommit, a stat of the
+   checkpoint marker plus the WAL write. Typed column storage is the structural fix; it also takes resident memory from 231
+   B/row toward SQLite's 70. It rewrites every reader and writer of a row, so it is not part of this change.
+3. **Event consumers: about 2,180 events/s with one worker, 1,460 with four** (`EventsConsume1Worker`, `EventsConsume4Workers`; 83 MiB
+   and 353k allocations per 300-event run). Each claim is still several statements and a WAL record, so durable
+   at-least-once delivery costs roughly 0.45 ms an event; four workers contend on the same rows and are slower than one.
+4. **Memory limit, what it does not bound** (so a billion rows is still not a flag):
+   * the staged inserts and recorded statements of one open transaction stay in memory until it commits, and its commit
+     record is encoded in one buffer (a transaction is bounded by memory, a table is not);
+   * internal B+tree nodes and one small object per leaf stay resident (about 5 B per indexed row);
+   * a cold point read decodes a whole 256-row chunk or 64-entry leaf (`BenchmarkSpill/point-read` 151 µs);
+   * the only whole-table copy left is `rowStore.MarshalJSON`; the diff, R-tree and columnar virtual table iterate in place.
+5. **Concurrency.** The two races found earlier (a lost `CREATE TABLE` and a spurious `transaction conflict` on autocommit while
+   another goroutine writes) are fixed: an autocommit statement owns its transaction, so a lost optimistic conflict re-runs it
+   on fresh state, and after three losses it holds the write gate from begin to commit so a stream of short writers cannot
+   starve it (`TestAutocommitRetriesConflicts`). Explicit transactions still return `ErrConflict`, because the caller has
+   read the snapshot.

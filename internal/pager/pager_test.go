@@ -368,3 +368,35 @@ func TestPagerRejectsCorruptRecordOverflowPage(t *testing.T) {
 		t.Fatal("expected corrupt overflow page to fail")
 	}
 }
+
+func TestEachRecordMatchesReadRecords(t *testing.T) {
+	dir := t.TempDir()
+	p, err := Open(dir+"/r.pages", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var want []Record
+	for i := 0; i < 3000; i++ {
+		want = append(want, Record{Key: int64(i), Values: bytes.Repeat([]byte{byte(i)}, i%700)})
+	}
+	if err := p.WriteRecords(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.VerifyPages(); err != nil {
+		t.Fatal(err)
+	}
+	i := 0
+	if err := p.EachRecord(func(r Record) error {
+		if r.Key != want[i].Key || !bytes.Equal(r.Values, want[i].Values) {
+			t.Fatalf("record %d differs", i)
+		}
+		i++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if i != len(want) {
+		t.Fatalf("streamed %d of %d", i, len(want))
+	}
+}

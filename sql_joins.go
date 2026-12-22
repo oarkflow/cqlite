@@ -124,10 +124,17 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 	// proves the predicate. Avoid building a merged map and evaluating the same
 	// equality again for every result row.
 	exactEqui := false
+	var eqLeft, eqRight string
+	twoKeys := false
+	scratch := map[string]any{}
 	if be, ok := r.On.(*ast.BinaryExpr); ok && be.Op == lexer.EQ {
-		_, leftOK := joinKey(be.Left)
-		_, rightOK := joinKey(be.Right)
+		var leftOK, rightOK bool
+		eqLeft, leftOK = joinKey(be.Left)
+		eqRight, rightOK = joinKey(be.Right)
 		exactEqui = leftOK && rightOK
+		// Schema-qualified names (main.t.id) collapse onto the same key, so
+		// the two sides cannot be told apart without the full row.
+		twoKeys = leftOK && rightOK && eqLeft != eqRight && !deepIdent(be.Left) && !deepIdent(be.Right)
 	}
 	match := func(l, right rowContext) (bool, error) {
 		for _, c := range eqCols {
@@ -145,8 +152,23 @@ func buildJoinRows(s *persistedState, r *ast.JoinTable) ([]*catalog.Table, []row
 			if exactEqui && index != nil {
 				return true, nil
 			}
-			row := mergeRows(l, right)
-			v, err := evalExprState(s, r.On, row.Values, &binder{args: s.stmtArgs, state: s})
+			vals := map[string]any(nil)
+			if twoKeys {
+				// A plain `a = b` reads two keys: evaluate it on those two
+				// (right side wins, as in a merge) instead of cloning the row.
+				clear(scratch)
+				for _, k := range [2]string{eqLeft, eqRight} {
+					if v, ok := right.Values[k]; ok {
+						scratch[k] = v
+					} else if v, ok := l.Values[k]; ok {
+						scratch[k] = v
+					}
+				}
+				vals = scratch
+			} else {
+				vals = mergeRows(l, right).Values
+			}
+			v, err := evalExprState(s, r.On, vals, &binder{args: s.stmtArgs, state: s})
 			if err != nil {
 				return false, err
 			}
@@ -553,4 +575,10 @@ func sortedJSONKeys(m map[string]any) []string {
 		}
 	}
 	return keys
+}
+
+// deepIdent reports a schema-qualified column (db.table.col).
+func deepIdent(e ast.Expr) bool {
+	q, ok := e.(*ast.QualifiedIdent)
+	return ok && len(q.Parts) > 2
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/oarkflow/cqlite/internal/btree"
 	"github.com/oarkflow/cqlite/internal/catalog"
 	"github.com/oarkflow/cqlite/internal/pager"
 )
@@ -43,6 +44,9 @@ func (d *DB) loadTableSegments(name string, schema *catalog.Table, segs []uint64
 	}
 	if len(segs) == 1 {
 		return d.loadTablePagesLazy(name, schema, segs[0])
+	}
+	if d.mgr != nil {
+		return d.loadTableSegmentsStreaming(name, schema, segs)
 	}
 	merged := make(map[int64]pager.Record)
 	order := make([]int64, 0)
@@ -91,7 +95,7 @@ func (d *DB) writeTableSegment(name string, schema *catalog.Table, table *tableD
 	defer pg.Close()
 	byID := make(map[int64]rowVersion, len(ids))
 	if table != nil {
-		for _, row := range table.Rows {
+		for _, row := range table.Rows.All() {
 			if ids[row.RowID] {
 				byID[row.RowID] = row
 			}
@@ -149,7 +153,7 @@ func (d *DB) segmentCheckpointOK(name string, table *tableData) bool {
 	}
 	live := 0
 	if table != nil {
-		live = len(table.Rows) + len(table.Pending)
+		live = table.Rows.Len() + len(table.Pending)
 		if live == 0 {
 			live = table.baseRows
 		}
@@ -159,4 +163,67 @@ func (d *DB) segmentCheckpointOK(name string, table *tableData) bool {
 		return false
 	}
 	return true
+}
+
+// loadTableSegmentsStreaming merges checkpoint segments (newest wins, tombstones
+// delete) one record at a time. Decoded rows go straight into a spilling row
+// store and the rowid map is a spilling B+tree, so memory stays near the limit
+// however large the table is; the in-memory merge above holds every record.
+func (d *DB) loadTableSegmentsStreaming(name string, schema *catalog.Table, segs []uint64) (*tableData, error) {
+	td := &tableData{Rows: rowStore{mgr: d.mgr}}
+	where := btree.New() // rowid -> position
+	where.SetSpiller(d.mgr)
+	find := func(id int64) (int, bool) {
+		var pos int
+		var ok bool
+		where.View(encodeInt64Key(id), func(raw []byte) { pos, ok = decodeIntPosition(raw) })
+		return pos, ok
+	}
+	tombstones := 0
+	for _, gen := range segs {
+		pg, err := d.tablePagerFor(name, gen)
+		if err != nil {
+			return nil, err
+		}
+		err = pg.EachRecord(func(rec pager.Record) error {
+			pos, seen := find(rec.Key)
+			if string(rec.Values) == segmentTombstone {
+				if seen {
+					td.Rows.Mut(pos).Deleted = 1
+					tombstones++
+				}
+				return nil
+			}
+			row, derr := decodeRowVersionLazy(schema, rec.Values)
+			if derr != nil {
+				return derr
+			}
+			if seen {
+				td.Rows.Set(pos, row)
+				return nil
+			}
+			where.PutInt64(rec.Key, td.Rows.Len())
+			td.Rows.Append(row)
+			return nil
+		})
+		closeErr := pg.Close()
+		if err != nil {
+			return nil, fmt.Errorf("missing/corrupt checkpoint segment for %s generation %d: %w", name, gen, err)
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	if tombstones > 0 {
+		live := rowStore{mgr: d.mgr}
+		for _, row := range td.Rows.All() {
+			if row.Deleted == 0 {
+				live.Append(row)
+			}
+		}
+		td.Rows = live
+	}
+	td.deferRuntime = true
+	td.baseRows = td.Rows.Len()
+	return td, nil
 }

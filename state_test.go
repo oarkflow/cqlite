@@ -68,7 +68,7 @@ func TestStoredRowVersionKeepsNonUniqueIndexedRowsPositional(t *testing.T) {
 	if got := row.value(schema, "name"); got != "Ada" {
 		t.Fatalf("positional name = %#v, want Ada", got)
 	}
-	data := &tableData{Rows: []rowVersion{row}}
+	data := &tableData{Rows: newRowStore([]rowVersion{row})}
 	data.rebuildRuntime(schema)
 	if got := data.lookupIndexPositions("items_name_idx", runtimeIndexLookupKey(schema.Indexes[0], "Ada")); len(got) != 1 || got[0] != 0 {
 		t.Fatalf("indexed positions for Ada = %v, want [0]", got)
@@ -128,11 +128,11 @@ func TestTableDataPrimaryAndSecondaryRuntimeBTrees(t *testing.T) {
 		},
 		Indexes: []catalog.Index{{Name: "items_name_idx", Columns: []string{"name"}}},
 	}
-	data := &tableData{Rows: []rowVersion{
+	data := &tableData{Rows: newRowStore([]rowVersion{
 		newRowVersion(schema, 10, map[string]any{"id": int64(10), "name": "Ada"}, 1),
 		newRowVersion(schema, 20, map[string]any{"id": int64(20), "name": "Grace"}, 1),
 		newRowVersion(schema, 30, map[string]any{"id": int64(30), "name": "Ada"}, 1),
-	}}
+	})}
 	data.rebuildRuntime(schema)
 	if pos, ok := data.lookupRowID(20); !ok || pos != 1 {
 		t.Fatalf("lookup rowid = %d %v, want 1 true", pos, ok)

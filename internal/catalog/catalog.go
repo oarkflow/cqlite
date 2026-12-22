@@ -178,6 +178,19 @@ func sortedTriggerNames(m map[string]*Trigger) []string {
 }
 
 func Normalize(name string) string {
+	// Identifiers are almost always already lower-case and trimmed: say so in
+	// one pass instead of two.
+	clean := true
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' || c >= 0x80 || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return name
+	}
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
@@ -343,6 +356,11 @@ func (t *Table) ColumnByID(id uint32) (int, bool) {
 }
 
 func (t *Table) Column(name string) (Column, int, bool) {
+	for i := range t.Columns {
+		if t.Columns[i].Name == name {
+			return t.Columns[i], i, true
+		}
+	}
 	key := strings.TrimSpace(name)
 	for i, col := range t.Columns {
 		if strings.EqualFold(strings.TrimSpace(col.Name), key) {
