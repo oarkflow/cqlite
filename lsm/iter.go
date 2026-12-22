@@ -83,6 +83,7 @@ type Iterator struct {
 	hi      []byte
 	key     []byte
 	val     []byte
+	last    []byte // scratch: last key seen, reused across Next calls
 	release func()
 	err     error
 	started bool
@@ -95,7 +96,7 @@ func (it *Iterator) Next() bool {
 	}
 	var last []byte
 	if it.started {
-		last = it.key
+		last = it.last
 	}
 	it.started = true
 	for it.m.valid() {
@@ -112,12 +113,18 @@ func (it *Iterator) Next() bool {
 			continue
 		}
 		// The newest visible version of this key decides.
-		last = append(last[:0:0], e.key...)
+		it.last = append(it.last[:0], e.key...)
+		last = it.last
 		if e.kind == kindDel {
 			it.m.next()
 			continue
 		}
-		it.key, it.val = append([]byte(nil), e.key...), append([]byte(nil), e.val...)
+		// One allocation for key+value; retained Key()/Value() slices stay
+		// valid across later Next calls (each row gets a fresh buffer).
+		buf := make([]byte, len(e.key)+len(e.val))
+		copy(buf, e.key)
+		copy(buf[len(e.key):], e.val)
+		it.key, it.val = buf[:len(e.key):len(e.key)], buf[len(e.key):]
 		it.m.next()
 		return true
 	}

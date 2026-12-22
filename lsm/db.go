@@ -62,7 +62,11 @@ type batchOp struct {
 type Batch struct{ ops []batchOp }
 
 func (b *Batch) Put(key, value []byte) {
-	b.ops = append(b.ops, batchOp{kindPut, append([]byte(nil), key...), append([]byte(nil), value...)})
+	// One allocation for key+value together; the batch owns the copies.
+	buf := make([]byte, len(key)+len(value))
+	copy(buf, key)
+	copy(buf[len(key):], value)
+	b.ops = append(b.ops, batchOp{kindPut, buf[:len(key):len(key)], buf[len(key):]})
 }
 func (b *Batch) Delete(key []byte) {
 	b.ops = append(b.ops, batchOp{kind: kindDel, key: append([]byte(nil), key...)})
@@ -406,9 +410,21 @@ func (d *DB) getAt(v *readView, key []byte, snap uint64) ([]byte, bool, error) {
 
 // Get returns the value of key, or ok=false if it is absent or deleted.
 func (d *DB) Get(key []byte) ([]byte, bool, error) {
-	v := d.view()
+	// Stack view: copy only the level slice headers (compaction/flush replace
+	// level slices wholesale, never mutate elements in place) and refcount
+	// the tables, instead of allocating a readView and per-level copies.
+	var arr [maxLevels][]*tableRef
+	d.mu.Lock()
+	v := readView{mem: d.mem, imm: d.imm, snap: d.seq, levels: arr[:len(d.levels)]}
+	for i, l := range d.levels {
+		v.levels[i] = l
+		for _, t := range l {
+			t.ref()
+		}
+	}
+	d.mu.Unlock()
 	defer v.release()
-	return d.getAt(v, key, v.snap)
+	return d.getAt(&v, key, v.snap)
 }
 
 // Snapshot is a stable view of the database.

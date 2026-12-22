@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"hash/fnv"
 	"io"
 	"os"
 	"sort"
+	"sync"
 )
 
 // SSTable layout:
@@ -38,9 +38,11 @@ func newBloom(n int) *bloom {
 }
 
 func bloomHashes(key []byte) (uint64, uint64) {
-	h := fnv.New64a()
-	h.Write(key)
-	a := h.Sum64()
+	a := uint64(14695981039346656037) // FNV-1a 64 offset basis, inlined: no hash object
+	for _, c := range key {
+		a ^= uint64(c)
+		a *= 1099511628211 // FNV prime
+	}
 	return a, a>>33 | a<<31 | 1
 }
 
@@ -80,7 +82,8 @@ type tableWriter struct {
 	first    []byte
 	firstSeq uint64
 	index    []indexEntry
-	keys     [][]byte
+	keyArena []byte
+	keyOff   []int // start offset of each distinct key in keyArena
 	smallest []byte
 	largest  []byte
 	count    int
@@ -104,14 +107,17 @@ func (t *tableWriter) add(e entry) error {
 		t.first, t.firstSeq = append(t.first[:0], e.key...), e.seq
 	}
 	if !bytes.Equal(t.lastKey, e.key) || t.count == 0 {
-		t.keys = append(t.keys, append([]byte(nil), e.key...))
+		t.keyOff = append(t.keyOff, len(t.keyArena))
+		t.keyArena = append(t.keyArena, e.key...)
 		t.lastKey = append(t.lastKey[:0], e.key...)
 	}
 	var tmp [binary.MaxVarintLen64]byte
-	for _, v := range []uint64{uint64(len(e.key)), uint64(len(e.val)), e.seq} {
-		n := binary.PutUvarint(tmp[:], v)
-		t.block.Write(tmp[:n])
-	}
+	n := binary.PutUvarint(tmp[:], uint64(len(e.key)))
+	t.block.Write(tmp[:n])
+	n = binary.PutUvarint(tmp[:], uint64(len(e.val)))
+	t.block.Write(tmp[:n])
+	n = binary.PutUvarint(tmp[:], e.seq)
+	t.block.Write(tmp[:n])
 	t.block.WriteByte(byte(e.kind))
 	t.block.Write(e.key)
 	t.block.Write(e.val)
@@ -156,9 +162,13 @@ func (t *tableWriter) finish() (size int64, err error) {
 	indexOff := t.off
 	t.w.Write(ib.Bytes())
 	t.off += int64(ib.Len())
-	bl := newBloom(len(t.keys))
-	for _, k := range t.keys {
-		bl.add(k)
+	bl := newBloom(len(t.keyOff))
+	for i, off := range t.keyOff {
+		end := len(t.keyArena)
+		if i+1 < len(t.keyOff) {
+			end = t.keyOff[i+1]
+		}
+		bl.add(t.keyArena[off:end])
 	}
 	bloomOff := t.off
 	t.w.Write([]byte{byte(bl.k)})
@@ -193,7 +203,16 @@ type table struct {
 	bloom    *bloom
 	smallest []byte
 	largest  []byte
+
+	// Bounded cache of raw (CRC-verified) block bytes. Blocks are immutable,
+	// so cached bytes are shared read-only; entry key/val slices point into
+	// them. When full the whole cache is dropped (simple, bounded memory:
+	// at most blockCacheMax blocks per table).
+	cacheMu sync.Mutex
+	cache   map[int][]byte
 }
+
+const blockCacheMax = 512
 
 var errCorrupt = errors.New("lsm: corrupt table")
 
@@ -243,7 +262,15 @@ func openTable(path string, num uint64, smallest, largest []byte) (*table, error
 
 func (t *table) close() error { return t.f.Close() }
 
-func (t *table) readBlock(i int) ([]entry, error) {
+// blockBytes returns the CRC-verified raw bytes of block i, from the cache
+// when present. The returned slice is shared and must not be mutated.
+func (t *table) blockBytes(i int) ([]byte, error) {
+	t.cacheMu.Lock()
+	if b, ok := t.cache[i]; ok {
+		t.cacheMu.Unlock()
+		return b, nil
+	}
+	t.cacheMu.Unlock()
 	ie := t.index[i]
 	buf := make([]byte, ie.sz+4)
 	if _, err := t.f.ReadAt(buf, ie.off); err != nil && err != io.EOF {
@@ -252,23 +279,57 @@ func (t *table) readBlock(i int) ([]entry, error) {
 	if crc32.ChecksumIEEE(buf[:ie.sz]) != binary.LittleEndian.Uint32(buf[ie.sz:]) {
 		return nil, fmt.Errorf("%w: block checksum (table %d)", errCorrupt, t.num)
 	}
-	var out []entry
-	r := bytes.NewReader(buf[:ie.sz])
-	for r.Len() > 0 {
-		kl, _ := binary.ReadUvarint(r)
-		vl, _ := binary.ReadUvarint(r)
-		seq, _ := binary.ReadUvarint(r)
-		kd, _ := r.ReadByte()
-		k := make([]byte, kl)
-		v := make([]byte, vl)
-		r.Read(k)
-		r.Read(v)
-		out = append(out, entry{key: k, seq: seq, kind: kind(kd), val: v})
+	buf = buf[:ie.sz]
+	t.cacheMu.Lock()
+	if t.cache == nil {
+		t.cache = make(map[int][]byte, 64)
+	} else if len(t.cache) >= blockCacheMax {
+		clear(t.cache)
 	}
-	return out, nil
+	t.cache[i] = buf
+	t.cacheMu.Unlock()
+	return buf, nil
 }
 
-// get returns the newest version of key with seq <= snap.
+// decodeBlock parses raw block bytes into entries whose key/val slices point
+// into buf (zero-copy: one allocation for the entry slice).
+func decodeBlock(buf []byte) []entry {
+	out := make([]entry, 0, len(buf)/24+1)
+	for len(buf) > 0 {
+		kl, n := binary.Uvarint(buf)
+		if n <= 0 {
+			break
+		}
+		buf = buf[n:]
+		vl, n := binary.Uvarint(buf)
+		if n <= 0 {
+			break
+		}
+		buf = buf[n:]
+		seq, n := binary.Uvarint(buf)
+		if n <= 0 || len(buf) < n+1+int(kl)+int(vl) {
+			break
+		}
+		buf = buf[n:]
+		kd := kind(buf[0])
+		buf = buf[1:]
+		k, v := buf[:kl:kl], buf[kl:kl+vl:kl+vl]
+		buf = buf[kl+vl:]
+		out = append(out, entry{key: k, seq: seq, kind: kd, val: v})
+	}
+	return out
+}
+
+func (t *table) readBlock(i int) ([]entry, error) {
+	buf, err := t.blockBytes(i)
+	if err != nil {
+		return nil, err
+	}
+	return decodeBlock(buf), nil
+}
+
+// get returns the newest version of key with seq <= snap. It scans the raw
+// block bytes in place: no entry slice and no per-entry copies.
 func (t *table) get(key []byte, snap uint64) (entry, bool, error) {
 	if !t.bloom.mayContain(key) {
 		return entry{}, false, nil
@@ -282,15 +343,34 @@ func (t *table) get(key []byte, snap uint64) (entry, bool, error) {
 		if bytes.Compare(t.index[i].first, key) > 0 {
 			break
 		}
-		es, err := t.readBlock(i)
+		buf, err := t.blockBytes(i)
 		if err != nil {
 			return entry{}, false, err
 		}
-		for _, e := range es {
-			if c := bytes.Compare(e.key, key); c > 0 {
+		for len(buf) > 0 {
+			kl, n := binary.Uvarint(buf)
+			if n <= 0 {
+				break
+			}
+			buf = buf[n:]
+			vl, n := binary.Uvarint(buf)
+			if n <= 0 {
+				break
+			}
+			buf = buf[n:]
+			seq, n := binary.Uvarint(buf)
+			if n <= 0 || len(buf) < n+1+int(kl)+int(vl) {
+				break
+			}
+			buf = buf[n:]
+			kd := kind(buf[0])
+			buf = buf[1:]
+			k, v := buf[:kl:kl], buf[kl:kl+vl:kl+vl]
+			buf = buf[kl+vl:]
+			if c := bytes.Compare(k, key); c > 0 {
 				return entry{}, false, nil
-			} else if c == 0 && e.seq <= snap {
-				return e, true, nil
+			} else if c == 0 && seq <= snap {
+				return entry{key: k, seq: seq, kind: kd, val: v}, true, nil
 			}
 		}
 	}

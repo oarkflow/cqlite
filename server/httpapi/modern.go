@@ -104,7 +104,7 @@ func (s *Server) runExec(ctx context.Context, r *http.Request, sql string, args 
 }
 
 func (s *Server) trusted(ctx context.Context, r *http.Request) context.Context {
-	if s.isAdmin(r) || s.SessionResolver == nil {
+	if s.SessionResolver == nil || s.isAdmin(r) {
 		return cqlite.Trusted(ctx)
 	}
 	return ctx
@@ -386,14 +386,14 @@ func (s *Server) hAsOf(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "at must be RFC 3339")
 		return
 	}
-	args := make([]any, 0, len(req.Args))
-	for _, a := range req.Args {
+	args := req.Args
+	for i, a := range args {
 		v, err := convertArg(a)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		args = append(args, v)
+		args[i] = v
 	}
 	if sess, err := s.session(r); err != nil {
 		fail(w, err)
@@ -407,11 +407,20 @@ func (s *Server) hAsOf(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	out := [][]any{}
-	for row, more := rows.Next(); more; row, more = rows.Next() {
-		out = append(out, append([]any(nil), row...))
+	out := rows.Values
+	if rows.Width > 0 {
+		out = [][]any{}
+		for row, more := rows.Next(); more; row, more = rows.Next() {
+			out = append(out, append([]any(nil), row...))
+		}
+	} else if out == nil {
+		out = [][]any{}
 	}
-	ok(w, map[string]any{"columns": rows.Columns, "rows": out})
+	cols := rows.Columns
+	if cols == nil {
+		cols = []string{}
+	}
+	ok(w, queryResponse{Columns: cols, Rows: out})
 }
 
 func (s *Server) hHistory(w http.ResponseWriter, r *http.Request) {

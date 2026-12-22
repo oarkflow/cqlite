@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 2.6.0 — allocation/performance pass over BENCHMARKS.md
+
+- Columnar aggregates/group-by/append are O(groups+output) allocations
+  (sum 958,945 -> 83 allocs, group-by-two 2,812,401 -> 439, Append
+  47,368 -> 53 at 500k/10k rows); graph reach/filter/shortest-path and
+  SQL columnar vtab similarly cut (see BENCHMARKS.md 2026-12-22 section).
+- Core: branch diff/merge, UPDATE..IN subquery, recursive CTE, scalar
+  functions, FTS, CSV import/export, join/group key building.
+  GROUP BY/DISTINCT treat 1 and 1.0 as one key (SQLite parity);
+  IN-subquery column count validated on empty results; LIKE/GLOB with
+  a BLOB operand/pattern never match (SQLite parity).
+- Modern: search scans, RLS session inline predicate (point query
+  1,506 -> 126 allocs, no-leak tested), temporal history/AS OF,
+  live snapshot, change-log/events/sync decode and claiming, cache
+  clone, advisor, KV, CSV streaming.
+- Sambandha group/having/path, shard gather (540MB -> 43.6MB/op),
+  LSM zero-copy block reads + cache (GetHit 258 -> 5 allocs),
+  cluster command encoding, HTTP response encoding.
+- Statement overhead: no case-folding copies of the whole statement;
+  point lookup/prepared run 11 -> 8 allocs, tiny query 22 -> 11.
+
 - **Sambandha over the Postgres protocol**: with `cqlited -sambandha`, a Postgres session runs
   Sambandha after `SET cqlite.language = 'sambandha'` (`SHOW` and `RESET` too); rows come back as
   ordinary result rows in select-list order and messages as notices.

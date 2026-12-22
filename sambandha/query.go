@@ -398,6 +398,7 @@ func (d *DB) selectLocked(p *parser, st *state) ([]map[string]any, error) {
 	}
 	var roots []*Node
 	if candIDs, ok, covered := d.candidatesCovered(k.Name, where); ok {
+		roots = make([]*Node, 0, len(candIDs))
 		for _, id := range candIDs {
 			n := d.st.Nodes[id]
 			if n != nil && !n.Deleted && (covered || where == nil || d.evalExprOn(n, where)) {
@@ -475,6 +476,7 @@ func (d *DB) selectLocked(p *parser, st *state) ([]map[string]any, error) {
 			}
 		}
 	} else {
+		rows = make([]map[string]any, 0, len(roots))
 		for _, n := range roots {
 			rows = append(rows, d.expandRow(n, items)...)
 		}
@@ -680,6 +682,30 @@ func (d *DB) evalCalcItem(root *Node, it selectItem) any {
 
 // expandRow expands multi-link paths with correlation via a trie walk.
 func (d *DB) expandRow(root *Node, items []selectItem) []map[string]any {
+	// fast path first: all items single-valued paths, no computed columns.
+	// (Checking this before splitting calcs/rest avoids two slice
+	// allocations per row on the common path.)
+	fast := true
+	for _, it := range items {
+		if it.Path == nil || it.Nested != nil || it.Why || it.Calc != nil || it.Lit != nil {
+			fast = false
+			break
+		}
+	}
+	if fast {
+		row := make(map[string]any, len(items))
+		for _, it := range items {
+			if v, ok := d.evalPathFast(root, it.Path.Parts); ok {
+				row[itemKey(it)] = render(v)
+			} else {
+				fast = false
+				break
+			}
+		}
+		if fast {
+			return []map[string]any{row}
+		}
+	}
 	// computed and constant columns come from the row's own node; expand the
 	// rest, then add them to every resulting row
 	var calcs, rest []selectItem
@@ -701,28 +727,6 @@ func (d *DB) expandRow(root *Node, items []selectItem) []map[string]any {
 			}
 		}
 		return rows
-	}
-	// fast path: all items single-valued paths
-	fast := true
-	for _, it := range items {
-		if it.Path == nil || it.Nested != nil || it.Why {
-			fast = false
-			break
-		}
-	}
-	if fast {
-		row := map[string]any{}
-		for _, it := range items {
-			if v, ok := d.evalPathFast(root, it.Path.Parts); ok {
-				row[itemKey(it)] = render(v)
-			} else {
-				fast = false
-				break
-			}
-		}
-		if fast {
-			return []map[string]any{row}
-		}
 	}
 	// simple correlated expansion: branch on first multi-valued path
 	// segment by segment using recursion over items' paths.
@@ -907,15 +911,29 @@ func resolveItemKeys(items []selectItem) {
 		}
 		items[i].Key = itemKey(items[i])
 	}
-	// widen colliding path keys
+	// widen colliding path keys (item lists are short: count by scanning
+	// instead of allocating a map per query). Collisions are judged on the
+	// keys as they stand at the start of each pass, so both sides of a
+	// collision widen together.
 	for {
-		counts := map[string]int{}
-		for _, it := range items {
-			counts[it.Key]++
+		var dupBuf [16]bool
+		dups := dupBuf[:]
+		if len(items) > len(dupBuf) {
+			dups = make([]bool, len(items))
+		} else {
+			dups = dups[:len(items)]
+		}
+		for i := range items {
+			for j := range items {
+				if j != i && items[j].Key == items[i].Key {
+					dups[i] = true
+					break
+				}
+			}
 		}
 		changed := false
 		for i := range items {
-			if counts[items[i].Key] <= 1 || items[i].Alias != "" {
+			if !dups[i] || items[i].Alias != "" {
 				continue
 			}
 			parts := partsOf(items[i])
@@ -991,7 +1009,7 @@ func (d *DB) groupRows(roots []*Node, items []selectItem, groupBy []pathExpr, ne
 				v = render(vs[0])
 			}
 			vals = append(vals, v)
-			parts = append(parts, fmt.Sprint(v))
+			parts = append(parts, sprintVal(v))
 		}
 		key := strings.Join(parts, "\x00")
 		if _, ok := groups[key]; !ok {

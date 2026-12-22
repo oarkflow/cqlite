@@ -1,7 +1,6 @@
 package sambandha
 
 import (
-	"fmt"
 	"math"
 	"math/big"
 	"sort"
@@ -10,30 +9,34 @@ import (
 // aggColumns resolves each aggregate item to its function and scaled column
 // (nil column = COUNT(*)). ok is false for anything the columns cannot
 // answer exactly: non-aggregate items, aggregate expressions, nested paths.
-func aggColumns(idx *index, rootKind *Kind, items []selectItem) (fns []string, cols [][]int64, ok bool) {
-	fns = make([]string, len(items))
-	cols = make([][]int64, len(items))
+type aggColumn struct {
+	fn  string
+	col []int64
+}
+
+func aggColumns(idx *index, rootKind *Kind, items []selectItem) ([]aggColumn, bool) {
+	out := make([]aggColumn, len(items))
 	for i, it := range items {
 		if it.Agg == nil {
 			continue
 		}
 		call, isCall := it.Agg.(aggCall)
 		if !isCall {
-			return nil, nil, false
+			return nil, false
 		}
-		fns[i] = call.Fn
+		out[i].fn = call.Fn
 		if !call.Star && call.Path != nil {
 			if len(call.Path.Parts) != 1 {
-				return nil, nil, false
+				return nil, false
 			}
 			col := idx.scaled[rootKind.Name+"."+call.Path.Parts[0]]
 			if col == nil {
-				return nil, nil, false
+				return nil, false
 			}
-			cols[i] = col
+			out[i].col = col
 		}
 	}
-	return fns, cols, true
+	return out, true
 }
 
 // idsOf returns the node ids of roots. When roots is the index's whole-kind
@@ -119,19 +122,26 @@ func (d *DB) aggregateColumnar(roots []*Node, items []selectItem, needRoots bool
 	}
 	idx := d.indexLocked()
 	idx.ensureCols(d)
-	fns, cols, ok := aggColumns(idx, rootKind, items)
+	aggCols, ok := aggColumns(idx, rootKind, items)
 	if !ok {
 		return nil, false
 	}
 	n := len(items)
-	sums, counts := make([]int64, n), make([]int64, n)
-	mins, maxs := make([]int64, n), make([]int64, n)
+	slab := make([]int64, 4*n)
+	sums, counts := slab[:n:n], slab[n:2*n:2*n]
+	mins, maxs := slab[2*n:3*n:3*n], slab[3*n:]
 	hasMM := make([]bool, n)
 	ids := idx.idsOf(roots)
 	// SUM(x), AVG(x), MIN(x), MAX(x) all read the same column: scan each
 	// distinct column once.
-	stats := map[*int64]colStat{}
-	for i, col := range cols {
+	// distinct columns among few items: linear scan beats a map
+	type colEntry struct {
+		col *int64
+		st  colStat
+	}
+	var stats []colEntry
+	for i, ac := range aggCols {
+		col := ac.col
 		if col == nil {
 			counts[i] = int64(len(roots)) // COUNT(*)
 			continue
@@ -139,13 +149,20 @@ func (d *DB) aggregateColumnar(roots []*Node, items []selectItem, needRoots bool
 		if len(col) == 0 {
 			return nil, false
 		}
-		st, seen := stats[&col[0]]
+		var st colStat
+		seen := false
+		for _, e := range stats {
+			if e.col == &col[0] {
+				st, seen = e.st, true
+				break
+			}
+		}
 		if !seen {
 			var ok bool
 			if st, ok = scanColumn(col, ids); !ok {
 				return nil, false
 			}
-			stats[&col[0]] = st
+			stats = append(stats, colEntry{&col[0], st})
 		}
 		sums[i], counts[i], mins[i], maxs[i], hasMM[i] = st.sum, int64(len(roots)), st.min, st.max, true
 	}
@@ -154,7 +171,7 @@ func (d *DB) aggregateColumnar(roots []*Node, items []selectItem, needRoots bool
 		row["__roots"] = roots
 	}
 	for i, it := range items {
-		switch fns[i] {
+		switch aggCols[i].fn {
 		case "COUNT":
 			row[itemKey(it)] = counts[i]
 		case "SUM":
@@ -174,6 +191,34 @@ func (d *DB) aggregateColumnar(roots []*Node, items []selectItem, needRoots bool
 		}
 	}
 	return []map[string]any{row}, true
+}
+
+// groupAcc accumulates one GROUP BY group. Accumulators are handed out of
+// arena chunks (never moved) with inline slabs for the common <=4 select
+// items, so a group costs no allocation of its own.
+type groupAcc struct {
+	label  any
+	roots  []*Node
+	nRoots int
+	fill   int
+	slab   []int64 // 4*nItems when nItems > 4; nil uses inline
+	mmMask uint64  // hasMM per item index
+	inline [16]int64
+}
+
+func (a *groupAcc) init(label any, nItems int) {
+	a.label = label
+	if nItems > 4 {
+		a.slab = make([]int64, 4*nItems)
+	}
+}
+
+// stats returns the [sums|counts|mins|maxs] slab (each nItems long).
+func (a *groupAcc) stats() []int64 {
+	if a.slab != nil {
+		return a.slab
+	}
+	return a.inline[:]
 }
 
 // Columnar group-by: group path role.field, aggregates over root
@@ -207,45 +252,47 @@ func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []path
 	if linkCol == nil || labelCol == nil {
 		return nil, false
 	}
-	fns, cols, ok := aggColumns(idx, rootKind, items)
+	if len(items) > 64 {
+		return nil, false // mmMask width; general path
+	}
+	aggCols, ok := aggColumns(idx, rootKind, items)
 	if !ok {
 		return nil, false
 	}
-	type acc struct {
-		label  any
-		sums   []int64
-		counts []int64
-		mins   []int64
-		maxs   []int64
-		hasMM  []bool
-		roots  []*Node
-	}
 	nItems := len(items)
-	// one slab per group instead of six slices: fewer allocations
-	newAcc := func(label any) *acc {
-		slab := make([]int64, 4*nItems)
-		return &acc{label: label,
-			sums: slab[:nItems:nItems], counts: slab[nItems : 2*nItems : 2*nItems],
-			mins: slab[2*nItems : 3*nItems : 3*nItems], maxs: slab[3*nItems:],
-			hasMM: make([]bool, nItems)}
-	}
-	groups := map[string]*acc{}
-	// target node id -> group number (1-based) in a scratch array owned by the
-	// index (the database lock makes this single-user); touched ids are zeroed on exit
+	groups := map[string]*groupAcc{}
+	// target node id -> group in a scratch array owned by the index (the
+	// database lock makes this single-user); touched ids are nilled on exit
 	if len(idx.slot) < len(labelCol) {
-		idx.slot = make([]int32, len(labelCol))
+		idx.slot = make([]*groupAcc, len(labelCol))
 	}
 	slot := idx.slot
-	var accs []*acc
-	var touched []int64
+	capHint := len(roots)
+	if capHint > 128 {
+		capHint = 128
+	}
+	touched := make([]int64, 0, capHint)
 	defer func() {
 		for _, g := range touched {
-			slot[g] = 0
+			slot[g] = nil
 		}
 	}()
-	var order []string
+	order := make([]string, 0, capHint)
+	// accumulator arena: chunks are never reallocated, pointers stay valid
+	var chunk []groupAcc
+	used := 0
+	newAcc := func(label any) *groupAcc {
+		if used == len(chunk) {
+			chunk = make([]groupAcc, 32)
+			used = 0
+		}
+		a := &chunk[used]
+		used++
+		a.init(label, nItems)
+		return a
+	}
 	ids := idx.idsOf(roots) // contiguous ids: no pointer chase per row unless HAVING needs the nodes
-	for ri, id := range ids {
+	for _, id := range ids {
 		if id >= int64(len(linkCol)) {
 			return nil, false
 		}
@@ -253,50 +300,64 @@ func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []path
 		if gid <= 0 || gid >= int64(len(slot)) {
 			return nil, false // no target: general path
 		}
-		var a *acc
-		if s := slot[gid]; s != 0 {
-			a = accs[s-1]
-		} else {
+		a := slot[gid]
+		if a == nil {
 			if labelCol[gid] == nil {
 				return nil, false
 			}
 			label := render(labelCol[gid])
-			key := fmt.Sprint(label)
+			key := sprintVal(label)
 			var exists bool
 			if a, exists = groups[key]; !exists {
 				a = newAcc(label)
 				groups[key] = a
 				order = append(order, key)
 			}
-			accs = append(accs, a)
-			slot[gid] = int32(len(accs))
+			slot[gid] = a
 			touched = append(touched, gid)
 		}
 		if needRoots {
-			a.roots = append(a.roots, roots[ri])
+			a.nRoots++
 		}
-		for i, col := range cols {
-			if fns[i] == "" {
+		st := a.stats()
+		for i, ac := range aggCols {
+			if ac.fn == "" {
 				continue
 			}
-			if col == nil {
-				a.counts[i]++
+			if ac.col == nil {
+				st[nItems+i]++
 				continue
 			}
-			v := col[id]
-			sum, ok := addScaled(a.sums[i], v)
+			v := ac.col[id]
+			sum, ok := addScaled(st[i], v)
 			if !ok {
 				return nil, false // missing, not exactly scalable, or the sum would overflow: general path
 			}
-			a.sums[i] = sum
-			a.counts[i]++
-			if !a.hasMM[i] || v < a.mins[i] {
-				a.mins[i] = v
+			st[i] = sum
+			st[nItems+i]++
+			if a.mmMask&(1<<uint(i)) == 0 || v < st[2*nItems+i] {
+				st[2*nItems+i] = v
 			}
-			if !a.hasMM[i] || v > a.maxs[i] {
-				a.maxs[i] = v
+			if a.mmMask&(1<<uint(i)) == 0 || v > st[3*nItems+i] {
+				st[3*nItems+i] = v
 			}
-			a.hasMM[i] = true
+			a.mmMask |= 1 << uint(i)
+		}
+	}
+	if needRoots {
+		// One slab for every group's member nodes, filled in a second pass
+		// over the ids, instead of a growing slice per group.
+		slab := make([]*Node, len(roots))
+		off := 0
+		for _, key := range order {
+			a := groups[key]
+			a.roots = slab[off : off+a.nRoots : off+a.nRoots]
+			off += a.nRoots
+		}
+		for ri, id := range ids {
+			a := slot[linkCol[id]]
+			a.roots[a.fill] = roots[ri]
+			a.fill++
 		}
 	}
 	sort.Strings(order) // keys are the printed labels, as in the general path
@@ -304,31 +365,33 @@ func (d *DB) groupRowsColumnar(roots []*Node, items []selectItem, groupBy []path
 	rows := make([]map[string]any, 0, len(order))
 	for _, key := range order {
 		a := groups[key]
-		row := map[string]any{groupKey: a.label}
+		row := make(map[string]any, nItems+2)
+		row[groupKey] = a.label
 		if needRoots {
 			row["__roots"] = a.roots
 		}
+		st := a.stats()
 		for i, it := range items {
 			if it.Agg == nil {
 				continue
 			}
-			switch fns[i] {
+			switch aggCols[i].fn {
 			case "COUNT":
-				row[itemKey(it)] = a.counts[i]
+				row[itemKey(it)] = st[nItems+i]
 			case "SUM":
-				row[itemKey(it)] = scaledDecimal(a.sums[i])
+				row[itemKey(it)] = scaledDecimal(st[i])
 			case "AVG":
-				if a.counts[i] > 0 {
+				if st[nItems+i] > 0 {
 					// exact: sum/count/1e6 as a rational, not truncated integer division
-					row[itemKey(it)] = ratDecimal(big.NewRat(a.sums[i], a.counts[i]*1000000))
+					row[itemKey(it)] = ratDecimal(big.NewRat(st[i], st[nItems+i]*1000000))
 				}
 			case "MIN":
-				if a.hasMM[i] {
-					row[itemKey(it)] = scaledDecimal(a.mins[i])
+				if a.mmMask&(1<<uint(i)) != 0 {
+					row[itemKey(it)] = scaledDecimal(st[2*nItems+i])
 				}
 			case "MAX":
-				if a.hasMM[i] {
-					row[itemKey(it)] = scaledDecimal(a.maxs[i])
+				if a.mmMask&(1<<uint(i)) != 0 {
+					row[itemKey(it)] = scaledDecimal(st[3*nItems+i])
 				}
 			}
 		}

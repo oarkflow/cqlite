@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -207,13 +208,18 @@ func encodeArgs(args []any) ([]wireArg, error) {
 		case float32:
 			t, v = "f", float64(x)
 		case bool:
-			t, v = "i", map[bool]int64{true: 1, false: 0}[x]
+			t = "i"
+			if x {
+				v = int64(1)
+			} else {
+				v = int64(0)
+			}
 		case float64:
 			t, v = "f", x
 		case string:
 			t, v = "s", x
 		case []byte:
-			t, v = "b", base64.StdEncoding.EncodeToString(x)
+			t, v = "b", x
 		case time.Time:
 			t, v = "s", x.UTC().Format("2006-01-02 15:04:05")
 		default:
@@ -229,7 +235,16 @@ func encodeArgs(args []any) ([]wireArg, error) {
 		}
 		out[i].N = name
 		out[i].T = t
-		if t != "n" {
+		switch {
+		case t == "n":
+		case t == "i":
+			out[i].V = strconv.AppendInt(nil, v.(int64), 10)
+		case t == "b":
+			raw := make([]byte, 0, base64.StdEncoding.EncodedLen(len(v.([]byte)))+2)
+			raw = append(raw, '"')
+			raw = base64.StdEncoding.AppendEncode(raw, v.([]byte))
+			out[i].V = append(raw, '"')
+		default:
 			raw, _ := json.Marshal(v)
 			out[i].V = raw
 		}
@@ -280,8 +295,8 @@ func decodeArgs(in []wireArg) ([]any, error) {
 			out[i] = v
 		case "n":
 		case "i":
-			var v int64
-			if err := json.Unmarshal(a.V, &v); err != nil {
+			v, err := parseWireInt(a.V)
+			if err != nil {
 				return nil, err
 			}
 			out[i] = v
@@ -292,6 +307,11 @@ func decodeArgs(in []wireArg) ([]any, error) {
 			}
 			out[i] = v
 		case "s":
+			// fast path: a JSON string with no escapes is its own content
+			if len(a.V) >= 2 && a.V[0] == '"' && a.V[len(a.V)-1] == '"' && !bytes.ContainsAny(a.V, "\\") {
+				out[i] = string(a.V[1 : len(a.V)-1])
+				break
+			}
 			var v string
 			if err := json.Unmarshal(a.V, &v); err != nil {
 				return nil, err
@@ -329,6 +349,202 @@ var notReplicable = map[string]bool{
 	"end": true, "rollback": true, "savepoint": true, "release": true,
 }
 
+// parseWireInt parses a JSON integer without reflection.
+func parseWireInt(raw []byte) (int64, error) {
+	if len(raw) == 0 {
+		return 0, fmt.Errorf("cluster: empty integer argument")
+	}
+	i := 0
+	neg := false
+	if raw[0] == '-' {
+		neg, i = true, 1
+	}
+	var v int64
+	for ; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			// not a plain integer (should not happen from encodeArgs):
+			// fall back to the exact JSON decode and its error
+			var f int64
+			if err := json.Unmarshal(raw, &f); err != nil {
+				return 0, err
+			}
+			return f, nil
+		}
+		v = v*10 + int64(raw[i]-'0')
+	}
+	if neg {
+		v = -v
+	}
+	return v, nil
+}
+
+// appendJSONString appends s as a JSON string. Invalid UTF-8 becomes
+// U+FFFD, matching encoding/json.
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 0x80 {
+			if c >= 0x20 && c != '"' && c != '\\' {
+				i++
+				continue
+			}
+			dst = append(dst, s[start:i]...)
+			switch c {
+			case '"', '\\':
+				dst = append(dst, '\\', c)
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, "\\u00"...)
+				dst = append(dst, "0123456789abcdef"[c>>4], "0123456789abcdef"[c&0xf])
+			}
+			i++
+			start = i
+			continue
+		}
+		// multi-byte: copy valid sequences, replace invalid bytes
+		size := 1
+		switch {
+		case c >= 0xc2 && c <= 0xdf:
+			size = 2
+		case c >= 0xe0 && c <= 0xef:
+			size = 3
+		case c >= 0xf0 && c <= 0xf4:
+			size = 4
+		}
+		valid := i+size <= len(s)
+		if valid {
+			for j := 1; j < size; j++ {
+				if s[i+j]&0xc0 != 0x80 {
+					valid = false
+					break
+				}
+			}
+		}
+		// overlong / surrogate / out-of-range sequences: let the range
+		// decoder judge by checking the second byte's allowed range
+		if valid && size > 1 {
+			c2 := s[i+1]
+			switch c {
+			case 0xe0:
+				valid = c2 >= 0xa0
+			case 0xed:
+				valid = c2 <= 0x9f
+			case 0xf0:
+				valid = c2 >= 0x90
+			case 0xf4:
+				valid = c2 <= 0x8f
+			}
+		}
+		if !valid {
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, "\\ufffd"...)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"')
+}
+
+// marshalCommand encodes a command as the same JSON shape json.Marshal
+// produced (same fields, same omitempty rules), in one allocation.
+func marshalCommand(cmd command) []byte {
+	size := len(cmd.SQL) + len(cmd.Op) + len(cmd.TxID) + 32
+	for _, a := range cmd.Args {
+		size += len(a.N) + len(a.T) + len(a.V) + 16
+	}
+	for _, st := range cmd.Stmts {
+		size += len(st.SQL) + 16
+		for _, a := range st.Args {
+			size += len(a.N) + len(a.T) + len(a.V) + 16
+		}
+	}
+	buf := make([]byte, 0, size)
+	buf = append(buf, '{')
+	first := true
+	field := func(name string) {
+		if !first {
+			buf = append(buf, ',')
+		}
+		first = false
+		buf = appendJSONString(buf, name)
+		buf = append(buf, ':')
+	}
+	args := func(list []wireArg) {
+		buf = append(buf, '[')
+		for i, a := range list {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '{')
+			if a.N != "" {
+				buf = appendJSONString(buf, "n")
+				buf = append(buf, ':')
+				buf = appendJSONString(buf, a.N)
+				buf = append(buf, ',')
+			}
+			buf = appendJSONString(buf, "t")
+			buf = append(buf, ':')
+			buf = appendJSONString(buf, a.T)
+			if len(a.V) > 0 {
+				buf = append(buf, ',')
+				buf = appendJSONString(buf, "v")
+				buf = append(buf, ':')
+				buf = append(buf, a.V...)
+			}
+			buf = append(buf, '}')
+		}
+		buf = append(buf, ']')
+	}
+	if cmd.Op != "" {
+		field("op")
+		buf = appendJSONString(buf, cmd.Op)
+	}
+	if cmd.SQL != "" {
+		field("sql")
+		buf = appendJSONString(buf, cmd.SQL)
+	}
+	if len(cmd.Args) > 0 {
+		field("args")
+		args(cmd.Args)
+	}
+	if len(cmd.Stmts) > 0 {
+		field("stmts")
+		buf = append(buf, '[')
+		for i, st := range cmd.Stmts {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '{')
+			buf = appendJSONString(buf, "sql")
+			buf = append(buf, ':')
+			buf = appendJSONString(buf, st.SQL)
+			if len(st.Args) > 0 {
+				buf = append(buf, ',')
+				buf = appendJSONString(buf, "args")
+				buf = append(buf, ':')
+				args(st.Args)
+			}
+			buf = append(buf, '}')
+		}
+		buf = append(buf, ']')
+	}
+	if cmd.TxID != "" {
+		field("txid")
+		buf = appendJSONString(buf, cmd.TxID)
+	}
+	return append(buf, '}')
+}
+
 // Check reports why a statement cannot be replicated, or nil.
 func Check(sql string) error {
 	lx := lexer.NewString(sql)
@@ -338,17 +554,20 @@ func Check(sql string) error {
 		if t.Type == lexer.EOF {
 			return nil
 		}
-		raw := strings.ToLower(string(t.Raw))
-		if first && raw != ";" {
+		if first && !(len(t.Raw) == 1 && t.Raw[0] == ';') {
 			first = false
-			if notReplicable[raw] {
-				return fmt.Errorf("cluster: %s cannot be replicated; run it on each node directly", strings.ToUpper(raw))
+			for kw := range notReplicable {
+				if rawIs(t.Raw, kw) {
+					return fmt.Errorf("cluster: %s cannot be replicated; run it on each node directly", strings.ToUpper(kw))
+				}
 			}
 		}
-		switch {
-		case nondeterministic[raw]:
-			return fmt.Errorf("cluster: %s() is not deterministic, so replicas would diverge; compute the value in the client and pass it as an argument", raw)
-		case raw == "'now'":
+		for kw := range nondeterministic {
+			if rawIs(t.Raw, kw) {
+				return fmt.Errorf("cluster: %s() is not deterministic, so replicas would diverge; compute the value in the client and pass it as an argument", kw)
+			}
+		}
+		if string(t.Raw) == "'now'" {
 			return errors.New("cluster: date and time functions with 'now' are not deterministic; pass the time as an argument")
 		}
 	}
@@ -501,7 +720,7 @@ func (n *Node) dropEverything() error {
 // ---- client API ----
 
 func (n *Node) propose(ctx context.Context, cmd command) (applyResult, error) {
-	data, _ := json.Marshal(cmd)
+	data := marshalCommand(cmd)
 	v, err := n.raft.Propose(ctx, data)
 	if err != nil {
 		return applyResult{}, err

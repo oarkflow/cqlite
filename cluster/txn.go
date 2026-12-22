@@ -74,10 +74,26 @@ func (e *txnEngine) reloadLocks() error {
 // TablesOf lists the identifiers that follow FROM, JOIN, INTO, UPDATE, TABLE
 // and (for CREATE INDEX) ON. It over-approximates (a subquery alias can appear),
 // which only makes locking more conservative.
+// rawIs reports whether raw equals word (lowercase ASCII) ignoring case,
+// without allocating a lowered copy of every token.
+func rawIs(raw []byte, word string) bool {
+	if len(raw) != len(word) {
+		return false
+	}
+	for i, c := range raw {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != word[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func TablesOf(sql string) []string {
 	lx := lexer.NewString(sql)
 	var out []string
-	seen := map[string]bool{}
 	expect, inFrom := false, false
 	isIndex := false
 	first := true
@@ -86,45 +102,56 @@ func TablesOf(sql string) []string {
 		if t.Type == lexer.EOF {
 			return out
 		}
-		raw := string(t.Raw)
-		low := strings.ToLower(raw)
-		if low == ";" {
+		raw := t.Raw
+		if len(raw) == 1 && raw[0] == ';' {
 			expect, inFrom, first, isIndex = false, false, true, false
 			continue
 		}
 		if first {
 			first = false
 		}
-		if low == "index" {
+		if rawIs(raw, "index") {
 			isIndex = true
 		}
 		if expect {
 			switch {
-			case low == "(" || low == "if" || low == "not" || low == "exists" || low == "only":
+			case len(raw) == 1 && (raw[0] == '(' || raw[0] == '.'):
 				continue // CREATE TABLE IF NOT EXISTS t; FROM (subquery)
-			case low == ".":
+			case rawIs(raw, "if") || rawIs(raw, "not") || rawIs(raw, "exists") || rawIs(raw, "only"):
 				continue
 			}
-			name := strings.Trim(raw, "\"`[]")
-			if k := strings.ToLower(name); k != "" && !seen[k] && !keywordNotTable[k] {
-				seen[k] = true
-				out = append(out, k)
+			name := strings.Trim(string(raw), "\"`[]")
+			if k := strings.ToLower(name); k != "" && !keywordNotTable[k] {
+				dup := false
+				for _, o := range out {
+					if o == k {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					out = append(out, k)
+				}
 			}
 			expect = false
 			continue
 		}
-		switch low {
-		case "from", "join", "into", "update", "table", "truncate":
-			expect, inFrom = true, low == "from"
-		case "on":
+		switch {
+		case rawIs(raw, "from"):
+			expect, inFrom = true, true
+		case rawIs(raw, "join") || rawIs(raw, "into") || rawIs(raw, "update") || rawIs(raw, "table") || rawIs(raw, "truncate"):
+			expect, inFrom = true, false
+		case rawIs(raw, "on"):
 			if isIndex {
 				expect = true
 			}
-		case ",":
+		case len(raw) == 1 && raw[0] == ',':
 			if inFrom {
 				expect = true
 			}
-		case "where", "group", "order", "having", "limit", "set", "values", "select", "union", "returning", "window":
+		case rawIs(raw, "where") || rawIs(raw, "group") || rawIs(raw, "order") || rawIs(raw, "having") ||
+			rawIs(raw, "limit") || rawIs(raw, "set") || rawIs(raw, "values") || rawIs(raw, "select") ||
+			rawIs(raw, "union") || rawIs(raw, "returning") || rawIs(raw, "window"):
 			inFrom = false
 		}
 	}

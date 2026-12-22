@@ -583,3 +583,57 @@ the previous commit was 282 µs), and a chunk copy cloned every row's value map 
    on fresh state, and after three losses it holds the write gate from begin to commit so a stream of short writers cannot
    starve it (`TestAutocommitRetriesConflicts`). Explicit transactions still return `ErrConflict`, because the caller has
    read the snapshot.
+
+## Allocation pass — 2026-12-22 (shared VM, Go 1.25.5)
+
+Before/after on the same machine with `-benchmem`; allocations and bytes
+are exact, ns/op directional (shared, throttled VM). Historical M2 Pro
+tables above are unchanged. Root causes were per-row `any` boxing,
+`map[string]any` row materialisation, string group keys, JSON
+encode/decode per row, whole-table shadow-CTE materialisation (RLS),
+per-row tokenisation (search/FTS), and case-folding copies of whole
+statements. Scan/group/aggregate paths now allocate O(groups+output),
+not O(rows), where semantics allow; every fast path has equivalence
+tests against the general path.
+
+| Benchmark | Before allocs/B | After allocs/B |
+|---|---:|---:|
+| columnar sum (500k rows) | 958,945 / 19.7 MB | 83 / 11 KB |
+| columnar group-by-two | 2,812,401 / 58.2 MB | 439 / 722 KB |
+| columnar Append (10k) | 47,368 / 3.1 MB | 53 / 387 KB |
+| SQL columnar sum/cf | 420,382 / 8.4 MiB | 137 / 245 KB |
+| graph reach-1..3 | 571,831 / 10.9 MB | 23,672 / 1.5 MB |
+| graph filter-count | 1,727,908 / 85.9 MB | 690,368 / 39.7 MB |
+| BranchDiffAndMerge | 456,732 / 29.9 MB | 97,004 / 10.1 MB |
+| UpdateSubqueryWhere | 39,361 / 2.75 MB | 2,122 / 357 KB |
+| RecursiveCTE1000 | 23,824 / 1.54 MB | 4,817 / 218 KB |
+| FunctionCalls | 2,997 / 231 KB | 986 / 70 KB |
+| FTSMatch | 4,734 / 423 KB | 1,474 / 352 KB |
+| ImportCSV10k | 208,905 / 26.9 MB | 60,168 / 6.3 MB |
+| ExportCSV10k | 38,927 / 2.28 MB | 31 / 732 KB |
+| SearchFuzzyScan5k | 115,076 / 10.1 MB | 10,070 |
+| SearchTextScan5k | 30,070 / 2.4 MB | 20,062 (engine scalar-call floor ~4/row) |
+| SecSessionPointQuery | 1,506 / 123 KB | 126 |
+| SecSessionUpdateVerified | 8,834 | 512 |
+| TemporalHistoryOfRow | 19,006 | 96 |
+| LiveSnapshot10k | 50,189 / 6.4 MB | 29,986 (snapshot map API floor) |
+| LogReadLog1000 | 19,511 / 1.78 MB | 3,509 |
+| EventsConsume1Worker | 352,683 (M2) | 91,694 |
+| SyncReplicate1000Changes | 182,702 (M2) | 139,095 |
+| CacheHitAggregate10k | 104 | 4 |
+| Sambandha aggregate | 1,673 / 167 KB | 869 / 170 KB |
+| Sambandha group-having | 2,876 / 369 KB | 673 / 256 KB |
+| shard GatherFallback | 375,282 / 540 MB | 345,555 / 43.6 MB |
+| lsm GetHit | 258 / 34.4 KB | 5 / 5.2 KB |
+| lsm Scan1000 | 6,294 / 529 KB | 1,060 / 392 KB |
+| SelectByPK / PrepareAndRun | 11 / 1,008 B | 8 / 912 B |
+| TinyQuery | 22 / 1,271 B | 11 / 1,111 B |
+| InsertAutocommit | 12 | 10 |
+
+Still heavy, honestly: graph filter-count (~27 allocs/edge row, core
+SQL/JSON bound), shard gather allocs (core insert per gathered row;
+bytes down 92%), sync/events (core statement cost per entry/message),
+search floor (~4 allocs/row scalar-call plumbing), branch diff
+(record decode), import CSV (field strings), live snapshot (map API).
+Insert batch/upsert/triggered insert are commit/WAL-bound and barely
+moved. Rerun on target hardware before quoting ns/op.

@@ -1,17 +1,22 @@
 package cqlite
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Branches.
@@ -329,12 +334,18 @@ func (r DiffResult) Counts() (ins, upd, del int) {
 	return
 }
 
+// tableSnap is one table's rows keyed by primary key (or by whole-row
+// identity for keyless tables). Rows stay positional ([]any aligned with
+// cols): materialising a map per row, plus JSON-marshalling every row to
+// compare it, made Diff/Merge allocate ~90 objects per unchanged row.
+// Maps are built only for rows that actually changed (RowChange.Before /
+// After and Conflict), which is the public shape.
 type tableSnap struct {
 	sql  string
 	idx  string // index signature (names, columns, uniqueness)
 	sig  string // column signature: ALTER TABLE does not rewrite the stored CREATE text
 	pk   []string
-	rows map[string]map[string]any
+	rows map[string][]any
 	cols []string
 }
 
@@ -357,49 +368,300 @@ func snapshotTable(ctx context.Context, d *DB, name string) (*tableSnap, error) 
 	if err != nil {
 		return nil, err
 	}
-	snap := &tableSnap{sql: normalizeSQLText(t.SQL), pk: pkColumns(t), rows: map[string]map[string]any{}}
-	var sig []string
-	for _, c := range t.Columns {
-		snap.cols = append(snap.cols, c.Name)
-		sig = append(sig, fmt.Sprintf("%s %s %v", c.Name, c.DeclType, c.NotNull))
+	snap := &tableSnap{sql: normalizeSQLText(t.SQL), pk: pkColumns(t)}
+	var sig strings.Builder
+	snap.cols = make([]string, len(t.Columns))
+	for i, c := range t.Columns {
+		snap.cols[i] = c.Name
+		if i > 0 {
+			sig.WriteByte(',')
+		}
+		sig.WriteString(c.Name)
+		sig.WriteByte(' ')
+		sig.WriteString(c.DeclType)
+		sig.WriteByte(' ')
+		sig.WriteString(strconv.FormatBool(c.NotNull))
 	}
-	snap.sig = strings.Join(sig, ",")
-	var idx []string
+	snap.sig = sig.String()
+	idx := make([]string, 0, len(t.Indexes))
 	for _, ix := range t.Indexes {
-		idx = append(idx, fmt.Sprintf("%s(%s)%v", ix.Name, strings.Join(ix.Columns, ","), ix.Unique))
+		idx = append(idx, ix.Name+"("+strings.Join(ix.Columns, ",")+")"+strconv.FormatBool(ix.Unique))
 	}
 	sort.Strings(idx)
 	snap.idx = strings.Join(idx, ";")
-	rows, err := d.queryMaps(ctx, "SELECT * FROM "+quoteIdent(t.Name))
+	rows, err := d.Query(ctx, "SELECT * FROM "+quoteIdent(t.Name))
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]int{}
-	for _, r := range rows {
-		k := pkRowKey(snap.pk, r)
-		if len(snap.pk) == 0 { // rows are a multiset: number identical copies
-			seen[k]++
-			k = fmt.Sprintf("%s#%d", k, seen[k])
+	// Map result columns onto catalog columns once; SELECT * order is the
+	// catalog order in practice, but do not assume it.
+	pos := make([]int, len(snap.cols))
+	for i, c := range snap.cols {
+		pos[i] = -1
+		for j, rc := range rows.Columns {
+			if strings.EqualFold(rc, c) {
+				pos[i] = j
+				break
+			}
 		}
-		snap.rows[k] = r
+	}
+	pkPos := make([]int, len(snap.pk))
+	for i, c := range snap.pk {
+		pkPos[i] = -1
+		for j, col := range snap.cols {
+			if strings.EqualFold(col, c) {
+				pkPos[i] = j
+				break
+			}
+		}
+	}
+	hint := len(rows.Values)
+	if rows.Width > 0 {
+		hint = len(rows.Flat) / rows.Width
+	}
+	snap.rows = make(map[string][]any, hint)
+	var seen map[string]int
+	if len(snap.pk) == 0 {
+		seen = make(map[string]int, hint)
+	}
+	identity := len(rows.Columns) == len(snap.cols)
+	if identity {
+		for i := range pos {
+			if pos[i] != i {
+				identity = false
+				break
+			}
+		}
+	}
+	var keyBuf []byte
+	for {
+		r, ok := rows.Next()
+		if !ok {
+			break
+		}
+		row := r
+		if !identity {
+			row = make([]any, len(snap.cols))
+			for i, j := range pos {
+				if j >= 0 && j < len(r) {
+					row[i] = r[j]
+				}
+			}
+		}
+		var k string
+		if len(snap.pk) == 0 { // rows are a multiset: number identical copies
+			keyBuf = appendRowJSONKey(keyBuf[:0], snap.cols, row)
+			base := string(keyBuf)
+			seen[base]++
+			k = base + "#" + strconv.Itoa(seen[base])
+		} else {
+			keyBuf = keyBuf[:0]
+			keyBuf = append(keyBuf, '[')
+			for i, j := range pkPos {
+				if i > 0 {
+					keyBuf = append(keyBuf, ',')
+				}
+				var v any
+				if j >= 0 && j < len(row) {
+					v = row[j]
+				}
+				keyBuf = appendJSONValue(keyBuf, v)
+			}
+			keyBuf = append(keyBuf, ']')
+			k = string(keyBuf)
+		}
+		snap.rows[k] = row
 	}
 	return snap, nil
 }
 
 func normalizeSQLText(s string) string { return strings.Join(strings.Fields(s), " ") }
 
+// appendRowJSONKey appends the JSON object encoding of a row (keys sorted,
+// as encoding/json marshals a map) — the historical whole-row key format.
+func appendRowJSONKey(dst []byte, cols []string, row []any) []byte {
+	order := make([]int, len(cols))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool { return cols[order[a]] < cols[order[b]] })
+	dst = append(dst, '{')
+	for n, i := range order {
+		if n > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendJSONString(dst, cols[i])
+		dst = append(dst, ':')
+		var v any
+		if i < len(row) {
+			v = row[i]
+		}
+		dst = appendJSONValue(dst, v)
+	}
+	return append(dst, '}')
+}
+
+// appendJSONValue appends v exactly as encoding/json.Marshal would for the
+// value types a stored row can hold, without reflection. Exotic values
+// (nested maps/slices, time.Time, NaN/Inf floats whose Marshal errors and
+// yields no bytes) fall back to json.Marshal so keys stay byte-identical.
+func appendJSONValue(dst []byte, v any) []byte {
+	switch x := v.(type) {
+	case nil:
+		return append(dst, "null"...)
+	case bool:
+		return strconv.AppendBool(dst, x)
+	case int:
+		return strconv.AppendInt(dst, int64(x), 10)
+	case int8:
+		return strconv.AppendInt(dst, int64(x), 10)
+	case int16:
+		return strconv.AppendInt(dst, int64(x), 10)
+	case int32:
+		return strconv.AppendInt(dst, int64(x), 10)
+	case int64:
+		return strconv.AppendInt(dst, x, 10)
+	case uint:
+		return strconv.AppendUint(dst, uint64(x), 10)
+	case uint8:
+		return strconv.AppendUint(dst, uint64(x), 10)
+	case uint16:
+		return strconv.AppendUint(dst, uint64(x), 10)
+	case uint32:
+		return strconv.AppendUint(dst, uint64(x), 10)
+	case uint64:
+		return strconv.AppendUint(dst, x, 10)
+	case float64:
+		return appendJSONFloat(dst, x, 64)
+	case float32:
+		return appendJSONFloat(dst, float64(x), 32)
+	case string:
+		return appendJSONString(dst, x)
+	case []byte:
+		if x == nil {
+			return append(dst, "null"...)
+		}
+		dst = append(dst, '"')
+		dst = base64.StdEncoding.AppendEncode(dst, x)
+		return append(dst, '"')
+	default:
+		b, _ := json.Marshal(v)
+		return append(dst, b...)
+	}
+}
+
+// appendJSONFloat appends f as encoding/json does (shortest form, 'f'
+// inside [1e-6, 1e21), 'e' outside, exponent without a leading zero).
+// NaN and Inf make json.Marshal fail and yield no bytes; so does this.
+func appendJSONFloat(dst []byte, f float64, bits int) []byte {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		b, _ := json.Marshal(f)
+		return append(dst, b...)
+	}
+	abs := math.Abs(f)
+	format := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	dst = strconv.AppendFloat(dst, f, format, -1, bits)
+	if format == 'e' {
+		n := len(dst)
+		if n >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
+			dst[n-2] = dst[n-1]
+			dst = dst[:n-1]
+		}
+	}
+	return dst
+}
+
+const hexDigits = "0123456789abcdef"
+
+// appendJSONString appends s as encoding/json marshals a string (HTML-safe
+// escaping included), so keys match the old json.Marshal output byte for byte.
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+				i++
+				continue
+			}
+			dst = append(dst, s[start:i]...)
+			switch c {
+			case '\\', '"':
+				dst = append(dst, '\\', c)
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, `\ufffd`...)
+			i++
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[r&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"')
+}
+
 // pkRowKey identifies a row by primary key; without one every row is its own key.
 func pkRowKey(pk []string, r map[string]any) string {
 	if len(pk) == 0 {
-		b, _ := json.Marshal(r)
-		return string(b)
+		cols := make([]string, 0, len(r))
+		for c := range r {
+			cols = append(cols, c)
+		}
+		sort.Strings(cols)
+		row := make([]any, len(cols))
+		for i, c := range cols {
+			row[i] = r[c]
+		}
+		return string(appendRowJSONKey(nil, cols, row))
 	}
-	parts := make([]any, len(pk))
+	var buf []byte
+	buf = append(buf, '[')
 	for j, c := range pk {
-		parts[j] = r[c]
+		if j > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONValue(buf, r[c])
 	}
-	b, _ := json.Marshal(parts)
-	return string(b)
+	buf = append(buf, ']')
+	return string(buf)
+}
+
+// rowMap materialises one positional row as the public map shape.
+func rowMap(cols []string, row []any) map[string]any {
+	m := make(map[string]any, len(cols))
+	for i, c := range cols {
+		var v any
+		if i < len(row) {
+			v = row[i]
+		}
+		m[c] = v
+	}
+	return m
 }
 
 // mergeColumns three-way merges one row. For every column: if only one side
@@ -407,17 +669,7 @@ func pkRowKey(pk []string, r map[string]any) string {
 // if both changed it differently the row cannot be merged and ok is false.
 func mergeColumns(base, ours, theirs map[string]any) (merged map[string]any, ok bool) {
 	merged = make(map[string]any, len(theirs))
-	keys := map[string]bool{}
-	for k := range base {
-		keys[k] = true
-	}
-	for k := range ours {
-		keys[k] = true
-	}
-	for k := range theirs {
-		keys[k] = true
-	}
-	for k := range keys {
+	mergeOne := func(k string) bool {
 		bv, ov, tv := base[k], ours[k], theirs[k]
 		switch {
 		case sameValue(ov, tv):
@@ -427,29 +679,163 @@ func mergeColumns(base, ours, theirs map[string]any) (merged map[string]any, ok 
 		case sameValue(tv, bv):
 			merged[k] = ov
 		default:
+			return false
+		}
+		return true
+	}
+	for k := range theirs {
+		if !mergeOne(k) {
+			return nil, false
+		}
+	}
+	for k := range ours {
+		if _, done := theirs[k]; !done && !mergeOne(k) {
+			return nil, false
+		}
+	}
+	for k := range base {
+		if _, done := theirs[k]; done {
+			continue
+		}
+		if _, done := ours[k]; !done && !mergeOne(k) {
 			return nil, false
 		}
 	}
 	return merged, true
 }
 
+// sameValue reports whether two values are the same stored value. It keeps
+// the equality the old JSON-marshal comparison gave (INTEGER 1 equals REAL
+// 1.0, a nil []byte equals NULL, a blob equals the text of its base64) but
+// without marshalling; exotic types fall back to the JSON comparison.
 func sameValue(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil || isNilBytes(a) && b == nil || isNilBytes(b) && a == nil
+	}
+	switch x := a.(type) {
+	case string:
+		switch y := b.(type) {
+		case string:
+			return x == y
+		case []byte:
+			return y != nil && x == base64.StdEncoding.EncodeToString(y)
+		}
+		return jsonSameValue(a, b)
+	case []byte:
+		switch y := b.(type) {
+		case []byte:
+			return bytes.Equal(x, y)
+		case string:
+			return x != nil && y == base64.StdEncoding.EncodeToString(x)
+		}
+		return jsonSameValue(a, b)
+	case bool:
+		y, ok := b.(bool)
+		return ok && x == y
+	}
+	if ai, aIsInt := jsonIntValue(a); aIsInt {
+		if bi, bIsInt := jsonIntValue(b); bIsInt {
+			return ai == bi
+		}
+		if bf, ok := jsonFloatValue(b); ok {
+			return intFloatJSONEqual(ai, bf)
+		}
+		return jsonSameValue(a, b)
+	}
+	if af, ok := jsonFloatValue(a); ok {
+		if bi, bIsInt := jsonIntValue(b); bIsInt {
+			return intFloatJSONEqual(bi, af)
+		}
+		if bf, ok := jsonFloatValue(b); ok {
+			if math.IsNaN(af) || math.IsNaN(bf) || math.IsInf(af, 0) || math.IsInf(bf, 0) {
+				return jsonSameValue(a, b) // Marshal errors: both empty, hence "equal"
+			}
+			// JSON text equality: -0 and 0 marshal differently.
+			return af == bf && math.Signbit(af) == math.Signbit(bf)
+		}
+		return jsonSameValue(a, b)
+	}
+	return jsonSameValue(a, b)
+}
+
+func isNilBytes(v any) bool {
+	b, ok := v.([]byte)
+	return ok && b == nil
+}
+
+func jsonSameValue(a, b any) bool {
 	ja, _ := json.Marshal(a)
 	jb, _ := json.Marshal(b)
 	return string(ja) == string(jb)
 }
 
+func jsonIntValue(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int8:
+		return int64(x), true
+	case int16:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	case int64:
+		return x, true
+	case uint:
+		if uint64(x) <= math.MaxInt64 {
+			return int64(x), true
+		}
+	case uint8:
+		return int64(x), true
+	case uint16:
+		return int64(x), true
+	case uint32:
+		return int64(x), true
+	case uint64:
+		if x <= math.MaxInt64 {
+			return int64(x), true
+		}
+	}
+	return 0, false
+}
+
+func jsonFloatValue(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	}
+	return 0, false
+}
+
+// intFloatJSONEqual: json.Marshal(1) and json.Marshal(1.0) are both "1";
+// a float equals an integer in JSON text only when it is exactly that
+// integer (and not -0, which marshals as "-0").
+func intFloatJSONEqual(i int64, f float64) bool {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+		return false
+	}
+	if f == 0 {
+		return i == 0 && !math.Signbit(f)
+	}
+	// Exactness: converting back must round-trip, so 2^63-ish floats that
+	// merely round to i do not count.
+	return f >= -9223372036854775808.0 && f < 9223372036854775808.0 && int64(f) == i && float64(int64(f)) == f
+}
+
 // columnDiff returns the columns only the target has and the columns only the
 // branch has.
 func columnDiff(target, branch []string) (onlyTarget, onlyBranch []string) {
-	t := map[string]bool{}
+	t := make(map[string]bool, len(target))
 	for _, c := range target {
 		t[strings.ToLower(c)] = true
 	}
-	b := map[string]bool{}
+	b := make(map[string]bool, len(branch))
 	for _, c := range branch {
-		b[strings.ToLower(c)] = true
-		if !t[strings.ToLower(c)] {
+		lower := strings.ToLower(c)
+		b[lower] = true
+		if !t[lower] {
 			onlyBranch = append(onlyBranch, c)
 		}
 	}
@@ -462,9 +848,46 @@ func columnDiff(target, branch []string) (onlyTarget, onlyBranch []string) {
 }
 
 func sameRow(a, b map[string]any) bool {
-	ja, _ := json.Marshal(a)
-	jb, _ := json.Marshal(b)
-	return string(ja) == string(jb)
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !sameValue(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameSnapRow compares two positional rows from snapshots a and b, whose
+// column lists may differ after a schema change.
+func sameSnapRow(a *tableSnap, ra []any, b *tableSnap, rb []any) bool {
+	if slices.Equal(a.cols, b.cols) {
+		if len(ra) != len(rb) {
+			// Rows are aligned to cols; a short row reads as NULLs.
+			for i := range a.cols {
+				var av, bv any
+				if i < len(ra) {
+					av = ra[i]
+				}
+				if i < len(rb) {
+					bv = rb[i]
+				}
+				if !sameValue(av, bv) {
+					return false
+				}
+			}
+			return true
+		}
+		for i := range ra {
+			if !sameValue(ra[i], rb[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return sameRow(rowMap(a.cols, ra), rowMap(b.cols, rb))
 }
 
 // Diff compares two databases table by table (a is the older side).
@@ -505,7 +928,7 @@ func Diff(ctx context.Context, a, b *DB) (DiffResult, error) {
 				return res, err
 			}
 		} else {
-			sa = &tableSnap{rows: map[string]map[string]any{}}
+			sa = &tableSnap{rows: map[string][]any{}}
 		}
 		if sb, err = snapshotTable(ctx, b, n); err != nil {
 			return res, err
@@ -521,29 +944,27 @@ func Diff(ctx context.Context, a, b *DB) (DiffResult, error) {
 }
 
 func diffSnaps(table string, a, b *tableSnap) []RowChange {
-	var out []RowChange
 	keys := make([]string, 0, len(a.rows)+len(b.rows))
-	seen := map[string]bool{}
 	for k := range a.rows {
 		keys = append(keys, k)
-		seen[k] = true
 	}
 	for k := range b.rows {
-		if !seen[k] {
+		if _, ok := a.rows[k]; !ok {
 			keys = append(keys, k)
 		}
 	}
 	sort.Strings(keys)
+	var out []RowChange
 	for _, k := range keys {
 		ra, oka := a.rows[k]
 		rb, okb := b.rows[k]
 		switch {
 		case oka && !okb:
-			out = append(out, RowChange{Table: table, Op: "delete", Key: k, Before: ra})
+			out = append(out, RowChange{Table: table, Op: "delete", Key: k, Before: rowMap(a.cols, ra)})
 		case !oka && okb:
-			out = append(out, RowChange{Table: table, Op: "insert", Key: k, After: rb})
-		case !sameRow(ra, rb):
-			out = append(out, RowChange{Table: table, Op: "update", Key: k, Before: ra, After: rb})
+			out = append(out, RowChange{Table: table, Op: "insert", Key: k, After: rowMap(b.cols, rb)})
+		case !sameSnapRow(a, ra, b, rb):
+			out = append(out, RowChange{Table: table, Op: "update", Key: k, Before: rowMap(a.cols, ra), After: rowMap(b.cols, rb)})
 		}
 	}
 	return out
@@ -641,7 +1062,7 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 				return res, err
 			}
 		} else {
-			bs = &tableSnap{rows: map[string]map[string]any{}}
+			bs = &tableSnap{rows: map[string][]any{}}
 		}
 		inIntoTable := into.tableExists(name)
 		p := pending{table: name, pk: theirs.pk, cols: theirs.cols}
@@ -702,10 +1123,14 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 				return res, fmt.Errorf("table %s: columns differ between the branch and the target (only on the branch: %v, only on the target: %v); apply the schema change to the target first, then merge (or use MergeOptions{ApplySchema: true})", name, extra, missing)
 			}
 		} else {
-			ours = &tableSnap{rows: map[string]map[string]any{}}
+			ours = &tableSnap{rows: map[string][]any{}}
 		}
 		for _, ch := range diffSnaps(name, bs, theirs) {
-			cur, has := ours.rows[ch.Key]
+			curRow, has := ours.rows[ch.Key]
+			var cur map[string]any
+			if has {
+				cur = rowMap(ours.cols, curRow)
+			}
 			conflict := false
 			switch ch.Op {
 			case "insert":
@@ -832,55 +1257,96 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 }
 
 func applyRowChange(ctx context.Context, x execer, table string, pk, cols []string, ch RowChange) error {
+	var q strings.Builder
 	switch ch.Op {
 	case "delete":
-		if len(pk) == 0 { // no key: delete one row with exactly these values
-			where := make([]string, len(cols))
-			args := make([]any, len(cols))
-			for i, c := range cols {
-				where[i] = quoteIdent(c) + " IS ?"
-				args[i] = sqlArg(ch.Before[c])
-			}
-			_, err := x.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s LIMIT 1)", quoteIdent(table), quoteIdent(table), strings.Join(where, " AND ")), args...)
-			return err
+		// No key: delete one row with exactly these values.
+		keyCols := pk
+		if len(pk) == 0 {
+			keyCols = cols
+			q.WriteString("DELETE FROM ")
+			q.WriteString(quoteIdent(table))
+			q.WriteString(" WHERE rowid IN (SELECT rowid FROM ")
+			q.WriteString(quoteIdent(table))
+			q.WriteString(" WHERE ")
+		} else {
+			q.WriteString("DELETE FROM ")
+			q.WriteString(quoteIdent(table))
+			q.WriteString(" WHERE ")
 		}
-		where := make([]string, len(pk))
-		args := make([]any, len(pk))
-		for i, c := range pk {
-			where[i] = quoteIdent(c) + " = ?"
+		args := make([]any, len(keyCols))
+		for i, c := range keyCols {
+			if i > 0 {
+				q.WriteString(" AND ")
+			}
+			q.WriteString(quoteIdent(c))
+			if len(pk) == 0 {
+				q.WriteString(" IS ?")
+			} else {
+				q.WriteString(" = ?")
+			}
 			args[i] = sqlArg(ch.Before[c])
 		}
-		_, err := x.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s", quoteIdent(table), strings.Join(where, " AND ")), args...)
+		if len(pk) == 0 {
+			q.WriteString(" LIMIT 1)")
+		}
+		_, err := x.Exec(ctx, q.String(), args...)
 		return err
 	default:
 		row := ch.After
-		isPK := map[string]bool{}
-		for _, c := range pk {
-			isPK[c] = true
-		}
-		var names, ph, sets []string
-		var args []any
-		for _, c := range cols {
-			names = append(names, quoteIdent(c))
-			ph = append(ph, "?")
-			args = append(args, sqlArg(row[c]))
-			if !isPK[c] {
-				sets = append(sets, quoteIdent(c)+" = excluded."+quoteIdent(c))
+		args := make([]any, len(cols))
+		q.WriteString("INSERT INTO ")
+		q.WriteString(quoteIdent(table))
+		q.WriteByte('(')
+		for i, c := range cols {
+			if i > 0 {
+				q.WriteString(", ")
 			}
+			q.WriteString(quoteIdent(c))
+			args[i] = sqlArg(row[c])
 		}
-		pkq := make([]string, len(pk))
-		for i, c := range pk {
-			pkq[i] = quoteIdent(c)
+		q.WriteString(") VALUES (")
+		for i := range cols {
+			if i > 0 {
+				q.WriteString(", ")
+			}
+			q.WriteByte('?')
 		}
-		q := fmt.Sprintf("INSERT INTO %s(%s) VALUES (%s)", quoteIdent(table), strings.Join(names, ", "), strings.Join(ph, ", "))
+		q.WriteByte(')')
 		if len(pk) > 0 {
-			if len(sets) == 0 {
-				q += " ON CONFLICT(" + strings.Join(pkq, ", ") + ") DO NOTHING"
+			sets := 0
+			for _, c := range cols {
+				if !slices.Contains(pk, c) {
+					sets++
+				}
+			}
+			q.WriteString(" ON CONFLICT(")
+			for i, c := range pk {
+				if i > 0 {
+					q.WriteString(", ")
+				}
+				q.WriteString(quoteIdent(c))
+			}
+			if sets == 0 {
+				q.WriteString(") DO NOTHING")
 			} else {
-				q += " ON CONFLICT(" + strings.Join(pkq, ", ") + ") DO UPDATE SET " + strings.Join(sets, ", ")
+				q.WriteString(") DO UPDATE SET ")
+				n := 0
+				for _, c := range cols {
+					if slices.Contains(pk, c) {
+						continue
+					}
+					if n > 0 {
+						q.WriteString(", ")
+					}
+					n++
+					q.WriteString(quoteIdent(c))
+					q.WriteString(" = excluded.")
+					q.WriteString(quoteIdent(c))
+				}
 			}
 		}
-		_, err := x.Exec(ctx, q, args...)
+		_, err := x.Exec(ctx, q.String(), args...)
 		return err
 	}
 }

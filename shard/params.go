@@ -13,6 +13,12 @@ import (
 // positional ? placeholders, with the arguments reordered to match, so routing
 // can read every value. Statements without them are returned untouched.
 func normalizeParams(sql string, args []any) (string, []any, error) {
+	// Named parameters start with :, @ or $; without any of those bytes
+	// (even inside string literals, which only cause a needless lex) the
+	// statement cannot contain one, so skip lexing entirely.
+	if !strings.ContainsAny(sql, ":@$") {
+		return sql, args, nil
+	}
 	toks := lexAll(sql)
 	has := false
 	for _, t := range toks {

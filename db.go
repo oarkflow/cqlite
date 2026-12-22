@@ -703,13 +703,12 @@ func (d *DB) execGuarded(ctx context.Context, query string, args ...any) (Result
 // instead of the executor's historical no-ops.
 func (d *DB) execMaintenance(ctx context.Context, query string) (bool, error) {
 	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
-	upper := strings.ToUpper(q)
 	switch {
-	case upper == "VACUUM":
+	case strings.EqualFold(q, "VACUUM"):
 		return true, d.Vacuum(ctx)
-	case upper == "ANALYZE" || strings.HasPrefix(upper, "ANALYZE "):
+	case strings.EqualFold(q, "ANALYZE") || hasFoldPrefix(q, "ANALYZE "):
 		return true, d.Analyze(ctx)
-	case upper == "REINDEX" || strings.HasPrefix(upper, "REINDEX "):
+	case strings.EqualFold(q, "REINDEX") || hasFoldPrefix(q, "REINDEX "):
 		if d.opts.ReadOnly {
 			return true, ErrReadOnly
 		}
@@ -873,8 +872,9 @@ func classifyTxCommand(query string) (txCommand, bool) {
 		if second == "" {
 			return txCommand{kind: "begin"}, true
 		}
-		switch strings.ToLower(second) {
-		case "transaction", "deferred", "immediate", "exclusive":
+		switch {
+		case strings.EqualFold(second, "transaction"), strings.EqualFold(second, "deferred"),
+			strings.EqualFold(second, "immediate"), strings.EqualFold(second, "exclusive"):
 			return txCommand{kind: "begin"}, true
 		default:
 			return txCommand{}, false
@@ -2577,10 +2577,10 @@ func (d *DB) queryMaintenancePragma(ctx context.Context, query string) (*Rows, b
 	if len(trimmed) < 6 || !strings.EqualFold(trimmed[:6], "pragma") {
 		return nil, false, nil
 	}
-	q := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(trimmed, ";")))
-	switch q {
-	case "pragma integrity_check", "pragma quick_check":
-		problems, err := d.IntegrityCheck(ctx, q == "pragma quick_check")
+	q := strings.TrimSpace(strings.TrimSuffix(trimmed, ";"))
+	switch {
+	case strings.EqualFold(q, "pragma integrity_check"), strings.EqualFold(q, "pragma quick_check"):
+		problems, err := d.IntegrityCheck(ctx, strings.EqualFold(q, "pragma quick_check"))
 		if err != nil {
 			return nil, true, err
 		}
@@ -2592,7 +2592,7 @@ func (d *DB) queryMaintenancePragma(ctx context.Context, query string) (*Rows, b
 			out[i] = []any{p}
 		}
 		return isql.NewRows([]string{"integrity_check"}, out), true, nil
-	case "pragma foreign_key_check":
+	case strings.EqualFold(q, "pragma foreign_key_check"):
 		d.mu.RLock()
 		problems, err := d.foreignKeyCheckLocked()
 		d.mu.RUnlock()
@@ -2604,18 +2604,18 @@ func (d *DB) queryMaintenancePragma(ctx context.Context, query string) (*Rows, b
 			out[i] = []any{p}
 		}
 		return isql.NewRows([]string{"foreign_key_check"}, out), true, nil
-	case "pragma wal_checkpoint", "pragma wal_checkpoint(truncate)", "pragma wal_checkpoint(full)", "pragma wal_checkpoint(passive)", "pragma wal_checkpoint(restart)":
+	case strings.EqualFold(q, "pragma wal_checkpoint"), strings.EqualFold(q, "pragma wal_checkpoint(truncate)"), strings.EqualFold(q, "pragma wal_checkpoint(full)"), strings.EqualFold(q, "pragma wal_checkpoint(passive)"), strings.EqualFold(q, "pragma wal_checkpoint(restart)"):
 		txid, err := d.WALCheckpoint(ctx)
 		if err != nil {
 			return nil, true, err
 		}
 		return isql.NewRows([]string{"busy", "log", "checkpointed"}, [][]any{{int64(0), int64(txid), int64(txid)}}), true, nil
-	case "pragma optimize":
+	case strings.EqualFold(q, "pragma optimize"):
 		if err := d.Analyze(ctx); err != nil {
 			return nil, true, err
 		}
 		return isql.NewRows([]string{"optimize"}, nil), true, nil
-	case "pragma shrink_memory":
+	case strings.EqualFold(q, "pragma shrink_memory"):
 		d.plans.mu.Lock()
 		d.plans.m = nil
 		d.plans.mu.Unlock()
@@ -4517,10 +4517,9 @@ var _ = isql.Result{}
 // isReturningWrite reports INSERT/UPDATE/DELETE/REPLACE ... RETURNING.
 func isReturningWrite(query string) bool {
 	q := strings.TrimSpace(query)
-	upper := strings.ToUpper(q)
 	for _, prefix := range []string{"INSERT", "UPDATE", "DELETE", "REPLACE", "WITH"} {
-		if strings.HasPrefix(upper, prefix) {
-			return strings.Contains(upper, "RETURNING")
+		if hasFoldPrefix(q, prefix) {
+			return containsFold(q, "RETURNING")
 		}
 	}
 	return false
@@ -4548,4 +4547,15 @@ func (d *DB) memSafepoint() {
 		}
 	}
 	m.enforce(nil)
+}
+
+// hasFoldPrefix/containsFold avoid case-folding a copy of the whole
+// statement on hot paths.
+func containsFold(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if strings.EqualFold(s[i:i+len(sub)], sub) {
+			return true
+		}
+	}
+	return false
 }

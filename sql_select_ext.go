@@ -19,6 +19,23 @@ import (
 type cteMaterial struct {
 	cols []string
 	rows [][]any
+	// Cached execCTESelect plan for one statement shape. The recursive
+	// frontier reuses one cteMaterial across steps, so the step statement
+	// plans once instead of rebuilding column lists, qualified keys and
+	// the scratch map per step.
+	planStmt  *ast.SelectStmt
+	planAlias string
+	plan      *ctePlan
+}
+
+type ctePlan struct {
+	outCols    []string
+	exprs      []ast.Expr
+	qualKeys   []string
+	table      *catalog.Table
+	aggregated bool
+	scratch    map[string]any
+	inUse      bool
 }
 
 // recursiveCTELimit bounds WITH RECURSIVE iteration so a non-terminating
@@ -329,53 +346,18 @@ func combineSetOp(op ast.SetOp, all bool, cols []string, left, right [][]any) ([
 // rowKey builds a comparable identity for a result row so set operations can
 // deduplicate. NULLs compare equal to each other for DISTINCT purposes, and
 // INTEGER 1 equals REAL 1.0, matching SQLite's compound-select semantics.
+// The encoding is appendGroupKey's: length-prefixed, so values containing
+// separators cannot collide across columns.
 func rowKey(width int, row []any) string {
-	var b strings.Builder
-	for i := 0; i < width && i < len(row); i++ {
-		v := row[i]
-		switch x := v.(type) {
-		case nil:
-			b.WriteString("n;")
-		case bool:
-			if x {
-				b.WriteString("i;1;")
-			} else {
-				b.WriteString("i;0;")
-			}
-		case int:
-			b.WriteString("i;")
-			b.WriteString(strconv.FormatInt(int64(x), 10))
-			b.WriteString(";")
-		case int64:
-			b.WriteString("i;")
-			b.WriteString(strconv.FormatInt(x, 10))
-			b.WriteString(";")
-		case float64:
-			// A float that is exactly an integer identifies as that integer so
-			// UNION of 1 and 1.0 yields one row, as SQLite does.
-			if x == float64(int64(x)) {
-				b.WriteString("i;")
-				b.WriteString(strconv.FormatInt(int64(x), 10))
-			} else {
-				b.WriteString("f;")
-				b.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
-			}
-			b.WriteString(";")
-		case string:
-			b.WriteString("s;")
-			b.WriteString(x)
-			b.WriteString(";")
-		case []byte:
-			b.WriteString("b;")
-			b.Write(x)
-			b.WriteString(";")
-		default:
-			b.WriteString("x;")
-			b.WriteString(fmt.Sprintf("%v", x))
-			b.WriteString(";")
+	var buf []byte
+	for i := 0; i < width; i++ {
+		var v any
+		if i < len(row) {
+			v = row[i]
 		}
+		buf = appendGroupKey(buf, v)
 	}
-	return b.String()
+	return string(buf)
 }
 
 // compareSQLValues orders two values the way SQLite's compound-select b-tree
@@ -775,16 +757,26 @@ func materializeRecursiveCTE(s *persistedState, scope map[string]*cteMaterial, n
 		}
 	}()
 
-	seen := make(map[string]struct{}, len(result.rows))
+	var seen map[string]struct{}
 	if !all {
+		seen = make(map[string]struct{}, len(result.rows))
 		for _, r := range result.rows {
 			seen[rowKey(len(cols), r)] = struct{}{}
 		}
 	}
+	if cap(result.rows) < 256 {
+		grown := make([][]any, len(result.rows), 256)
+		copy(grown, result.rows)
+		result.rows = grown
+	}
 	// frontier is the working table: only the rows produced by the previous
-	// step. It is what the recursive reference resolves to.
+	// step. It is what the recursive reference resolves to. One frontier
+	// object and one row-header buffer are reused across steps: the step
+	// has finished reading the old frontier before the new one is built,
+	// and result.rows holds its own copies of the row headers.
 	frontier := &cteMaterial{cols: cols, rows: result.rows}
 	scope[name] = frontier
+	var nextBuf [][]any
 	for {
 		if capped() {
 			break
@@ -796,26 +788,32 @@ func materializeRecursiveCTE(s *persistedState, scope map[string]*cteMaterial, n
 		if err != nil {
 			return nil, fmt.Errorf("recursive CTE step: %w", err)
 		}
-		stepRows := expandRows(step)
-		if len(stepRows) == 0 {
-			break
-		}
-		next := make([][]any, 0, len(stepRows))
-		for _, r := range stepRows {
+		next := nextBuf[:0]
+		visit := func(r []any) {
 			if !all {
 				k := rowKey(len(cols), r)
 				if _, dup := seen[k]; dup {
-					continue
+					return
 				}
 				seen[k] = struct{}{}
 			}
 			result.rows = append(result.rows, r)
 			next = append(next, r)
 		}
+		if step.Width > 0 {
+			for i := 0; i+step.Width <= len(step.Flat); i += step.Width {
+				visit(step.Flat[i : i+step.Width])
+			}
+		} else {
+			for _, r := range step.Values {
+				visit(r)
+			}
+		}
+		nextBuf = next
 		if len(next) == 0 {
 			break
 		}
-		frontier = &cteMaterial{cols: cols, rows: next}
+		frontier.rows = next
 		scope[name] = frontier
 	}
 	return result, nil
@@ -868,9 +866,161 @@ func walkTableRef(ref ast.TableRef, fn func(ast.TableRef)) {
 	}
 }
 
+// execCTESelect runs a plain SELECT over one materialised CTE by scanning
+// its rows with one reused scratch map, instead of building a context map
+// per row (the generic path). It declines anything it cannot reproduce
+// exactly — outer joins are impossible with one source, but ORDER BY /
+// DISTINCT / window functions / correlated references go to the generic
+// executor. Aggregates fold through the streaming aggregator.
+func execCTESelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, bool, error) {
+	if st.SetOp != nil || len(st.From) != 1 || len(s.outerRows) != 0 || len(st.DistinctOn) > 0 || len(st.Windows) > 0 {
+		return nil, false, nil
+	}
+	simple, ok := st.From[0].(*ast.SimpleTable)
+	if !ok || len(simple.Columns) > 0 {
+		return nil, false, nil
+	}
+	mat, ok := s.ctes[catalog.Normalize(qname(simple.Name))]
+	if !ok {
+		return nil, false, nil
+	}
+	tableName := qname(simple.Name)
+	if tableName == "" {
+		tableName = "cte"
+	}
+	alias := tableName
+	if simple.Alias != nil {
+		alias = catalog.Normalize(simple.Alias.Unquoted)
+	}
+	plan := mat.plan
+	if mat.planStmt != st || mat.planAlias != alias || plan == nil {
+		cols := make([]catalog.Column, len(mat.cols))
+		for i, name := range mat.cols {
+			cols[i] = catalog.Column{Name: name, Type: catalog.Any, DeclType: "ANY"}
+		}
+		table := &catalog.Table{Name: tableName, Columns: cols}
+		outCols, exprs, err := selectList([]*catalog.Table{table}, st.Columns)
+		if err != nil {
+			return nil, false, nil
+		}
+		if _, winCalls, err := collectWindowCalls(st, exprs); err != nil || len(winCalls) > 0 {
+			return nil, false, nil
+		}
+		aggregated := len(st.GroupBy) > 0 || hasAggregate(exprs)
+		if !aggregated && (len(st.OrderBy) > 0 || st.Distinct || st.Having != nil) {
+			return nil, false, nil
+		}
+		qualKeys := make([]string, len(mat.cols))
+		for i, c := range mat.cols {
+			qualKeys[i] = alias + "." + c
+		}
+		plan = &ctePlan{
+			outCols: outCols, exprs: exprs, qualKeys: qualKeys, table: table,
+			aggregated: aggregated, scratch: make(map[string]any, len(mat.cols)*2),
+		}
+		mat.planStmt, mat.planAlias, mat.plan = st, alias, plan
+	}
+	if plan.inUse {
+		// Re-entrant scan of the same CTE (subquery in WHERE/projection):
+		// the generic path builds its own contexts.
+		return nil, false, nil
+	}
+	plan.inUse = true
+	defer func() { plan.inUse = false }()
+	outCols, exprs, table := plan.outCols, plan.exprs, plan.table
+	var agg *aggState
+	if plan.aggregated {
+		agg = newAggState(s, st, outCols, exprs, nil, args)
+		if agg == nil {
+			return nil, false, nil
+		}
+	}
+	keep := int64(-1)
+	if !plan.aggregated && st.Limit != nil {
+		k, err := limitBounds(st.Limit, args, st)
+		if err != nil {
+			return nil, false, nil
+		}
+		keep = k
+	}
+	qualKeys := plan.qualKeys
+	scratch := plan.scratch
+	prevTables := s.currentTables
+	s.currentTables = []*catalog.Table{table}
+	defer func() { s.currentTables = prevTables }()
+	width := len(exprs)
+	var flat []any
+	if !plan.aggregated {
+		capHint := len(mat.rows)
+		if keep >= 0 && keep < int64(capHint) {
+			capHint = int(keep)
+		}
+		if capHint > 1024 {
+			capHint = 1024
+		}
+		flat = make([]any, 0, capHint*width)
+	}
+	produced := int64(0)
+	for _, row := range mat.rows {
+		clear(scratch)
+		for i, c := range mat.cols {
+			var v any
+			if i < len(row) {
+				v = row[i]
+			}
+			scratch[c] = v
+			scratch[qualKeys[i]] = v
+		}
+		if plan.aggregated {
+			if err := agg.add(scratch, false); err != nil {
+				return nil, true, err
+			}
+			continue
+		}
+		whereBind := binder{args: args}
+		ok, err := matchWhereState(s, st.Where, scratch, &whereBind)
+		if err != nil {
+			return nil, true, err
+		}
+		if !ok {
+			continue
+		}
+		rowBind := binder{args: args}
+		for _, expr := range exprs {
+			v, err := evalExprState(s, expr, scratch, &rowBind)
+			if err != nil {
+				return nil, true, err
+			}
+			if _, isRow := v.(rowValue); isRow {
+				return nil, true, errRowValueMisused
+			}
+			flat = append(flat, v)
+		}
+		produced++
+		if keep >= 0 && produced >= keep {
+			break
+		}
+	}
+	if plan.aggregated {
+		out, aggCols, _, err := agg.finish()
+		if err != nil {
+			return nil, true, err
+		}
+		rows, err := finishAggregated(s, st, []*catalog.Table{table}, aggCols, out, args)
+		return rows, true, err
+	}
+	flat, err := applyFlatLimit(flat, width, st.Limit, args, st)
+	if err != nil {
+		return nil, true, err
+	}
+	return isql.NewFlatRows(outCols, flat), true, nil
+}
+
 // buildCTERows expands a materialized CTE into row contexts, matching the
 // shape produced by buildSimpleRows so joins and WHERE work unchanged.
-func buildCTERows(r *ast.SimpleTable, mat *cteMaterial) ([]*catalog.Table, []rowContext, error) {
+// needed (from selectedLeafColumns) narrows each context to the key forms
+// the statement references; nil means every column, both forms.
+func buildCTERows(r *ast.SimpleTable, mat *cteMaterial, needed map[string]uint8) ([]*catalog.Table, []rowContext, error) {
 	cols := make([]catalog.Column, len(mat.cols))
 	for i, name := range mat.cols {
 		cols[i] = catalog.Column{Name: name, Type: catalog.Any, DeclType: "ANY"}
@@ -884,18 +1034,45 @@ func buildCTERows(r *ast.SimpleTable, mat *cteMaterial) ([]*catalog.Table, []row
 		alias = catalog.Normalize(r.Alias.Unquoted)
 	}
 	t := &catalog.Table{Name: tableName, Columns: cols}
+	// Qualified keys built once, not per row.
+	qualKeys := make([]string, len(cols))
+	entryCount := 0
+	for i, col := range cols {
+		qualKeys[i] = alias + "." + col.Name
+		use := uint8(leafBareKey | leafQualifiedKey)
+		if needed != nil {
+			use = needed[col.Name]
+		}
+		if use&leafBareKey != 0 {
+			entryCount++
+		}
+		if use&leafQualifiedKey != 0 {
+			entryCount++
+		}
+	}
 	contexts := make([]rowContext, 0, len(mat.rows))
 	for _, row := range mat.rows {
-		vals := make(map[string]any, len(cols)*3)
+		vals := make(map[string]any, entryCount)
 		for i, col := range cols {
+			use := uint8(leafBareKey | leafQualifiedKey)
+			if needed != nil {
+				use = needed[col.Name]
+				if use == 0 {
+					continue
+				}
+			}
 			var v any
 			if i < len(row) {
 				v = row[i]
 			}
-			vals[col.Name] = v
+			if use&leafBareKey != 0 {
+				vals[col.Name] = v
+			}
 			// Once aliased, the CTE's own name is no longer visible; emitting
 			// it would let a second reference (t JOIN t u) overwrite the first.
-			vals[alias+"."+col.Name] = v
+			if use&leafQualifiedKey != 0 {
+				vals[qualKeys[i]] = v
+			}
 		}
 		contexts = append(contexts, rowContext{Values: vals})
 	}

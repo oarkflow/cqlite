@@ -69,26 +69,48 @@ func vtabFromRef(s *persistedState, ref ast.TableRef) (*VirtualTable, *ast.Simpl
 	return vt, simple, true
 }
 
-// vtabRowContext builds a row context for one virtual table row.
-func vtabRowContext(vt *VirtualTable, simple *ast.SimpleTable, rowid int64, values []any) rowContext {
+// vtabKeys are the row-context keys for one virtual table reference,
+// built once per statement instead of concatenating "table.column" for
+// every row.
+type vtabKeys struct {
+	rowid [3]string
+	cols  [][3]string
+}
+
+func newVtabKeys(vt *VirtualTable, simple *ast.SimpleTable) vtabKeys {
 	tableName := qname(simple.Name)
 	alias := tableName
 	if simple.Alias != nil {
 		alias = catalog.Normalize(simple.Alias.Unquoted)
 	}
-	vals := make(map[string]any, len(vt.Columns)*3+3)
-	vals["rowid"] = rowid
-	vals[tableName+".rowid"] = rowid
-	vals[alias+".rowid"] = rowid
+	k := vtabKeys{rowid: [3]string{"rowid", tableName + ".rowid", alias + ".rowid"}}
+	k.cols = make([][3]string, len(vt.Columns))
 	for i, col := range vt.Columns {
+		k.cols[i] = [3]string{col, tableName + "." + col, alias + "." + col}
+	}
+	return k
+}
+
+func (k vtabKeys) fill(vals map[string]any, rowid int64, values []any) {
+	clear(vals)
+	for _, key := range k.rowid {
+		vals[key] = rowid
+	}
+	for i, keys := range k.cols {
 		var v any
 		if i < len(values) {
 			v = values[i]
 		}
-		vals[col] = v
-		vals[tableName+"."+col] = v
-		vals[alias+"."+col] = v
+		for _, key := range keys {
+			vals[key] = v
+		}
 	}
+}
+
+// vtabRowContext builds a row context for one virtual table row.
+func vtabRowContext(vt *VirtualTable, simple *ast.SimpleTable, rowid int64, values []any) rowContext {
+	vals := make(map[string]any, len(vt.Columns)*3+3)
+	newVtabKeys(vt, simple).fill(vals, rowid, values)
 	return rowContext{Values: vals}
 }
 
@@ -233,12 +255,14 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 		match.query = match.column + ":" + match.query
 	}
 	var ids []int64
-	var scores map[int64]float64
+	var scores map[int64]float64 // nil when unranked: lookups read as 0
 	if hasMatch {
 		var idList []int64
 		var scoreList []float64
+		unranked := false
 		if fts, ok := inst.(*fts5Instance); ok && !selectNeedsFTSScores(st) {
 			idList, scoreList, err = fts.QueryUnranked(match.query, nil)
+			unranked = true
 		} else {
 			idList, scoreList, err = inst.Query(match.query, nil)
 		}
@@ -246,13 +270,14 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 			return nil, err
 		}
 		ids = idList
-		scores = make(map[int64]float64, len(idList))
-		for i, id := range idList {
-			scores[id] = scoreList[i]
+		if !unranked {
+			scores = make(map[int64]float64, len(idList))
+			for i, id := range idList {
+				scores[id] = scoreList[i]
+			}
 		}
 	} else {
 		ids = inst.RowIDs()
-		scores = map[int64]float64{}
 	}
 
 	table := vtabTableSchema(vt, qname(simple.Name))
@@ -260,7 +285,16 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 	if err != nil {
 		return nil, err
 	}
-	contexts := make([]rowContext, 0, len(ids))
+	// Contexts are retained only for ORDER BY evaluation; otherwise one
+	// map is refilled per row (residual WHERE and projection read it
+	// synchronously).
+	retainCtx := len(st.OrderBy) > 0
+	var contexts []rowContext
+	if retainCtx {
+		contexts = make([]rowContext, 0, len(ids))
+	}
+	keys := newVtabKeys(vt, simple)
+	scratch := make(map[string]any, len(vt.Columns)*3+3)
 	type entry struct {
 		ctx    rowContext
 		rowid  int64
@@ -273,7 +307,12 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 		if !ok {
 			continue
 		}
-		ctx := vtabRowContext(vt, simple, id, values)
+		vals := scratch
+		if retainCtx {
+			vals = make(map[string]any, len(vt.Columns)*3+3)
+		}
+		keys.fill(vals, id, values)
+		ctx := rowContext{Values: vals}
 		if residual != nil {
 			b := binder{args: args}
 			keep, err := matchWhereState(s, residual, ctx.Values, &b)
@@ -285,7 +324,9 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 			}
 		}
 		entries = append(entries, entry{ctx: ctx, rowid: id, score: scores[id], values: values})
-		contexts = append(contexts, ctx)
+		if retainCtx {
+			contexts = append(contexts, ctx)
+		}
 	}
 
 	// Project, substituting the rank and bm25() columns. Auxiliary functions
@@ -301,6 +342,10 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 	}
 	out := make([][]any, 0, len(entries))
 	for _, e := range entries {
+		if !retainCtx {
+			// Entries share the scratch map; refill it for this row.
+			keys.fill(scratch, e.rowid, e.values)
+		}
 		row := make([]any, 0, len(exprs))
 		for _, expr := range exprs {
 			v := evalVTabExpr(s, expr, e.ctx.Values, e.score, vt, matched, inst, &binder{args: args})
@@ -715,13 +760,16 @@ func buildVirtualRows(s *persistedState, vt *VirtualTable, r *ast.SimpleTable, k
 		return nil, nil, err
 	}
 	table := vtabTableSchema(vt, qname(r.Name))
+	keys := newVtabKeys(vt, r)
 	contexts := make([]rowContext, 0, 16)
 	for _, id := range inst.RowIDs() {
 		values, ok := inst.Row(id)
 		if !ok {
 			continue
 		}
-		contexts = append(contexts, vtabRowContext(vt, r, id, values))
+		vals := make(map[string]any, len(vt.Columns)*3+3)
+		keys.fill(vals, id, values)
+		contexts = append(contexts, rowContext{Values: vals})
 	}
 	return []*catalog.Table{table}, contexts, nil
 }

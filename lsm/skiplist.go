@@ -51,6 +51,24 @@ type skiplist struct {
 	rnd  *rand.Rand
 	size int
 	n    int
+	// Node arena: nodes are never freed individually (the whole memtable is
+	// dropped at flush), so hand them out of fixed chunks instead of one
+	// heap allocation per insert. A chunk is never reallocated after nodes
+	// are handed out, so node pointers stay valid; old chunks stay alive
+	// through the node pointers into them.
+	chunk []node
+	used  int
+}
+
+func (s *skiplist) newNode(e entry, h int) *node {
+	if s.used == len(s.chunk) {
+		s.chunk = make([]node, 1024)
+		s.used = 0
+	}
+	n := &s.chunk[s.used]
+	s.used++
+	n.e, n.h = e, h
+	return n
 }
 
 func newSkiplist() *skiplist {
@@ -81,7 +99,7 @@ func (s *skiplist) put(e entry) {
 		}
 		s.h = h
 	}
-	n := &node{e: e, h: h}
+	n := s.newNode(e, h)
 	for l := 0; l < h; l++ {
 		n.next[l] = prev[l].next[l]
 		prev[l].next[l] = n

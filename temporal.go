@@ -19,12 +19,6 @@ import (
 //	db.EnableHistory(ctx, "products")
 //	rows, _ := db.QueryAsOf(ctx, ts, "SELECT * FROM products WHERE id = ?", id)
 //
-// QueryAsOf runs an ordinary SELECT in which every history-enabled table shows
-// the rows as they were at ts, joins and subqueries included. Versions before
-// EnableHistory was called are unknown: existing rows get valid_from = the time
-// history was enabled. A table without a primary key is tracked by row
-// content; RestoreAsOf then is unavailable.
-
 // HistoryOptions configures EnableHistory.
 type HistoryOptions struct {
 	// Retention, when positive, is applied by PurgeHistory: closed versions
@@ -156,6 +150,14 @@ func (d *DB) QueryAsOf(ctx context.Context, ts time.Time, sql string, args ...an
 	}
 	toks := scanSQL(sql)
 	hist := d.historyTables()
+	// Fast path: one history table mentioned once as the FROM table of a
+	// plain SELECT. Point the query at the history table directly and put
+	// the validity interval in its WHERE clause, so a key lookup uses the
+	// history index instead of materialising a shadow CTE of every version
+	// live at ts. Anything else keeps the CTE rewrite below.
+	if text, ok := d.inlineAsOf(sql, toks, hist, ts); ok {
+		return d.Query(ctx, text, args...)
+	}
 	var ctes []string
 	seen := map[string]bool{}
 	for _, tk := range toks {
@@ -175,6 +177,122 @@ func (d *DB) QueryAsOf(ctx context.Context, ts time.Time, sql string, args ...an
 		}
 	}
 	return d.Query(ctx, addCTEs(sql, toks, ctes), args...)
+}
+
+// inlineAsOf is the QueryAsOf fast path described above. It refuses shapes
+// where reading the history table directly could differ from the CTE:
+// joins, subqueries, set operations, a * projection (the history table has
+// bookkeeping columns), references to those bookkeeping columns or to
+// rowid, and columns the history table kept after the table dropped them.
+func (d *DB) inlineAsOf(sql string, toks []secTok, hist map[string]string, ts time.Time) (string, bool) {
+	if len(toks) == 0 || toks[0].up != "SELECT" {
+		return "", false
+	}
+	fromIdx, tblIdx, mentions := -1, -1, 0
+	var tbl string
+	for i, t := range toks {
+		switch t.up {
+		case "JOIN", "UNION", "INTERSECT", "EXCEPT":
+			return "", false
+		case "SELECT":
+			if i != 0 {
+				return "", false
+			}
+		case "FROM":
+			if fromIdx >= 0 {
+				return "", false
+			}
+			fromIdx = i
+		}
+		if _, ok := hist[t.name]; ok {
+			mentions++
+			tbl, tblIdx = t.name, i
+		}
+		switch t.name {
+		case "_valid_from", "_valid_to", "_h_id", "_op", "rowid", "oid", "_rowid_":
+			return "", false
+		}
+	}
+	if mentions != 1 || fromIdx < 0 || tblIdx != fromIdx+1 {
+		return "", false
+	}
+	// No * projection item.
+	for i := 1; i < fromIdx; i++ {
+		if toks[i].depth == 0 && sql[toks[i].pos:toks[i].end] == "*" &&
+			(i == 1 || sql[toks[i-1].pos:toks[i-1].end] == "," || sql[toks[i-1].pos:toks[i-1].end] == ".") {
+			return "", false
+		}
+	}
+	// Columns present in the history table but no longer in the table must
+	// stay invisible, as they are through the CTE.
+	t, err := d.userTable(tbl)
+	if err != nil {
+		return "", false
+	}
+	ht, err := d.userTable(hist[tbl])
+	if err != nil {
+		return "", false
+	}
+	live := make(map[string]bool, len(t.Columns))
+	for _, c := range t.Columns {
+		live[strings.ToLower(c.Name)] = true
+	}
+	extra := map[string]bool{}
+	for _, c := range ht.Columns {
+		if !live[strings.ToLower(c.Name)] {
+			extra[strings.ToLower(c.Name)] = true
+		}
+	}
+	if len(extra) > 0 {
+		for _, tk := range toks {
+			if extra[tk.name] {
+				return "", false
+			}
+		}
+	}
+	// Optional alias, then a clause keyword or the end.
+	j := tblIdx + 1
+	if j < len(toks) && toks[j].up == "AS" {
+		j += 2
+	} else if j < len(toks) && !clauseKeywords[toks[j].up] {
+		if !isIdentStart(sql[toks[j].pos]) {
+			return "", false
+		}
+		j++
+	}
+	if j > len(toks) || (j < len(toks) && !clauseKeywords[toks[j].up]) {
+		return "", false
+	}
+	clauseEnd := len(sql)
+	whereIdx := -1
+	for i := j; i < len(toks); i++ {
+		tk := toks[i]
+		if tk.depth != 0 {
+			continue
+		}
+		if tk.up == "WHERE" && whereIdx < 0 {
+			whereIdx = i
+			continue
+		}
+		if clauseKeywords[tk.up] && tk.up != "WHERE" {
+			clauseEnd = tk.pos
+			break
+		}
+		if sql[tk.pos:tk.end] == "," && whereIdx < 0 {
+			return "", false
+		}
+	}
+	us := ts.UnixMicro()
+	pred := fmt.Sprintf("_valid_from <= %d AND (_valid_to IS NULL OR _valid_to > %d)", us, us)
+	edits := []sqlEdit{{toks[tblIdx].pos, toks[tblIdx].end, quoteIdent(hist[tbl])}}
+	if whereIdx >= 0 {
+		edits = append(edits,
+			sqlEdit{toks[whereIdx].end, toks[whereIdx].end, " (" + pred + ") AND ("},
+			sqlEdit{clauseEnd, clauseEnd, ") "})
+	} else {
+		edits = append(edits, sqlEdit{clauseEnd, clauseEnd, " WHERE (" + pred + ") "})
+	}
+	return applyEdits(sql, edits), true
 }
 
 // RowVersion is one recorded state of a row.
@@ -201,22 +319,41 @@ func (d *DB) History(ctx context.Context, table string, key ...any) ([]RowVersio
 	if len(key) != len(pk) {
 		return nil, fmt.Errorf("%s needs %d key values", table, len(pk))
 	}
-	where := make([]string, len(pk))
-	for i, c := range pk {
-		where[i] = quoteIdent(c) + " IS ?"
+	var q strings.Builder
+	q.WriteString("SELECT _op, _valid_from, _valid_to")
+	for _, c := range t.Columns {
+		q.WriteString(", ")
+		q.WriteString(quoteIdent(c.Name))
 	}
-	rows, err := d.queryMaps(ctx, fmt.Sprintf(`SELECT * FROM %s WHERE %s ORDER BY _h_id`, quoteIdent(histName(t.Name)), strings.Join(where, " AND ")), key...)
+	q.WriteString(" FROM ")
+	q.WriteString(quoteIdent(histName(t.Name)))
+	q.WriteString(" WHERE ")
+	for i, c := range pk {
+		if i > 0 {
+			q.WriteString(" AND ")
+		}
+		q.WriteString(quoteIdent(c))
+		// "= ?" lets the history key index answer; "IS ?" is only needed to
+		// match a NULL key value.
+		if key[i] == nil {
+			q.WriteString(" IS ?")
+		} else {
+			q.WriteString(" = ?")
+		}
+	}
+	q.WriteString(" ORDER BY _h_id")
+	rows, err := d.Query(ctx, q.String(), key...)
 	if err != nil {
 		return nil, err
 	}
 	var out []RowVersion
-	for _, r := range rows {
-		v := RowVersion{Op: fmt.Sprint(r["_op"]), ValidFrom: time.UnixMicro(toInt64(r["_valid_from"])), Row: map[string]any{}}
-		if r["_valid_to"] != nil {
-			v.ValidTo = time.UnixMicro(toInt64(r["_valid_to"]))
+	for r, ok := rows.Next(); ok; r, ok = rows.Next() {
+		v := RowVersion{Op: strVal(r[0]), ValidFrom: time.UnixMicro(toInt64(r[1])), Row: make(map[string]any, len(t.Columns))}
+		if r[2] != nil {
+			v.ValidTo = time.UnixMicro(toInt64(r[2]))
 		}
-		for _, c := range t.Columns {
-			v.Row[c.Name] = r[c.Name]
+		for i, c := range t.Columns {
+			v.Row[c.Name] = r[3+i]
 		}
 		out = append(out, v)
 	}

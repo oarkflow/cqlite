@@ -1,12 +1,14 @@
 package shard
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -134,22 +136,22 @@ func (r *Router) planQuery(sql string, args []any) (*plan, error) {
 	toks := lexAll(sql)
 	selects := 0
 	named := false
+	complexQ := false
 	for _, t := range toks {
-		switch tokLow(t) {
-		case "select":
+		if tokIs(t, "select") {
 			selects++
 		}
 		if t.Type == lexer.NAMEDPARAM {
 			named = true
 		}
-	}
-	complexQ := selects != 1
-	for _, t := range toks {
-		switch tokLow(t) {
-		case "with", "union", "intersect", "except", "over", "window", "values":
-			complexQ = true
+		for _, kw := range [...]string{"with", "union", "intersect", "except", "over", "window", "values"} {
+			if tokIs(t, kw) {
+				complexQ = true
+				break
+			}
 		}
 	}
+	complexQ = complexQ || selects != 1
 	if complexQ {
 		if allRef {
 			return singlePlan(r.anyShard(), sql, args), nil
@@ -396,10 +398,12 @@ func (r *Router) planQuery(sql string, args []any) (*plan, error) {
 	}
 	aggLike := len(st.GroupBy) > 0 || st.Having != nil
 	for i, t := range toks {
-		switch tokLow(t) {
-		case "count", "sum", "avg", "total", "group_concat", "min", "max", "json_group_array", "json_group_object":
-			if i+1 < len(toks) && string(toks[i+1].Raw) == "(" {
-				aggLike = true
+		if i+1 < len(toks) && len(toks[i+1].Raw) == 1 && toks[i+1].Raw[0] == '(' {
+			for _, fn := range [...]string{"count", "sum", "avg", "total", "group_concat", "min", "max", "json_group_array", "json_group_object"} {
+				if tokIs(t, fn) {
+					aggLike = true
+					break
+				}
 			}
 		}
 	}
@@ -447,13 +451,13 @@ func sameDomain(a, b *TableSpec) bool {
 func limitCut(toks []lexer.Token) int {
 	depth, cut := 0, -1
 	for i, t := range toks {
-		switch string(t.Raw) {
-		case "(":
+		switch {
+		case len(t.Raw) == 1 && t.Raw[0] == '(':
 			depth++
-		case ")":
+		case len(t.Raw) == 1 && t.Raw[0] == ')':
 			depth--
 		default:
-			if depth == 0 && tokLow(t) == "limit" {
+			if depth == 0 && tokIs(t, "limit") {
 				cut = i
 			}
 		}
@@ -464,7 +468,7 @@ func limitCut(toks []lexer.Token) int {
 func paramsBefore(toks []lexer.Token, at int) int {
 	n := 0
 	for _, t := range toks[:at] {
-		if string(t.Raw) == "?" {
+		if len(t.Raw) == 1 && t.Raw[0] == '?' {
 			n++
 		}
 	}
@@ -525,13 +529,13 @@ func (r *Router) planAggregate(p *plan, st *ast.SelectStmt, sql string, args []a
 	from := -1
 	depth := 0
 	for i, t := range toks {
-		switch string(t.Raw) {
-		case "(":
+		switch {
+		case len(t.Raw) == 1 && t.Raw[0] == '(':
 			depth++
-		case ")":
+		case len(t.Raw) == 1 && t.Raw[0] == ')':
 			depth--
 		default:
-			if depth == 0 && from < 0 && tokLow(t) == "from" {
+			if depth == 0 && from < 0 && tokIs(t, "from") {
 				from = i
 			}
 		}
@@ -541,12 +545,12 @@ func (r *Router) planAggregate(p *plan, st *ast.SelectStmt, sql string, args []a
 	}
 	var extra strings.Builder
 	for i := 0; i < len(toks[:from]); i++ {
-		if tokLow(toks[i]) == "avg" && i+1 < from && string(toks[i+1].Raw) == "(" {
+		if tokIs(toks[i], "avg") && i+1 < from && len(toks[i+1].Raw) == 1 && toks[i+1].Raw[0] == '(' {
 			d, j := 0, i+1
 			for ; j < from; j++ {
-				if string(toks[j].Raw) == "(" {
+				if len(toks[j].Raw) == 1 && toks[j].Raw[0] == '(' {
 					d++
-				} else if string(toks[j].Raw) == ")" {
+				} else if len(toks[j].Raw) == 1 && toks[j].Raw[0] == ')' {
 					d--
 					if d == 0 {
 						break
@@ -596,11 +600,21 @@ func (r *Router) scatter(ctx context.Context, p *plan) (*cqlite.Rows, error) {
 		}
 	}
 	cols := results[0].Columns
-	var rows [][]any
+	total := 0
 	for _, rs := range results {
-		for row, ok := rs.Next(); ok; row, ok = rs.Next() {
-			rows = append(rows, append([]any(nil), row...))
+		total += len(rs.Values)
+	}
+	rows := make([][]any, 0, total)
+	for _, rs := range results {
+		if rs.Width > 0 { // flat layout: materialize row slices
+			for row, ok := rs.Next(); ok; row, ok = rs.Next() {
+				rows = append(rows, append([]any(nil), row...))
+			}
+			continue
 		}
+		// Rows are already materialized per shard and discarded after this;
+		// share the row slices instead of copying every row.
+		rows = append(rows, rs.Values...)
 	}
 	if p.kind == "aggregate" {
 		var err error
@@ -855,41 +869,58 @@ func compareSQL(a, b any) int {
 	case 3:
 		x, _ := a.([]byte)
 		y, _ := b.([]byte)
-		return strings.Compare(string(x), string(y))
+		return bytes.Compare(x, y)
 	}
 	return 0
 }
 
 // rowKey is a canonical key for grouping and de-duplication (1 and 1.0 match).
+// One allocation: the key string itself.
 func rowKey(row []any) string {
-	var sb strings.Builder
+	var buf []byte
 	for _, v := range row {
 		switch x := v.(type) {
 		case nil:
-			sb.WriteString("n|")
+			buf = append(buf, "n|"...)
 		case int64:
-			fmt.Fprintf(&sb, "i%d|", x)
+			buf = append(buf, 'i')
+			buf = strconv.AppendInt(buf, x, 10)
+			buf = append(buf, '|')
 		case float64:
 			if x == math.Trunc(x) && math.Abs(x) < 9e15 {
-				fmt.Fprintf(&sb, "i%d|", int64(x))
+				buf = append(buf, 'i')
+				buf = strconv.AppendInt(buf, int64(x), 10)
+				buf = append(buf, '|')
 			} else {
-				fmt.Fprintf(&sb, "f%v|", x)
+				buf = append(buf, 'f')
+				buf = append(buf, fmt.Sprint(x)...)
+				buf = append(buf, '|')
 			}
 		case string:
-			fmt.Fprintf(&sb, "s%d:%s|", len(x), x)
+			buf = append(buf, 's')
+			buf = strconv.AppendInt(buf, int64(len(x)), 10)
+			buf = append(buf, ':')
+			buf = append(buf, x...)
+			buf = append(buf, '|')
 		case []byte:
-			fmt.Fprintf(&sb, "b%d:%s|", len(x), x)
+			buf = append(buf, 'b')
+			buf = strconv.AppendInt(buf, int64(len(x)), 10)
+			buf = append(buf, ':')
+			buf = append(buf, x...)
+			buf = append(buf, '|')
 		default:
-			fmt.Fprintf(&sb, "o%v|", x)
+			buf = append(buf, 'o')
+			buf = append(buf, fmt.Sprint(x)...)
+			buf = append(buf, '|')
 		}
 	}
-	return sb.String()
+	return string(buf)
 }
 
 // ---- gather fallback ----
 
 func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*TableSpec) (*cqlite.Rows, error) {
-	scratch, err := cqlite.Open(":memory:", cqlite.Options{})
+	scratch, err := cqlite.Open(":memory:", cqlite.Options{Synchronous: "OFF"}) // throwaway: no durability needed
 	if err != nil {
 		return nil, err
 	}
@@ -915,9 +946,14 @@ func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*Tab
 					errs[i] = err
 					return
 				}
-				for row, ok := rows.Next(); ok; row, ok = rows.Next() {
-					pulled[i] = append(pulled[i], append([]any(nil), row...))
+				if rows.Width > 0 { // flat layout: materialize row slices
+					for row, ok := rows.Next(); ok; row, ok = rows.Next() {
+						pulled[i] = append(pulled[i], append([]any(nil), row...))
+					}
+					return
 				}
+				// Already materialized; share the row slices (read-only here).
+				pulled[i] = rows.Values
 			}(i, s)
 		}
 		wg.Wait()
@@ -926,10 +962,43 @@ func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*Tab
 				return nil, e
 			}
 		}
+		// Insert in multi-row batches: one parse/exec per chunk instead of
+		// per row (the dominant cost of the gather fallback). Same
+		// transaction, same rows, same limit accounting.
+		const chunkRows = 1000
 		ph := "(" + strings.TrimSuffix(strings.Repeat("?, ", len(spec.Columns)), ", ") + ")"
+		insertSQL := func(n int) string {
+			var sb strings.Builder
+			sb.WriteString("INSERT INTO ")
+			sb.WriteString(quoteIdent(spec.Name))
+			sb.WriteString(" VALUES ")
+			for i := 0; i < n; i++ {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteString(ph)
+			}
+			return sb.String()
+		}
+		fullSQL := insertSQL(chunkRows)
 		tx, err := scratch.Begin(ctx, cqlite.TxOptions{})
 		if err != nil {
 			return nil, err
+		}
+		flat := make([]any, 0, chunkRows*len(spec.Columns))
+		pending := 0
+		flush := func() error {
+			if pending == 0 {
+				return nil
+			}
+			stmt := fullSQL
+			if pending != chunkRows {
+				stmt = insertSQL(pending)
+			}
+			_, err := tx.Exec(ctx, stmt, flat...)
+			flat = flat[:0]
+			pending = 0
+			return err
 		}
 		for _, rows := range pulled {
 			for _, row := range rows {
@@ -937,11 +1006,19 @@ func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*Tab
 					tx.Rollback()
 					return nil, fmt.Errorf("shard: the query needs more than %d rows gathered to the router; add a shard-key predicate or raise GatherLimit", r.cfg.GatherLimit)
 				}
-				if _, err := tx.Exec(ctx, "INSERT INTO "+quoteIdent(spec.Name)+" VALUES "+ph, row...); err != nil {
-					tx.Rollback()
-					return nil, err
+				flat = append(flat, row...)
+				pending++
+				if pending == chunkRows {
+					if err := flush(); err != nil {
+						tx.Rollback()
+						return nil, err
+					}
 				}
 			}
+		}
+		if err := flush(); err != nil {
+			tx.Rollback()
+			return nil, err
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
@@ -950,6 +1027,13 @@ func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*Tab
 	rows, err := scratch.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
+	}
+	if rows.Width == 0 {
+		out := rows.Values
+		if out == nil {
+			out = [][]any{}
+		}
+		return isql.NewRows(append([]string(nil), rows.Columns...), out), nil
 	}
 	var out [][]any
 	for row, ok := rows.Next(); ok; row, ok = rows.Next() {

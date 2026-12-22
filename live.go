@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -179,23 +179,20 @@ func (d *DB) Live(ctx context.Context, query string, opts LiveOptions, args ...a
 // statement that names a table or view. It is a superset (a column that shares
 // a table's name counts), which only costs an occasional extra evaluation.
 func (d *DB) liveDependencies(query string) map[string]bool {
-	d.mu.RLock()
-	names := map[string]bool{}
-	for _, t := range d.state.Catalog.Tables {
-		names[catalog.Normalize(t.Name)] = true
-	}
-	for _, v := range d.state.Catalog.Views {
-		names[catalog.Normalize(v.Name)] = true
-	}
-	d.mu.RUnlock()
 	deps := map[string]bool{}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	lx := lexer.NewString(query)
 	for {
 		tok := lx.Next()
 		if tok.Type == lexer.EOF {
 			break
 		}
-		if n := catalog.Normalize(strings.Trim(string(tok.Raw), "\"`[]'")); names[n] {
+		raw := query[int(tok.Pos) : int(tok.Pos)+len(tok.Raw)]
+		n := catalog.Normalize(strings.Trim(raw, "\"`[]'"))
+		if _, ok := d.state.Catalog.Tables[n]; ok {
+			deps[n] = true
+		} else if _, ok := d.state.Catalog.Views[n]; ok {
 			deps[n] = true
 		}
 	}
@@ -288,7 +285,16 @@ func (l *LiveQuery) evaluate(ctx context.Context) ([][]any, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return expandRows(rows), rows.Columns, nil
+	if rows.Width > 0 {
+		// Row views into the flat result: no per-row slice copy. The values
+		// are only read (index clones []byte values into the state maps).
+		out := make([][]any, 0, len(rows.Flat)/rows.Width)
+		for i := 0; i+rows.Width <= len(rows.Flat); i += rows.Width {
+			out = append(out, rows.Flat[i:i+rows.Width])
+		}
+		return out, rows.Columns, nil
+	}
+	return rows.Values, rows.Columns, nil
 }
 
 // liveState is the previous result of a live query, indexed by row key.
@@ -303,16 +309,20 @@ type liveState struct {
 	single  bool
 	// aggregate is true for SELECT count(*) ... with no GROUP BY: exactly one row.
 	aggregate bool
+	// orderClean: order holds exactly the keys of rows, each once, so
+	// rowsInOrder/liveOrder need no dedup pass. Cleared when incremental
+	// maintenance removes a row (a later re-add would duplicate the key).
+	orderClean bool
 }
 
 func newLiveState(keyCols []string, cols []string, rows [][]any, aggregate bool) *liveState {
 	s := &liveState{cols: cols, aggregate: aggregate}
-	s.chooseKey(keyCols, cols, rows)
-	s.rows, s.order = s.index(cols, rows)
+	s.chooseKey(keyCols, cols)
+	s.rows, s.order = s.indexInitial(cols, rows)
 	return s
 }
 
-func (s *liveState) chooseKey(keyCols []string, cols []string, rows [][]any) {
+func (s *liveState) chooseKey(keyCols []string, cols []string) {
 	has := func(name string) bool {
 		for _, c := range cols {
 			if strings.EqualFold(c, name) {
@@ -331,17 +341,40 @@ func (s *liveState) chooseKey(keyCols []string, cols []string, rows [][]any) {
 	default:
 		s.fullRow = true
 	}
-	if len(s.keyCols) > 0 {
-		seen := map[string]bool{}
-		for _, r := range rows {
-			k := s.keyOf(cols, r)
-			if seen[k] {
-				s.keyCols, s.fullRow = nil, true // duplicate keys: not a key
-				break
+}
+
+// keyIndexes resolves the key columns to result-column positions once.
+func (s *liveState) keyIndexes(cols []string) []int {
+	idx := make([]int, len(s.keyCols))
+	for i, kc := range s.keyCols {
+		idx[i] = -1
+		for j, c := range cols {
+			if strings.EqualFold(c, kc) {
+				idx[i] = j
 			}
-			seen[k] = true
 		}
 	}
+	return idx
+}
+
+// formatKeyValue renders a key value as fmt.Sprint did, without reflection
+// for the common scalar types.
+func formatKeyValue(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case int:
+		return strconv.Itoa(x)
+	case float64:
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	case nil:
+		return "<nil>"
+	}
+	return fmt.Sprint(v)
 }
 
 func (s *liveState) keyOf(cols []string, row []any) string {
@@ -351,20 +384,52 @@ func (s *liveState) keyOf(cols []string, row []any) string {
 	case s.fullRow:
 		return fmt.Sprint(row...)
 	}
-	parts := make([]string, len(s.keyCols))
-	for i, kc := range s.keyCols {
-		for j, c := range cols {
-			if strings.EqualFold(c, kc) && j < len(row) {
-				parts[i] = fmt.Sprint(row[j])
-			}
+	return s.keyOfIdx(s.keyIndexes(cols), row)
+}
+
+func (s *liveState) keyOfIdx(idx []int, row []any) string {
+	if len(idx) == 1 {
+		if idx[0] >= 0 && idx[0] < len(row) {
+			return formatKeyValue(row[idx[0]])
+		}
+		return ""
+	}
+	var b strings.Builder
+	for i, j := range idx {
+		if i > 0 {
+			b.WriteByte(0x1f)
+		}
+		if j >= 0 && j < len(row) {
+			b.WriteString(formatKeyValue(row[j]))
 		}
 	}
-	return strings.Join(parts, "\x1f")
+	return b.String()
 }
 
 func (s *liveState) index(cols []string, rows [][]any) (map[string]map[string]any, []string) {
+	out, order, _ := s.indexMode(cols, rows)
+	s.orderClean = true
+	return out, order
+}
+
+// indexInitial is index for the first snapshot: duplicate key values mean
+// the chosen columns are not a key, so fall back to whole-row matching.
+func (s *liveState) indexInitial(cols []string, rows [][]any) (map[string]map[string]any, []string) {
+	out, order, dup := s.indexMode(cols, rows)
+	if dup && len(s.keyCols) > 0 {
+		// Duplicate keys: not a key. Match on the whole row instead.
+		s.keyCols, s.fullRow = nil, true
+		out, order, _ = s.indexMode(cols, rows)
+	}
+	s.orderClean = true
+	return out, order
+}
+
+func (s *liveState) indexMode(cols []string, rows [][]any) (map[string]map[string]any, []string, bool) {
 	out := make(map[string]map[string]any, len(rows))
 	order := make([]string, 0, len(rows))
+	idx := s.keyIndexes(cols)
+	dup := false
 	for _, r := range rows {
 		m := make(map[string]any, len(cols))
 		for i, c := range cols {
@@ -372,18 +437,31 @@ func (s *liveState) index(cols []string, rows [][]any) (map[string]map[string]an
 				m[c] = cloneChangeValue(r[i])
 			}
 		}
-		k := s.keyOf(cols, r)
-		if _, dup := out[k]; !dup {
+		var k string
+		switch {
+		case s.single:
+			k = ""
+		case s.fullRow:
+			k = fmt.Sprint(r...)
+		default:
+			k = s.keyOfIdx(idx, r)
+		}
+		if _, exists := out[k]; exists {
+			dup = true
+		} else {
 			order = append(order, k)
 		}
 		out[k] = m
 	}
-	return out, order
+	return out, order, dup
 }
 
 // liveOrder returns the keys of the current rows in first-seen order, dropping
 // keys that have since been removed (incremental maintenance removes lazily).
 func (s *liveState) liveOrder() []string {
+	if s.orderClean {
+		return s.order
+	}
 	seen := make(map[string]bool, len(s.rows))
 	out := s.order[:0]
 	for _, k := range s.order {
@@ -393,6 +471,7 @@ func (s *liveState) liveOrder() []string {
 		}
 	}
 	s.order = out
+	s.orderClean = true
 	return out
 }
 
@@ -433,17 +512,12 @@ func (s *liveState) diff(cols []string, rows [][]any) []LiveEvent {
 
 func rowChanges(old, cur map[string]any) map[string]LiveChange {
 	var changes map[string]LiveChange
-	names := make([]string, 0, len(cur))
-	for c := range cur {
-		names = append(names, c)
-	}
-	sort.Strings(names)
-	for _, c := range names {
-		if !changeValueEqual(old[c], cur[c]) {
+	for c, v := range cur {
+		if !changeValueEqual(old[c], v) {
 			if changes == nil {
 				changes = map[string]LiveChange{}
 			}
-			changes[c] = LiveChange{Old: old[c], New: cur[c]}
+			changes[c] = LiveChange{Old: old[c], New: v}
 		}
 	}
 	return changes
@@ -597,15 +671,32 @@ func (p *livePlan) project(row map[string]any) (map[string]any, bool, error) {
 }
 
 func (s *liveState) keyOfMap(row map[string]any) string {
-	parts := make([]string, len(s.keyCols))
-	for i, kc := range s.keyCols {
+	if len(s.keyCols) == 1 {
+		kc := s.keyCols[0]
+		if v, ok := row[kc]; ok {
+			return formatKeyValue(v)
+		}
 		for c, v := range row {
 			if strings.EqualFold(c, kc) {
-				parts[i] = fmt.Sprint(v)
+				return formatKeyValue(v)
 			}
 		}
+		return ""
 	}
-	return strings.Join(parts, "\x1f")
+	var b strings.Builder
+	for i, kc := range s.keyCols {
+		if i > 0 {
+			b.WriteByte(0x1f)
+		}
+		part := ""
+		for c, v := range row {
+			if strings.EqualFold(c, kc) {
+				part = formatKeyValue(v)
+			}
+		}
+		b.WriteString(part)
+	}
+	return b.String()
 }
 
 // applyChange folds one committed row change into the state and returns the
@@ -636,6 +727,7 @@ func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, 
 			if _, present := state.rows[bk]; present && (!matches || bk != afterKey) {
 				out = append(out, LiveEvent{Type: LiveRemoved, Key: bk, Row: state.rows[bk], Reason: "filter_mismatch"})
 				delete(state.rows, bk)
+				state.orderClean = false
 			}
 		}
 	}
@@ -646,6 +738,7 @@ func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, 
 			if old, present := state.rows[k]; present {
 				out = append(out, LiveEvent{Type: LiveRemoved, Key: k, Row: old, Reason: "filter_mismatch"})
 				delete(state.rows, k)
+				state.orderClean = false
 			}
 		}
 	}
@@ -669,12 +762,17 @@ func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, 
 // rawKey computes the row key from a table row whose projection was filtered
 // out, using the key columns' source columns.
 func (p *livePlan) rawKey(state *liveState, row map[string]any) string {
-	parts := make([]string, len(state.keyCols))
+	var b strings.Builder
 	for i, kc := range state.keyCols {
+		if i > 0 {
+			b.WriteByte(0x1f)
+		}
 		found := false
+		part := ""
 		for _, c := range p.cols {
 			if strings.EqualFold(c.name, kc) && c.expr == nil {
-				parts[i], found = fmt.Sprint(row[c.src]), true
+				part = formatKeyValue(row[c.src])
+				found = true
 			}
 		}
 		if !found {
@@ -686,7 +784,8 @@ func (p *livePlan) rawKey(state *liveState, row map[string]any) string {
 						norm[catalog.Normalize(k)] = v
 					}
 					if v, err := evalExpr(c.expr, norm, &binder{args: p.args}); err == nil {
-						parts[i], found = fmt.Sprint(v), true
+						part = formatKeyValue(v)
+						found = true
 					}
 				}
 			}
@@ -694,8 +793,9 @@ func (p *livePlan) rawKey(state *liveState, row map[string]any) string {
 		if !found {
 			return ""
 		}
+		b.WriteString(part)
 	}
-	return strings.Join(parts, "\x1f")
+	return b.String()
 }
 
 func (l *LiveQuery) runIncremental(ctx context.Context, state *liveState) {

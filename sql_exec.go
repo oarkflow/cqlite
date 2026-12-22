@@ -1946,7 +1946,7 @@ func queryRows(ctx context.Context, s *persistedState, query string, args ...any
 	if err := validateStatementCached(query); err != nil {
 		// EXPLAIN QUERY PLAN is a SQLite-specific form supported by the
 		// query-plan fast path but not yet represented by the SQL AST.
-		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "EXPLAIN QUERY PLAN") {
+		if !hasFoldPrefix(strings.TrimSpace(query), "EXPLAIN QUERY PLAN") {
 			return nil, err
 		}
 	}
@@ -3712,16 +3712,18 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 	movedTo := map[int64]struct{}{}
 	vacated := map[int64]struct{}{}
 	updCols := changedColumns(st.Set)
+	// One scope map reused for every row: expression evaluation reads it
+	// synchronously (subqueries included) and never retains it, so cloning
+	// the row's values and rebuilding qualified keys per row was pure waste.
+	scopeScratch := newMutationScope(t, true)
+	evalScratch := make(map[string]any, len(t.Columns)*2+6)
 	for _, i := range positions {
 		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
-		row.ensureValues(t)
-		scope := rowValuesWithRowID(t, row)
-		for _, col := range t.Columns {
-			scope[t.Name+"."+col.Name] = row.Values[col.Name]
-		}
+		scopeScratch.fill(t, row)
+		scope := scopeScratch.vals
 		if len(st.From) > 0 {
 			matched := false
 			for _, fc := range fromContexts {
@@ -3758,6 +3760,7 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 				continue
 			}
 		}
+		row.ensureValues(t) // matched rows only; candidates stay positioned
 		next := cloneValues(row.Values)
 		setBind := binder{args: args}
 		for _, asn := range st.Set {
@@ -3765,10 +3768,14 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 			if !ok {
 				return Result{}, fmt.Errorf("unknown column: %s", asn.Column.Unquoted)
 			}
-			evalScope := cloneValues(scope)
-			for k, v := range next {
-				evalScope[k] = v
+			clear(evalScratch)
+			for k, v := range scope {
+				evalScratch[k] = v
 			}
+			for k, v := range next {
+				evalScratch[k] = v
+			}
+			evalScope := evalScratch
 			v, err := evalExprState(s, asn.Value, evalScope, &setBind)
 			if err != nil {
 				return Result{}, err
@@ -3905,19 +3912,17 @@ func whereHasSubquery(where ast.Expr) bool {
 // once): without this, DELETE ... WHERE rowid IN (SELECT ... LIMIT 1) deleted
 // one more row for every row it removed.
 func prefilterWhere(s *persistedState, t *catalog.Table, data *tableData, positions []int, where ast.Expr, args []any, bindPos int) ([]int, error) {
-	var out []int
+	out := make([]int, 0, min(len(positions), 256))
+	scopeScratch := newMutationScope(t, true)
 	for _, i := range positions {
 		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
 		row.ensureValues(t)
-		scope := rowValuesWithRowID(t, row)
-		for _, col := range t.Columns {
-			scope[t.Name+"."+col.Name] = row.Values[col.Name]
-		}
+		scopeScratch.fill(t, row)
 		b := binder{args: args, pos: bindPos}
-		ok, err := matchWhereState(s, where, scope, &b)
+		ok, err := matchWhereState(s, where, scopeScratch.vals, &b)
 		if err != nil {
 			return nil, err
 		}
@@ -3975,18 +3980,24 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 		where = nil // already decided against the unmodified table
 	}
 	changed := false
+	scopeScratch := newMutationScope(t, false)
 	for _, i := range positions {
 		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
-		row.ensureValues(s.Catalog.Tables[catalog.Normalize(name)])
 		whereBind := bind
-		ok, err := matchWhereState(s, where, rowValuesWithRowID(t, row), &whereBind)
+		var scope map[string]any
+		if where != nil {
+			scopeScratch.fill(t, row)
+			scope = scopeScratch.vals
+		}
+		ok, err := matchWhereState(s, where, scope, &whereBind)
 		if err != nil {
 			return Result{}, err
 		}
 		if ok {
+			row.ensureValues(t)
 			if s.Pragmas.ForeignKeys {
 				if err := validateDeleteReferences(s, name, row.Values); err != nil {
 					return Result{}, err
@@ -4021,21 +4032,65 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 	return Result{RowsAffected: affected}, nil
 }
 
-func rowValuesWithRowID(table *catalog.Table, row *rowVersion) map[string]any {
-	values := cloneValues(rowValuesOf(table, *row))
-	if values == nil {
-		values = make(map[string]any, 6)
+// mutationScope is a reusable WHERE/SET evaluation scope for one table:
+// the row's values plus rowid aliases and (optionally) qualified column
+// keys, whose strings are built once instead of per row. fill must be
+// called per row; the map is only borrowed for synchronous evaluation.
+type mutationScope struct {
+	vals       map[string]any
+	qualCols   []string // nil when qualified column keys are not wanted
+	qualRowids [3]string
+}
+
+func newMutationScope(table *catalog.Table, qualifiedCols bool) *mutationScope {
+	ms := &mutationScope{vals: make(map[string]any, len(table.Columns)*2+6)}
+	for i, name := range rowidAliasNames {
+		ms.qualRowids[i] = table.Name + "." + name
 	}
-	for _, name := range []string{"rowid", "_rowid_", "oid"} {
-		if _, exists := values[name]; !exists {
-			values[name] = row.RowID
-		}
-		qualified := table.Name + "." + name
-		if _, exists := values[qualified]; !exists {
-			values[qualified] = row.RowID
+	if qualifiedCols {
+		ms.qualCols = make([]string, len(table.Columns))
+		for i, col := range table.Columns {
+			ms.qualCols[i] = table.Name + "." + col.Name
 		}
 	}
-	return values
+	return ms
+}
+
+func (ms *mutationScope) fill(table *catalog.Table, row *rowVersion) {
+	clear(ms.vals)
+	if row.Values != nil {
+		for k, v := range row.Values {
+			ms.vals[k] = v
+		}
+	} else {
+		// Positioned rows: read values in place instead of materialising
+		// a values map per candidate row (rowValuesOf/ensureValues).
+		pos := row.positionedValues()
+		for i, col := range table.Columns {
+			if i < len(pos) {
+				ms.vals[col.Name] = pos[i]
+			} else {
+				ms.vals[col.Name] = nil
+			}
+		}
+	}
+	// Box the rowid once; assigning the int64 to six map entries would
+	// box (allocate) six times per row.
+	rid := any(row.RowID)
+	for i, name := range rowidAliasNames {
+		if _, exists := ms.vals[name]; !exists {
+			ms.vals[name] = rid
+		}
+		if _, exists := ms.vals[ms.qualRowids[i]]; !exists {
+			ms.vals[ms.qualRowids[i]] = rid
+		}
+	}
+	for i, col := range table.Columns {
+		if ms.qualCols == nil {
+			break
+		}
+		ms.vals[ms.qualCols[i]] = ms.vals[col.Name]
+	}
 }
 
 func mutationCandidatePositions(s *persistedState, table string, data *tableData, where ast.Expr, args []any, argOffset int) []int {
@@ -4201,6 +4256,16 @@ func execSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error
 	}
 	if err := checkAmbiguousColumns(s, st); err != nil {
 		return nil, err
+	}
+	if len(s.ctes) > 0 {
+		if rows, ok, err := execCTESelect(s, st, args); ok || err != nil {
+			return rows, err
+		}
+	}
+	if len(st.From) == 0 {
+		if rows, ok, err := execNoFromSelect(s, st, args); ok || err != nil {
+			return rows, err
+		}
 	}
 	if len(st.From) == 1 {
 		if vt, simple, ok := vtabFromRef(s, st.From[0]); ok {
@@ -4478,6 +4543,65 @@ func finishAggregated(s *persistedState, st *ast.SelectStmt, tables []*catalog.T
 	return isql.NewRows(cols, out), nil
 }
 
+// execNoFromSelect evaluates a SELECT with no FROM (one implicit row)
+// without building a row set, context map or select-list slices. Anything
+// beyond plain projection + WHERE + LIMIT declines to the generic path.
+func execNoFromSelect(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, bool, error) {
+	if st.SetOp != nil || len(st.GroupBy) > 0 || st.Having != nil || len(st.OrderBy) > 0 ||
+		st.Distinct || len(st.DistinctOn) > 0 || len(st.Windows) > 0 || len(s.outerRows) > 0 {
+		return nil, false, nil
+	}
+	names := make([]string, len(st.Columns))
+	for i, col := range st.Columns {
+		if col.Star || col.Expr == nil {
+			return nil, false, nil
+		}
+		if hasAggregateExpr(col.Expr) {
+			return nil, false, nil
+		}
+		name := "expr"
+		switch e := col.Expr.(type) {
+		case *ast.Ident:
+			name = catalog.Normalize(e.Unquoted)
+		case *ast.QualifiedIdent:
+			if len(e.Parts) > 0 {
+				name = catalog.Normalize(e.Parts[len(e.Parts)-1].Unquoted)
+			}
+		}
+		if col.Alias != nil {
+			name = col.Alias.Unquoted
+		}
+		names[i] = name
+	}
+	if len(names) == 0 {
+		return nil, false, nil
+	}
+	whereBind := binder{args: args}
+	ok, err := matchWhereState(s, st.Where, nil, &whereBind)
+	if err != nil {
+		return nil, true, err
+	}
+	flat := make([]any, 0, len(st.Columns))
+	if ok {
+		rowBind := binder{args: args}
+		for _, col := range st.Columns {
+			v, err := evalExprState(s, col.Expr, nil, &rowBind)
+			if err != nil {
+				return nil, true, err
+			}
+			if _, isRow := v.(rowValue); isRow {
+				return nil, true, errRowValueMisused
+			}
+			flat = append(flat, v)
+		}
+	}
+	flat, err = applyFlatLimit(flat, len(names), st.Limit, args, st)
+	if err != nil {
+		return nil, true, err
+	}
+	return isql.NewFlatRows(names, flat), true, nil
+}
+
 func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows, error) {
 	if rows, ok, err := execJoinPipeline(s, st, args); ok || err != nil {
 		return rows, err
@@ -4532,7 +4656,7 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 	if err != nil {
 		return nil, err
 	}
-	var filtered []rowContext
+	filtered := make([]rowContext, 0, len(contexts))
 	for _, row := range contexts {
 		whereBind := bind
 		ok, err := matchWhereState(s, st.Where, row.Values, &whereBind)
@@ -4606,11 +4730,11 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 	// Projection runs first so that ORDER BY can resolve output column
 	// ordinals and aliases, then rows are reordered together with their input
 	// contexts so ORDER BY can also reference columns that are not selected.
-	var out [][]any
+	out := make([][]any, 0, len(filtered))
 	for i, row := range filtered {
-		values := make([]any, 0, len(exprs))
+		values := make([]any, len(exprs))
 		rowBind := bind // restart positional binding for every row
-		for _, expr := range exprs {
+		for j, expr := range exprs {
 			var v any
 			var err error
 			if winVals != nil {
@@ -4624,7 +4748,7 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 			if _, isRow := v.(rowValue); isRow {
 				return nil, errRowValueMisused
 			}
-			values = append(values, v)
+			values[j] = v
 		}
 		out = append(out, values)
 	}
@@ -5750,7 +5874,7 @@ func hasAggregateSelect(cols []ast.SelectColumn) bool {
 
 func queryPlan(s *persistedState, query string) (*Rows, bool, error) {
 	q := strings.TrimSpace(strings.TrimSuffix(query, ";"))
-	if !strings.HasPrefix(strings.ToLower(q), "explain query plan ") {
+	if !hasFoldPrefix(q, "explain query plan ") {
 		return nil, false, nil
 	}
 	parseMu.Lock()
@@ -6071,7 +6195,7 @@ func queryPragma(s *persistedState, query string) (*Rows, bool, error) {
 
 func parsePragma(query string) (name, value string, ok bool) {
 	q := strings.TrimSpace(strings.TrimSuffix(query, ";"))
-	if !strings.HasPrefix(strings.ToLower(q), "pragma ") {
+	if !hasFoldPrefix(q, "pragma ") {
 		return "", "", false
 	}
 	body := strings.TrimSpace(q[len("pragma "):])
@@ -6311,6 +6435,10 @@ func buildRowSetWhere(s *persistedState, refs []ast.TableRef, where ast.Expr) ([
 	if len(refs) == 0 {
 		return nil, []rowContext{{Values: map[string]any{}}}, nil
 	}
+	if len(refs) == 1 && len(s.outerRows) == 0 {
+		// No cross product to form: the seed row and merge were identity.
+		return buildRefRows(s, refs[0])
+	}
 	var tables []*catalog.Table
 	rows := []rowContext{{Values: map[string]any{}}}
 	if len(s.outerRows) > 0 {
@@ -6415,7 +6543,7 @@ const (
 // joins and correlated subqueries whose outer references need conservative
 // handling.
 func selectedLeafColumns(s *persistedState, st *ast.SelectStmt) map[*ast.SimpleTable]map[string]uint8 {
-	if st == nil || st.SetOp != nil {
+	if st == nil || st.SetOp != nil || len(st.From) == 0 {
 		return nil
 	}
 	refs := make([]*ast.SimpleTable, 0, len(st.From))
@@ -6526,6 +6654,11 @@ func selectedLeafColumns(s *persistedState, st *ast.SelectStmt) map[*ast.SimpleT
 			alias = catalog.Normalize(ref.Alias.Unquoted)
 		}
 		table, ok := s.Catalog.Table(name)
+		var cteCols []string
+		if mat, isCTE := s.ctes[name]; isCTE {
+			cteCols = mat.cols
+			ok = true
+		}
 		if !ok {
 			continue
 		}
@@ -6536,6 +6669,13 @@ func selectedLeafColumns(s *persistedState, st *ast.SelectStmt) map[*ast.SimpleT
 		for col := range unqualified {
 			if col == "rowid" || col == "_rowid_" || col == "oid" {
 				needed[col] |= leafBareKey
+			} else if cteCols != nil {
+				for _, c := range cteCols {
+					if catalog.Normalize(c) == col {
+						needed[col] |= leafBareKey
+						break
+					}
+				}
 			} else if _, _, exists := table.Column(col); exists {
 				needed[col] |= leafBareKey
 			}
@@ -6543,6 +6683,19 @@ func selectedLeafColumns(s *persistedState, st *ast.SelectStmt) map[*ast.SimpleT
 		out[ref] = needed
 	}
 	return out
+}
+
+// scanSinkFor returns the streaming consumer registered for simple, if
+// any, consuming the registration. Index-narrowed scans feed it directly
+// with one reused scratch map instead of materialising a context per row
+// for the consumer to fold and discard.
+func scanSinkFor(s *persistedState, simple *ast.SimpleTable) func(map[string]any) error {
+	if s.scanSink == nil || s.scanSinkRef != simple {
+		return nil
+	}
+	sink := s.scanSink
+	s.scanSink, s.scanSinkRef = nil, nil
+	return sink
 }
 
 func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, start, end *rangeBound) ([]rowContext, bool, error) {
@@ -6567,6 +6720,27 @@ func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, star
 	positions := rangeCandidatePositions(s, name, data, col, start, end)
 	if positions == nil {
 		return nil, false, nil
+	}
+	if sink := scanSinkFor(s, simple); sink != nil {
+		scratch := make(map[string]any, len(t.Columns)*2+6)
+		prevTables := s.currentTables
+		s.currentTables = []*catalog.Table{t}
+		defer func() { s.currentTables = prevTables }()
+		needed := s.leafColumns[simple]
+		for _, pos := range positions {
+			if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
+				continue
+			}
+			clear(scratch)
+			fillRowContext(scratch, name, simple, t, data.Rows.At(pos), needed)
+			if err := sink(scratch); err != nil {
+				if errors.Is(err, errStopScan) {
+					break
+				}
+				return nil, true, err
+			}
+		}
+		return nil, true, nil
 	}
 	rows := make([]rowContext, 0, len(positions))
 	for _, pos := range positions {
@@ -6610,6 +6784,18 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 		if !ok || data.Rows.Ref(pos).Deleted != 0 {
 			return nil, true, nil
 		}
+		if sink := scanSinkFor(s, simple); sink != nil {
+			scratch := make(map[string]any, len(t.Columns)*2+6)
+			fillRowContext(scratch, name, simple, t, data.Rows.At(pos), s.leafColumns[simple])
+			prevTables := s.currentTables
+			s.currentTables = []*catalog.Table{t}
+			err := sink(scratch)
+			s.currentTables = prevTables
+			if err != nil && !errors.Is(err, errStopScan) {
+				return nil, true, err
+			}
+			return nil, true, nil
+		}
 		row := rowToContext(name, simple, t, data.Rows.At(pos), s.leafColumns[simple])
 		return []rowContext{row}, true, nil
 	}
@@ -6628,6 +6814,29 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 	each := data.eachEqual
 	if leading {
 		each = data.eachEqualLeading
+	}
+	if sink := scanSinkFor(s, simple); sink != nil {
+		scratch := make(map[string]any, len(t.Columns)*2+6)
+		prevTables := s.currentTables
+		s.currentTables = []*catalog.Table{t}
+		defer func() { s.currentTables = prevTables }()
+		needed := s.leafColumns[simple]
+		var sinkErr error
+		each(t, col, idxName, val, func(pos int) bool {
+			if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
+				return true
+			}
+			clear(scratch)
+			fillRowContext(scratch, name, simple, t, data.Rows.At(pos), needed)
+			if err := sink(scratch); err != nil {
+				if !errors.Is(err, errStopScan) {
+					sinkErr = err
+				}
+				return false
+			}
+			return true
+		})
+		return nil, true, sinkErr
 	}
 	each(t, col, idxName, val, func(pos int) bool {
 		if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
@@ -7019,7 +7228,7 @@ func buildSimpleRows(s *persistedState, r *ast.SimpleTable, keep func(rowVersion
 		if keep != nil {
 			return nil, nil, errors.New("CTE rows cannot be filtered by row predicate")
 		}
-		return buildCTERows(r, mat)
+		return buildCTERows(r, mat, s.leafColumns[r])
 	}
 	if vt, isVT := hasVirtualTables(s, name); isVT {
 		return buildVirtualRows(s, vt, r, keep)
@@ -7192,16 +7401,20 @@ func fillRowContext(vals map[string]any, name string, r *ast.SimpleTable, t *cat
 			vals[alias+"."+col.Name] = v
 		}
 	}
+	var rid any // boxed lazily, once, only if a rowid alias is wanted
 	for _, rowidName := range rowidAliasNames {
 		use := uint8(leafBareKey | leafQualifiedKey)
 		if needed != nil {
 			use = needed[rowidName]
 		}
+		if use != 0 && rid == nil {
+			rid = row.RowID
+		}
 		if use&leafBareKey != 0 {
-			vals[rowidName] = row.RowID
+			vals[rowidName] = rid
 		}
 		if use&leafQualifiedKey != 0 {
-			vals[alias+"."+rowidName] = row.RowID
+			vals[alias+"."+rowidName] = rid
 		}
 	}
 }
@@ -8309,6 +8522,14 @@ func evalExpr(expr ast.Expr, row map[string]any, b *binder) (any, error) {
 		if v == nil || pat == nil {
 			return nil, nil
 		}
+		if (isBlob(v) || isBlob(pat)) && e.Mode != ast.LikeRegexp && e.Mode != ast.LikeRegexpCI {
+			// SQLite: LIKE/GLOB with a BLOB operand/pattern never matches.
+			ok := false
+			if e.Not {
+				ok = true
+			}
+			return sqlBool(ok), nil
+		}
 		ok, err := matchPattern(e.Mode, e.Glob, sqliteText(v), sqliteText(pat), rune(escape))
 		if err != nil {
 			return nil, err
@@ -8407,7 +8628,13 @@ func evalExpr(expr ast.Expr, row map[string]any, b *binder) (any, error) {
 }
 
 func literal(l *ast.Literal) (any, error) {
-	raw := string(l.Raw)
+	// Alias the parser's bytes instead of copying per evaluation; Raw is
+	// never mutated after parsing, and unquoteSQL already returns
+	// substrings of it.
+	raw := ""
+	if len(l.Raw) > 0 {
+		raw = unsafe.String(&l.Raw[0], len(l.Raw))
+	}
 	switch l.Kind {
 	case lexer.INT:
 		return strconv.ParseInt(raw, 10, 64)
@@ -8675,15 +8902,162 @@ func valuesEqual(left, right any, collate string) bool {
 }
 
 func evalFunc(fn *ast.FuncCall, row map[string]any, b *binder) (any, error) {
-	args := make([]any, 0, len(fn.Args))
-	for _, expr := range fn.Args {
+	// Evaluate every argument first (errors and side effects happen in
+	// argument order, before any arity check, as before), into a stack
+	// buffer. Common built-ins are then dispatched on the values directly:
+	// passing a slice to callScalarFunc made the buffer escape to the heap
+	// on every call.
+	n := len(fn.Args)
+	if n > 4 {
+		args := make([]any, 0, n)
+		for _, expr := range fn.Args {
+			v, err := evalExpr(expr, row, b)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, v)
+		}
+		return callScalarFunc(funcCallName(fn), args)
+	}
+	// Locals, not an array: slicing an array for the fallback path would
+	// make the whole buffer escape even on the direct path.
+	var a0, a1, a2, a3 any
+	for i, expr := range fn.Args {
 		v, err := evalExpr(expr, row, b)
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, v)
+		switch i {
+		case 0:
+			a0 = v
+		case 1:
+			a1 = v
+		case 2:
+			a2 = v
+		case 3:
+			a3 = v
+		}
 	}
-	return callScalarFunc(funcCallName(fn), args)
+	name := funcCallName(fn)
+	value, handled, err := callScalarFuncDirect(name, a0, a1, a2, a3, n)
+	if !handled {
+		return callScalarFunc(name, []any{a0, a1, a2, a3}[:n])
+	}
+	if err != nil {
+		return nil, err
+	}
+	if number, ok := value.(float64); ok {
+		return normalizeSQLiteFloat(number), nil
+	}
+	return value, nil
+}
+
+// callScalarFuncDirect mirrors callScalarFuncRaw/callExtendedFunc for the
+// common built-ins, without an argument slice. handled is false for names
+// it does not cover; the caller then uses the slice path. Arity errors and
+// NULL behaviour match the slice implementations exactly.
+func callScalarFuncDirect(name string, a0, a1, a2, a3 any, n int) (value any, handled bool, err error) {
+	switch name {
+	case "upper", "lower":
+		if n != 1 {
+			return nil, true, errors.New(name + " expects 1 argument")
+		}
+		if a0 == nil {
+			return nil, true, nil
+		}
+		return asciiCase(stringifySQL(a0), name == "upper"), true, nil
+	case "length":
+		if n != 1 {
+			return nil, true, errors.New("length expects 1 argument")
+		}
+		if a0 == nil {
+			return nil, true, nil
+		}
+		if blob, ok := a0.([]byte); ok {
+			return int64(len(blob)), true, nil
+		}
+		return int64(utf8.RuneCountInString(stringifySQL(a0))), true, nil
+	case "typeof":
+		if n != 1 {
+			return nil, true, errors.New("typeof expects 1 argument")
+		}
+		return sqliteTypeOf(a0), true, nil
+	case "coalesce":
+		if a0 != nil {
+			return a0, true, nil
+		}
+		if n > 1 && a1 != nil {
+			return a1, true, nil
+		}
+		if n > 2 && a2 != nil {
+			return a2, true, nil
+		}
+		if n > 3 && a3 != nil {
+			return a3, true, nil
+		}
+		return nil, true, nil
+	case "ifnull":
+		if n != 2 {
+			return nil, true, errors.New("ifnull expects 2 arguments")
+		}
+		if a0 != nil {
+			return a0, true, nil
+		}
+		return a1, true, nil
+	case "nullif":
+		if n != 2 {
+			return nil, true, errors.New("nullif expects 2 arguments")
+		}
+		if c, ok := compareValues(a0, a1, "BINARY"); ok && c == 0 {
+			return nil, true, nil
+		}
+		return a0, true, nil
+	case "abs":
+		if n != 1 || a0 == nil {
+			return nil, true, nil
+		}
+		if isIntegerValue(a0) {
+			i, _ := asInt(a0)
+			if i == math.MinInt64 {
+				return nil, true, errors.New("integer overflow")
+			}
+			if i < 0 {
+				return -i, true, nil
+			}
+			return i, true, nil
+		}
+		f, ok := asFloat(a0)
+		if !ok {
+			return nil, true, nil
+		}
+		return math.Abs(f), true, nil
+	case "sign":
+		if n != 1 || a0 == nil {
+			return nil, true, nil
+		}
+		f, ok := asFloat(a0)
+		if !ok {
+			return nil, true, nil
+		}
+		switch {
+		case f < 0:
+			return int64(-1), true, nil
+		case f > 0:
+			return int64(1), true, nil
+		default:
+			return int64(0), true, nil
+		}
+	case "substr", "substring":
+		v, err := fnSubstrN(a0, a1, a2, n)
+		return v, true, err
+	case "count", "sum", "avg", "total", "group_concat", "string_agg":
+		return nil, true, nil
+	case "min", "max":
+		if n <= 1 {
+			return nil, true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // callScalarFunc dispatches a scalar function by name. It is shared by ordinary
@@ -8799,6 +9173,17 @@ func callScalarFuncRaw(name string, args []any) (any, error) {
 // asciiCase upper- or lower-cases ASCII letters only, matching SQLite's
 // built-in lower()/upper() without an ICU extension.
 func asciiCase(s string, upper bool) string {
+	needs := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if upper && c >= 'a' && c <= 'z' || !upper && c >= 'A' && c <= 'Z' {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return s
+	}
 	b := []byte(s)
 	for i := range b {
 		c := b[i]
@@ -8812,7 +9197,8 @@ func asciiCase(s string, upper bool) string {
 			}
 		}
 	}
-	return string(b)
+	// b is never mutated after this; alias it instead of copying again.
+	return unsafe.String(&b[0], len(b))
 }
 
 func sqliteTypeOf(v any) string {
@@ -9102,26 +9488,31 @@ func evalScalarSubquery(s *persistedState, e *ast.SubqueryExpr, outer map[string
 	if s == nil {
 		return nil, errors.New("subquery requires database state")
 	}
-	rows, err := s.runSubquery(e.Subq, outer, nil)
+	flat, width, vals, _, err := s.subqueryData(e.Subq, outer, nil)
 	if err != nil {
 		return nil, err
 	}
-	row, ok := rows.Next()
-	if !ok || len(row) == 0 {
+	if width > 0 {
+		if len(flat) == 0 {
+			return nil, nil
+		}
+		return flat[0], nil
+	}
+	if len(vals) == 0 || len(vals[0]) == 0 {
 		return nil, nil
 	}
-	return row[0], nil
+	return vals[0][0], nil
 }
 
 func evalExistsSubquery(s *persistedState, e *ast.ExistsExpr, outer map[string]any) (any, error) {
 	if s == nil {
 		return nil, errors.New("subquery requires database state")
 	}
-	rows, err := s.runSubquery(e.Subq, outer, nil)
+	flat, width, vals, _, err := s.subqueryData(e.Subq, outer, nil)
 	if err != nil {
 		return nil, err
 	}
-	_, ok := rows.Next()
+	ok := len(vals) > 0 || width > 0 && len(flat) >= width
 	if e.Not {
 		ok = !ok
 	}
@@ -9158,45 +9549,129 @@ func inRowValues(probe rowValue, cands []any, not bool, collate string) (any, er
 	return sqlBool(not), nil
 }
 
+// inEval folds IN candidates into a three-valued result one at a time.
+// A struct (not closures) so evaluating IN per outer row allocates nothing.
+type inEval struct {
+	s          *persistedState
+	e          *ast.InExpr
+	v          any
+	probe      rowValue
+	probeIsRow bool
+	collate    string
+	count      int
+	found      bool
+	sawNull    bool
+	sawUnknown bool
+	misused    bool
+}
+
+// consider folds one candidate into the result. expr is the list item it
+// came from (nil for subquery rows) for comparison affinity.
+func (in *inEval) consider(val any, expr ast.Expr) error {
+	in.count++
+	if in.probeIsRow {
+		cv, ok := val.(rowValue)
+		if !ok {
+			if !in.found {
+				in.misused = true
+			}
+			return nil
+		}
+		if in.found || in.misused {
+			return nil
+		}
+		eq, known, err := rowEquals(in.probe, cv, "BINARY")
+		if err != nil {
+			return err
+		}
+		if known && eq {
+			in.found = true
+		} else if !known {
+			in.sawUnknown = true
+		}
+		return nil
+	}
+	if val == nil {
+		in.sawNull = true
+		return nil
+	}
+	if in.v == nil || in.found {
+		return nil
+	}
+	left, right := in.v, val
+	if in.s != nil && len(in.s.currentTables) > 0 {
+		left, right = applyComparisonAffinity(in.s.currentTables, in.e.Expr, in.v, expr, val)
+	}
+	if cmp, ok := compareSQLite(left, right, in.collate); ok && cmp == 0 {
+		in.found = true
+	}
+	return nil
+}
+
+func (in *inEval) considerSubrow(subrow []any) error {
+	if len(subrow) == 0 {
+		return nil
+	}
+	if in.probeIsRow {
+		if len(subrow) != len(in.probe) {
+			return fmt.Errorf("sub-select returns %d columns - expected %d", len(subrow), len(in.probe))
+		}
+		return in.consider(rowValue(subrow), nil)
+	}
+	if len(subrow) > 1 {
+		return fmt.Errorf("sub-select returns %d columns - expected 1", len(subrow))
+	}
+	return in.consider(subrow[0], nil)
+}
+
+// evalInExprState evaluates [NOT] IN over a subquery or a list, streaming
+// candidates into the comparison instead of materialising them per row.
+// Every candidate is still evaluated (list items may error or have side
+// effects, subquery column counts are validated) exactly as when the
+// candidate slice was built first; only the storage is gone.
+//
+// SQLite three-valued IN: an empty set is always false (NOT IN: true);
+// otherwise a NULL probe, or a NULL candidate with no match, is NULL.
 func evalInExprState(s *persistedState, e *ast.InExpr, row map[string]any, b *binder) (any, error) {
 	v, err := evalExprState(s, e.Expr, row, b)
 	if err != nil {
 		return nil, err
 	}
-	// Candidate values: the subquery's first column or the literal list.
-	type candidate struct {
-		val  any
-		expr ast.Expr // nil for subquery rows
+	in := inEval{s: s, e: e, v: v, collate: collationOf(e.Expr)}
+	in.probe, in.probeIsRow = v.(rowValue)
+	if in.collate == "BINARY" && s != nil && len(s.currentTables) > 0 {
+		in.collate = collationForExpr(s.currentTables, e.Expr)
 	}
-	var cands []candidate
 	if e.Subq != nil {
 		if s == nil {
 			return nil, errors.New("subquery requires database state")
 		}
-		rows, err := s.runSubquery(e.Subq, row, b.args)
+		flat, width, vals, subCols, err := s.subqueryData(e.Subq, row, b.args)
 		if err != nil {
 			return nil, err
 		}
-		probe, probeIsRow := v.(rowValue)
-		for {
-			subrow, ok := rows.Next()
-			if !ok {
-				break
+		// Column count is validated even when the subquery returns no
+		// rows, as SQLite does at prepare time.
+		if want := 1; in.probeIsRow {
+			want = len(in.probe)
+			if len(subCols) != want {
+				return nil, fmt.Errorf("sub-select returns %d columns - expected %d", len(subCols), want)
 			}
-			if len(subrow) == 0 {
-				continue
-			}
-			if probeIsRow {
-				if len(subrow) != len(probe) {
-					return nil, fmt.Errorf("sub-select returns %d columns - expected %d", len(subrow), len(probe))
+		} else if len(subCols) != want {
+			return nil, fmt.Errorf("sub-select returns %d columns - expected %d", len(subCols), want)
+		}
+		if width > 0 {
+			for i := 0; i+width <= len(flat); i += width {
+				if err := in.considerSubrow(flat[i : i+width]); err != nil {
+					return nil, err
 				}
-				cands = append(cands, candidate{val: rowValue(append([]any(nil), subrow...))})
-				continue
 			}
-			if len(subrow) > 1 {
-				return nil, fmt.Errorf("sub-select returns %d columns - expected 1", len(subrow))
+		} else {
+			for _, subrow := range vals {
+				if err := in.considerSubrow(subrow); err != nil {
+					return nil, err
+				}
 			}
-			cands = append(cands, candidate{val: subrow[0]})
 		}
 	} else {
 		for _, item := range e.List {
@@ -9204,47 +9679,33 @@ func evalInExprState(s *persistedState, e *ast.InExpr, row map[string]any, b *bi
 			if err != nil {
 				return nil, err
 			}
-			cands = append(cands, candidate{val: iv, expr: item})
+			if err := in.consider(iv, item); err != nil {
+				return nil, err
+			}
 		}
 	}
-	// SQLite three-valued IN: an empty set is always false (NOT IN: true);
-	// otherwise a NULL probe, or a NULL candidate with no match, is NULL.
-	if len(cands) == 0 {
+	if in.count == 0 {
 		return sqlBool(e.Not), nil
 	}
-	if probe, isRow := v.(rowValue); isRow {
-		vals := make([]any, len(cands))
-		for i, c := range cands {
-			vals[i] = c.val
+	if in.probeIsRow {
+		if in.misused {
+			return nil, errRowValueMisused
 		}
-		return inRowValues(probe, vals, e.Not, "BINARY")
+		switch {
+		case in.found:
+			return sqlBool(!e.Not), nil
+		case in.sawUnknown:
+			return nil, nil
+		}
+		return sqlBool(e.Not), nil
 	}
 	if v == nil {
 		return nil, nil
 	}
-	collate := collationOf(e.Expr)
-	if collate == "BINARY" && s != nil && len(s.currentTables) > 0 {
-		collate = collationForExpr(s.currentTables, e.Expr)
-	}
-	found, sawNull := false, false
-	for _, c := range cands {
-		if c.val == nil {
-			sawNull = true
-			continue
-		}
-		left, right := v, c.val
-		if s != nil && len(s.currentTables) > 0 {
-			left, right = applyComparisonAffinity(s.currentTables, e.Expr, v, c.expr, c.val)
-		}
-		if cmp, ok := compareSQLite(left, right, collate); ok && cmp == 0 {
-			found = true
-			break
-		}
-	}
 	switch {
-	case found:
+	case in.found:
 		return sqlBool(!e.Not), nil
-	case sawNull:
+	case in.sawNull:
 		return nil, nil
 	}
 	return sqlBool(e.Not), nil
@@ -9317,7 +9778,55 @@ func hasAggregate(exprs []ast.Expr) bool {
 // function call. Window invocations such as sum(x) OVER () are not aggregates:
 // they are evaluated per row after grouping.
 func hasAggregateExpr(expr ast.Expr) bool {
-	return len(collectAggregateCalls(expr)) > 0
+	switch x := expr.(type) {
+	case *ast.FuncCall:
+		if isWindowCall(x) {
+			return false
+		}
+		if isAggregateCall(x) {
+			return true
+		}
+		for _, a := range x.Args {
+			if hasAggregateExpr(a) {
+				return true
+			}
+		}
+	case *ast.BinaryExpr:
+		return hasAggregateExpr(x.Left) || hasAggregateExpr(x.Right)
+	case *ast.UnaryExpr:
+		return hasAggregateExpr(x.Expr)
+	case *ast.CastExpr:
+		return hasAggregateExpr(x.Expr)
+	case *ast.CollateExpr:
+		return hasAggregateExpr(x.Expr)
+	case *ast.CaseExpr:
+		if hasAggregateExpr(x.Operand) || hasAggregateExpr(x.Else) {
+			return true
+		}
+		for _, w := range x.Whens {
+			if hasAggregateExpr(w.Cond) || hasAggregateExpr(w.Result) {
+				return true
+			}
+		}
+	case *ast.BetweenExpr:
+		return hasAggregateExpr(x.Expr) || hasAggregateExpr(x.Lo) || hasAggregateExpr(x.Hi)
+	case *ast.IsNullExpr:
+		return hasAggregateExpr(x.Expr)
+	case *ast.IsExpr:
+		return hasAggregateExpr(x.Left) || hasAggregateExpr(x.Right)
+	case *ast.LikeExpr:
+		return hasAggregateExpr(x.Expr) || hasAggregateExpr(x.Pattern) || hasAggregateExpr(x.Escape)
+	case *ast.InExpr:
+		if hasAggregateExpr(x.Expr) {
+			return true
+		}
+		for _, it := range x.List {
+			if hasAggregateExpr(it) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isAggregateCall reports whether a function call is a group aggregate.
@@ -9411,6 +9920,7 @@ func aggregateRows(s *persistedState, contexts []rowContext, st *ast.SelectStmt,
 	}
 	groups := map[string][]rowContext{}
 	order := []string{}
+	var keybuf []byte
 	for _, row := range contexts {
 		b := binder{args: args}
 		ok, err := matchWhereState(s, st.Where, row.Values, &b)
@@ -9420,30 +9930,27 @@ func aggregateRows(s *persistedState, contexts []rowContext, st *ast.SelectStmt,
 		if !ok {
 			continue
 		}
-		keyParts := []string{"__all__"}
-		if len(st.GroupBy) > 0 {
-			keyParts = keyParts[:0]
-			for _, g := range st.GroupBy {
-				g = resolveGroupAlias(g, row.Values, cols, exprs)
-				v, err := evalExprState(s, g, row.Values, &binder{args: args})
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				keyParts = append(keyParts, groupKeyPart(v))
+		keybuf = keybuf[:0]
+		if len(st.GroupBy) == 0 {
+			keybuf = append(keybuf, '*')
+		}
+		for _, g := range st.GroupBy {
+			g = resolveGroupAlias(g, row.Values, cols, exprs)
+			v, err := evalExprState(s, g, row.Values, &binder{args: args})
+			if err != nil {
+				return nil, nil, nil, err
 			}
+			keybuf = appendGroupKey(keybuf, v)
 		}
-		key := keyParts[0]
-		if len(keyParts) > 1 {
-			key = strings.Join(keyParts, "\x00")
-		}
+		key := string(keybuf)
 		if _, ok := groups[key]; !ok {
 			order = append(order, key)
 		}
 		groups[key] = append(groups[key], row)
 	}
 	if len(groups) == 0 && len(st.GroupBy) == 0 && hasAggregate(exprs) {
-		groups["__all__"] = nil
-		order = append(order, "__all__")
+		groups["*"] = nil
+		order = append(order, "*")
 	}
 	var out [][]any
 	var extraOut [][]any
@@ -9963,8 +10470,8 @@ func applyFlatLimit(rows []any, width int, lim *ast.LimitClause, args []any, sta
 }
 
 func selectList(tables []*catalog.Table, cols []ast.SelectColumn) ([]string, []ast.Expr, error) {
-	var names []string
-	var exprs []ast.Expr
+	names := make([]string, 0, len(cols))
+	exprs := make([]ast.Expr, 0, len(cols))
 	for _, col := range cols {
 		if col.Star {
 			for _, t := range tables {

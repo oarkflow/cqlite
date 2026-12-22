@@ -26,6 +26,31 @@ func (t *Table) Query(sql string, args ...any) (*isql.Rows, error) {
 
 // QueryResult is Query with the scan statistics.
 func (t *Table) QueryResult(sql string, args ...any) (*Result, error) {
+	// Arg-free statements compile to an immutable plan (constants are baked
+	// in), so cache it by SQL text; statements with arguments compile fresh
+	// because their predicate constants come from the arguments.
+	if len(args) == 0 {
+		t.plansMu.RLock()
+		p := t.plans[sql]
+		t.plansMu.RUnlock()
+		if p != nil {
+			return t.run(p)
+		}
+		p, err := t.compile(sql, args)
+		if err != nil {
+			return nil, err
+		}
+		t.plansMu.Lock()
+		if t.plans == nil {
+			t.plans = map[string]*plan{}
+		}
+		if len(t.plans) >= 256 {
+			t.plans = map[string]*plan{}
+		}
+		t.plans[sql] = p
+		t.plansMu.Unlock()
+		return t.run(p)
+	}
 	p, err := t.compile(sql, args)
 	if err != nil {
 		return nil, err
@@ -177,26 +202,30 @@ func colName(e ast.Expr) (string, bool) {
 var flip = map[lexer.TokenType]cmpOp{lexer.EQ: opEq, lexer.NEQ: opNe, lexer.LT: opLt, lexer.LTE: opLe, lexer.GT: opGt, lexer.GTE: opGe}
 var mirror = map[cmpOp]cmpOp{opEq: opEq, opNe: opNe, opLt: opGt, opLe: opGe, opGt: opLt, opGe: opLe}
 
-// fit converts a constant for comparison with a column of type typ.
-func fit(typ Type, v any) (any, error) {
+// fit converts a constant for comparison with a column of type typ, kept
+// unboxed for the typed filter loops.
+func fit(typ Type, v any) (typedVal, error) {
 	switch typ {
 	case Int, Float:
-		if _, ok := num(v); ok {
-			return v, nil
+		switch x := v.(type) {
+		case int64:
+			return typedVal{kind: 0, i: x}, nil
+		case float64:
+			return typedVal{kind: 1, f: x}, nil
 		}
 	case Text:
-		if _, ok := v.(string); ok {
-			return v, nil
+		if s, ok := v.(string); ok {
+			return typedVal{kind: 2, s: s}, nil
 		}
 	case Bool:
 		switch x := v.(type) {
 		case bool:
-			return x, nil
+			return typedVal{kind: 3, b: x}, nil
 		case int64:
-			return x != 0, nil
+			return typedVal{kind: 3, b: x != 0}, nil
 		}
 	}
-	return nil, fmt.Errorf("columnar: cannot compare a %s column with %v", typ, v)
+	return typedVal{}, fmt.Errorf("columnar: cannot compare a %s column with %v", typ, v)
 }
 
 func (t *Table) compile(sql string, args []any) (*plan, error) {
@@ -280,6 +309,7 @@ func (t *Table) compileStmt(st *ast.SelectStmt, ev Evaluator) (*plan, error) {
 				return nil, fmt.Errorf("columnar: %s needs a column", fn)
 			}
 			spec.col = t.colIndex(n)
+			spec.typ = t.cols[spec.col].Type
 			if (fn == "sum" || fn == "avg") && t.cols[spec.col].Type != Int && t.cols[spec.col].Type != Float {
 				return nil, fmt.Errorf("columnar: %s of a %s column", fn, t.cols[spec.col].Type)
 			}
@@ -287,7 +317,11 @@ func (t *Table) compileStmt(st *ast.SelectStmt, ev Evaluator) (*plan, error) {
 			return nil, fmt.Errorf("columnar: unsupported function %s", fn)
 		}
 		if name == "" {
-			name = fn + "(" + map[bool]string{true: "*", false: t.cols[max(spec.col, 0)].Name}[spec.col < 0] + ")"
+			if spec.col < 0 {
+				name = fn + "(*)"
+			} else {
+				name = fn + "(" + t.cols[spec.col].Name + ")"
+			}
 		}
 		p.aggs = append(p.aggs, spec)
 		p.out = append(p.out, outCol{name: name, col: -1, agg: len(p.aggs) - 1})
@@ -470,19 +504,51 @@ func (t *Table) predicate(e ast.Expr, ev Evaluator) (pred, error) {
 // columns must match the table's in number and order.
 func (t *Table) Import(rows interface{ Next() ([]any, bool) }) (int, error) {
 	n := 0
-	batch := make([][]any, 0, 1024)
+	// Batch rows in one flat arena: Next may reuse its slice, so values are
+	// copied, but into a single reused backing array rather than a fresh
+	// []any per row.
+	var batch [][]any
+	var flat []any
+	width := -1
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := t.Append(batch...); err != nil {
+			return err
+		}
+		n += len(batch)
+		batch = batch[:0]
+		return nil
+	}
 	for r, ok := rows.Next(); ok; r, ok = rows.Next() {
-		batch = append(batch, append([]any(nil), r...))
-		if len(batch) == cap(batch) {
-			if err := t.Append(batch...); err != nil {
+		if width < 0 {
+			width = len(r)
+			flat = make([]any, 1024*max(width, 1))
+			batch = make([][]any, 0, 1024)
+		}
+		if len(r) != width {
+			// Let Append report the width error against the real row.
+			if err := flush(); err != nil {
 				return n, err
 			}
-			n += len(batch)
-			batch = batch[:0]
+			if err := t.Append(r); err != nil {
+				return n, err
+			}
+			n++
+			continue
+		}
+		row := flat[len(batch)*width : (len(batch)+1)*width : (len(batch)+1)*width]
+		copy(row, r)
+		batch = append(batch, row)
+		if len(batch) == cap(batch) {
+			if err := flush(); err != nil {
+				return n, err
+			}
 		}
 	}
-	if err := t.Append(batch...); err != nil {
+	if err := flush(); err != nil {
 		return n, err
 	}
-	return n + len(batch), nil
+	return n, nil
 }

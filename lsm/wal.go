@@ -24,7 +24,20 @@ func openWAL(path string, sync bool) (*wal, error) {
 }
 
 func encodeBatch(firstSeq uint64, ops []batchOp) []byte {
+	uvlen := func(v uint64) int {
+		n := 1
+		for v >= 0x80 {
+			v >>= 7
+			n++
+		}
+		return n
+	}
+	size := 8 + uvlen(uint64(len(ops)))
+	for _, o := range ops {
+		size += 1 + uvlen(uint64(len(o.key))) + uvlen(uint64(len(o.val))) + len(o.key) + len(o.val)
+	}
 	var b bytes.Buffer
+	b.Grow(size)
 	var tmp [binary.MaxVarintLen64]byte
 	binary.LittleEndian.PutUint64(tmp[:8], firstSeq)
 	b.Write(tmp[:8])
@@ -83,18 +96,41 @@ func replayWAL(path string, fn func(firstSeq uint64, ops []batchOp)) error {
 			return nil
 		}
 		first := binary.LittleEndian.Uint64(payload[:8])
-		br := bytes.NewReader(payload[8:])
-		cnt, _ := binary.ReadUvarint(br)
+		rest := payload[8:]
+		cnt, m := binary.Uvarint(rest)
+		if m <= 0 {
+			return nil
+		}
+		rest = rest[m:]
 		ops := make([]batchOp, 0, cnt)
+		ok := true
 		for i := uint64(0); i < cnt; i++ {
-			k, _ := br.ReadByte()
-			kl, _ := binary.ReadUvarint(br)
-			vl, _ := binary.ReadUvarint(br)
-			key := make([]byte, kl)
-			val := make([]byte, vl)
-			br.Read(key)
-			br.Read(val)
+			if len(rest) < 1 {
+				ok = false
+				break
+			}
+			k := rest[0]
+			rest = rest[1:]
+			kl, n1 := binary.Uvarint(rest)
+			if n1 <= 0 {
+				ok = false
+				break
+			}
+			rest = rest[n1:]
+			vl, n2 := binary.Uvarint(rest)
+			if n2 <= 0 || uint64(len(rest[n2:])) < kl+vl {
+				ok = false
+				break
+			}
+			rest = rest[n2:]
+			// key/val slice into payload: the memtable owns them from here,
+			// and payload is not reused.
+			key, val := rest[:kl:kl], rest[kl:kl+vl:kl+vl]
+			rest = rest[kl+vl:]
 			ops = append(ops, batchOp{kind: kind(k), key: key, val: val})
+		}
+		if !ok {
+			return nil
 		}
 		fn(first, ops)
 	}

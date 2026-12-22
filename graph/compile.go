@@ -24,6 +24,9 @@ type compiler struct {
 	g         *Graph
 	params    map[string]any
 	args      []any
+	slots     []argSlot
+	reqs      []paramReq
+	reqSeen   map[string]int
 	named     map[string]string
 	nGen      int
 	vars      map[string]binding
@@ -37,13 +40,351 @@ type compiler struct {
 	maxDepth  int
 	whereConj []expr            // top-level AND conjuncts of WHERE, for pushing into path starts
 	items     map[string]string // return alias -> sql, for ORDER BY
+	// Node-join elision: a right-hand node that is only ever identified
+	// (id(), count(), or not referenced at all) and carries label/property
+	// conditions does not need its table joined per row; an IN subquery
+	// evaluates those conditions once per node instead of once per joined
+	// row, and idExpr maps its alias to the edge endpoint expression. A
+	// bare node keeps the join: a primary-key probe is cheaper than
+	// materialising every node id, and preserves existence exactly.
+	idExpr   map[string]string
+	uses     map[string]*varUse
+	patCount map[string]int
+	// derived maps a node variable to WHERE conjuncts on its properties
+	// that are pushed into a derived table (SELECT id FROM nodes WHERE
+	// ...), so a property filter is evaluated once per node, not once per
+	// joined row. Only for scan-shaped queries (no id() equality making
+	// the traversal selective) where the variable is otherwise only
+	// identified.
+	derived map[string][]expr
+	// pendingStart defers the first pattern's start node so the first hop
+	// can scan edges first and join the start node by key, instead of
+	// probing edges once per start node.
+	pending *pendingStart
+}
+
+type pendingStart struct {
+	alias string
+	conds []string
+}
+
+type varUse struct{ whole, prop, label bool }
+
+func (c *compiler) idOf(alias string) string {
+	if e, ok := c.idExpr[alias]; ok {
+		return e
+	}
+	return alias + ".id"
+}
+
+// analyze records how each variable is referenced outside the patterns, and
+// how many node patterns mention it.
+func (c *compiler) analyze(q *query) {
+	c.uses = map[string]*varUse{}
+	c.patCount = map[string]int{}
+	c.idExpr = map[string]string{}
+	pathVars := map[string]bool{}
+	for _, pt := range q.patterns {
+		if pt.pathVar != "" {
+			pathVars[pt.pathVar] = true
+		}
+		for _, n := range pt.nodes {
+			if n.v != "" {
+				c.patCount[n.v]++
+			}
+		}
+	}
+	mark := func(name string, f func(*varUse)) {
+		u := c.uses[name]
+		if u == nil {
+			u = &varUse{}
+			c.uses[name] = u
+		}
+		f(u)
+	}
+	var walk func(e expr)
+	walk = func(e expr) {
+		switch x := e.(type) {
+		case *propExpr:
+			mark(x.base, func(u *varUse) { u.prop = true })
+		case *identExpr:
+			mark(x.name, func(u *varUse) { u.whole = true })
+		case *callExpr:
+			if id, ok := firstArg(x).(*identExpr); ok {
+				switch x.name {
+				case "id", "count":
+					return // identity only
+				case "label", "labels", "type":
+					mark(id.name, func(u *varUse) { u.label = true })
+					return
+				case "length":
+					if pathVars[id.name] {
+						return
+					}
+					mark(id.name, func(u *varUse) { u.whole = true })
+					return
+				}
+			}
+			for _, a := range x.args {
+				walk(a)
+			}
+		case *binExpr:
+			walk(x.l)
+			walk(x.r)
+		case *unExpr:
+			walk(x.x)
+		case *nullTest:
+			walk(x.x)
+		case *listExpr:
+			for _, a := range x.items {
+				walk(a)
+			}
+		}
+	}
+	for _, pt := range q.patterns {
+		for _, n := range pt.nodes {
+			for _, p := range n.props {
+				walk(p.val)
+			}
+		}
+		for _, r := range pt.rels {
+			for _, p := range r.props {
+				walk(p.val)
+			}
+		}
+	}
+	if q.where != nil {
+		walk(q.where)
+	}
+	for _, it := range q.items {
+		walk(it.e)
+	}
+	for _, o := range q.order {
+		walk(o.e)
+	}
+	c.analyzeDerived(q)
+}
+
+// analyzeDerived finds node variables whose property WHERE conjuncts can be
+// pushed into a derived table.
+func (c *compiler) analyzeDerived(q *query) {
+	c.derived = map[string][]expr{}
+	// A selective traversal (id() equality anywhere) probes few rows;
+	// materialising a filtered node set would cost more than it saves.
+	for _, w := range c.whereConj {
+		if _, _, ok := idEquality(w); ok {
+			return
+		}
+	}
+	// Right-hand node variables (single occurrence, not a pattern start).
+	right := map[string]bool{}
+	for _, pt := range q.patterns {
+		for i, n := range pt.nodes {
+			if i > 0 && n.v != "" && c.patCount[n.v] == 1 {
+				right[n.v] = true
+			}
+		}
+	}
+	byVar := map[string][]expr{}
+	for _, w := range c.whereConj {
+		fv := map[string]bool{}
+		freeVars(w, fv)
+		if len(fv) != 1 || hasAgg(w) {
+			continue
+		}
+		for v := range fv {
+			if right[v] && mentionsProp(w, v) {
+				byVar[v] = append(byVar[v], w)
+			}
+		}
+	}
+	for v, conjs := range byVar {
+		// The variable must not be used as a whole node, label, or
+		// property anywhere outside these conjuncts.
+		u := c.uses[v]
+		if u != nil && (u.whole || u.label) {
+			continue
+		}
+		// Property uses outside the candidate conjuncts: count prop
+		// mentions in items/order/pattern props and other conjuncts.
+		propOutside := false
+		var scan func(e expr)
+		scan = func(e expr) {
+			if e == nil || propOutside {
+				return
+			}
+			if p, ok := e.(*propExpr); ok && p.base == v {
+				propOutside = true
+				return
+			}
+			switch x := e.(type) {
+			case *callExpr:
+				for _, a := range x.args {
+					scan(a)
+				}
+			case *binExpr:
+				scan(x.l)
+				scan(x.r)
+			case *unExpr:
+				scan(x.x)
+			case *nullTest:
+				scan(x.x)
+			case *listExpr:
+				for _, a := range x.items {
+					scan(a)
+				}
+			}
+		}
+		for _, it := range q.items {
+			scan(it.e)
+		}
+		for _, o := range q.order {
+			scan(o.e)
+		}
+		for _, pt := range q.patterns {
+			for _, n := range pt.nodes {
+				for _, p := range n.props {
+					scan(p.val)
+				}
+			}
+			for _, r := range pt.rels {
+				for _, p := range r.props {
+					scan(p.val)
+				}
+			}
+		}
+		cand := map[expr]bool{}
+		for _, w := range conjs {
+			cand[w] = true
+		}
+		for _, w := range c.whereConj {
+			if !cand[w] {
+				scan(w)
+			}
+		}
+		if !propOutside {
+			c.derived[v] = conjs
+		}
+	}
+}
+
+func mentionsProp(e expr, v string) bool {
+	switch x := e.(type) {
+	case *propExpr:
+		return x.base == v
+	case *callExpr:
+		for _, a := range x.args {
+			if mentionsProp(a, v) {
+				return true
+			}
+		}
+	case *binExpr:
+		return mentionsProp(x.l, v) || mentionsProp(x.r, v)
+	case *unExpr:
+		return mentionsProp(x.x, v)
+	case *nullTest:
+		return mentionsProp(x.x, v)
+	case *listExpr:
+		for _, a := range x.items {
+			if mentionsProp(a, v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// idEquality reports whether e is id(v) = expr or expr = id(v) with expr
+// referencing no variables, returning v and expr.
+func idEquality(e expr) (string, expr, bool) {
+	b, ok := e.(*binExpr)
+	if !ok || b.op != "=" {
+		return "", nil, false
+	}
+	for _, sides := range [][2]expr{{b.l, b.r}, {b.r, b.l}} {
+		call, ok := sides[0].(*callExpr)
+		if !ok || call.name != "id" || len(call.args) != 1 {
+			continue
+		}
+		id, ok := call.args[0].(*identExpr)
+		if !ok {
+			continue
+		}
+		fv := map[string]bool{}
+		freeVars(sides[1], fv)
+		if len(fv) == 0 {
+			return id.name, sides[1], true
+		}
+	}
+	return "", nil, false
+}
+
+// elidable reports whether the right-hand node rn needs no table join.
+func (c *compiler) elidable(rn *nodePat) bool {
+	if rn.v == "" {
+		return true
+	}
+	if c.patCount[rn.v] > 1 {
+		return false
+	}
+	u := c.uses[rn.v]
+	return u == nil || (!u.whole && !u.prop && !u.label)
+}
+
+// inNode renders the label/prop filter replacing a node join: the endpoint
+// must be the id of a node satisfying conds, evaluated once per node.
+func (c *compiler) inNode(alias, endpoint string, conds []string) string {
+	return fmt.Sprintf("%s IN (SELECT id FROM %s AS %s WHERE %s)", endpoint, c.g.nodes, alias, strings.Join(conds, " AND "))
+}
+
+// derivedJoin renders a derived-table join for a node variable with pushed
+// property conjuncts, or "" when the variable has none. conds are the
+// pattern label/property conditions for the node.
+func (c *compiler) derivedJoin(rn *nodePat, alias, endpoint string, conds []string) (string, error) {
+	conjs := c.derived[rn.v]
+	if len(conjs) == 0 {
+		return "", nil
+	}
+	all := append([]string{}, conds...)
+	for _, w := range conjs {
+		sql, err := c.ex(w)
+		if err != nil {
+			return "", err
+		}
+		all = append(all, sql)
+	}
+	c.idExpr[alias] = endpoint
+	return fmt.Sprintf(" JOIN (SELECT id FROM %s AS %s WHERE %s) %s ON %s.id = %s",
+		c.g.nodes, alias, strings.Join(all, " AND "), alias, alias, endpoint), nil
 }
 
 func (c *compiler) arg(v any) string {
 	c.nGen++
 	name := fmt.Sprintf("g%d", c.nGen)
 	c.args = append(c.args, cqlite.Named(name, v))
+	c.slots = append(c.slots, argSlot{name: name, fixed: v, listIdx: -1})
 	return ":" + name
+}
+
+// argParam is arg for one element of a list parameter.
+func (c *compiler) argParam(param string, idx int, v any) string {
+	c.nGen++
+	name := fmt.Sprintf("g%d", c.nGen)
+	c.args = append(c.args, cqlite.Named(name, v))
+	c.slots = append(c.slots, argSlot{name: name, param: param, listIdx: idx})
+	return ":" + name
+}
+
+func (c *compiler) requireParam(name string, list bool, listLen int) {
+	if i, ok := c.reqSeen[name]; ok {
+		if list {
+			c.reqs[i].list = true
+			c.reqs[i].listLen = listLen
+		}
+		return
+	}
+	c.reqSeen[name] = len(c.reqs)
+	c.reqs = append(c.reqs, paramReq{name: name, list: list, listLen: listLen})
 }
 
 func (c *compiler) userParam(name string) (string, error) {
@@ -56,6 +397,8 @@ func (c *compiler) userParam(name string) (string, error) {
 	}
 	ph := ":p_" + name
 	c.args = append(c.args, cqlite.Named("p_"+name, v))
+	c.slots = append(c.slots, argSlot{name: "p_" + name, param: name, listIdx: -1})
+	c.requireParam(name, false, 0)
 	c.named[name] = ph
 	return ph, nil
 }
@@ -112,9 +455,10 @@ func (c *compiler) nodeConds(alias string, n *nodePat) ([]string, error) {
 func (c *compiler) compile(q *query) (string, error) {
 	c.edgeAls = nil
 	c.whereConj = splitAnd(q.where)
+	c.analyze(q)
 	first := true
 	for _, pt := range q.patterns {
-		cur, err := c.startNode(pt.nodes[0], &first)
+		cur, err := c.startNode(pt, &first)
 		if err != nil {
 			return "", err
 		}
@@ -142,11 +486,31 @@ func (c *compiler) compile(q *query) (string, error) {
 		}
 	}
 	if q.where != nil {
-		w, err := c.ex(q.where)
-		if err != nil {
-			return "", err
+		if len(c.derived) == 0 {
+			w, err := c.ex(q.where)
+			if err != nil {
+				return "", err
+			}
+			c.where = append(c.where, w)
+		} else {
+			// Conjuncts pushed into derived tables are already applied.
+			pushed := map[expr]bool{}
+			for _, conjs := range c.derived {
+				for _, w := range conjs {
+					pushed[w] = true
+				}
+			}
+			for _, w := range c.whereConj {
+				if pushed[w] {
+					continue
+				}
+				sql, err := c.ex(w)
+				if err != nil {
+					return "", err
+				}
+				c.where = append(c.where, sql)
+			}
 		}
-		c.where = append(c.where, w)
 	}
 	var sel []string
 	var groupBy []string
@@ -232,7 +596,8 @@ func (c *compiler) compile(q *query) (string, error) {
 
 func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
-func (c *compiler) startNode(n *nodePat, first *bool) (string, error) {
+func (c *compiler) startNode(pt *pattern, first *bool) (string, error) {
+	n := pt.nodes[0]
 	if n.v != "" {
 		if b, ok := c.vars[n.v]; ok {
 			conds, err := c.nodeConds(b.alias, n)
@@ -244,6 +609,13 @@ func (c *compiler) startNode(n *nodePat, first *bool) (string, error) {
 	conds, err := c.nodeConds(a, n)
 	if err != nil {
 		return "", err
+	}
+	// Scan-shaped first hop with a derived right node: defer the start
+	// node so hop can scan edges first (see pendingStart).
+	if *first && len(pt.rels) > 0 && !pt.rels[0].varLen && len(c.derived[pt.nodes[1].v]) > 0 {
+		c.pending = &pendingStart{alias: a, conds: conds}
+		*first = false
+		return a, nil
 	}
 	if *first {
 		fmt.Fprintf(&c.from, "FROM %s AS %s", c.g.nodes, a)
@@ -280,18 +652,24 @@ func (c *compiler) hop(left string, ln *nodePat, rel *relPat, rn *nodePat) (stri
 		if err != nil {
 			return "", "", err
 		}
-		fmt.Fprintf(&c.from, " JOIN %s ON %s.s = %s.id AND %s.depth >= %d", vl, vl, left, vl, rel.min)
+		fmt.Fprintf(&c.from, " JOIN %s ON %s.s = %s AND %s.depth >= %d", vl, vl, c.idOf(left), vl, rel.min)
 		link := fmt.Sprintf("%s.d", vl)
 		if bound {
-			c.where = append(c.where, fmt.Sprintf("%s.id = %s", rightAlias, link))
+			c.where = append(c.where, fmt.Sprintf("%s = %s", c.idOf(rightAlias), link))
+			c.where = append(c.where, rconds...)
+		} else if dj, err := c.derivedJoin(rn, rightAlias, link, rconds); err != nil {
+			return "", "", err
+		} else if dj != "" {
+			c.from.WriteString(dj)
+		} else if c.elidable(rn) && len(rconds) > 0 {
+			c.idExpr[rightAlias] = link
+			c.where = append(c.where, c.inNode(rightAlias, link, rconds))
 		} else {
 			fmt.Fprintf(&c.from, " JOIN %s AS %s ON %s.id = %s", c.g.nodes, rightAlias, rightAlias, link)
 			if len(rconds) > 0 {
 				c.from.WriteString(" AND " + strings.Join(rconds, " AND "))
-				rconds = nil
 			}
 		}
-		c.where = append(c.where, rconds...)
 		return rightAlias, depth, nil
 	}
 	c.eAlias++
@@ -309,20 +687,39 @@ func (c *compiler) hop(left string, ln *nodePat, rel *relPat, rn *nodePat) (stri
 		return "", "", err
 	}
 	econds = append(econds, pc...)
+	lid := c.idOf(left)
 	var onEdge, target string
 	switch rel.dir {
 	case 1:
-		onEdge, target = fmt.Sprintf("%s.src = %s.id", e, left), e+".dst"
+		onEdge, target = fmt.Sprintf("%s.src = %s", e, lid), e+".dst"
 	case -1:
-		onEdge, target = fmt.Sprintf("%s.dst = %s.id", e, left), e+".src"
+		onEdge, target = fmt.Sprintf("%s.dst = %s", e, lid), e+".src"
 	default:
-		onEdge = fmt.Sprintf("(%s.src = %s.id OR %s.dst = %s.id)", e, left, e, left)
-		target = fmt.Sprintf("CASE WHEN %s.src = %s.id THEN %s.dst ELSE %s.src END", e, left, e, e)
+		onEdge = fmt.Sprintf("(%s.src = %s OR %s.dst = %s)", e, lid, e, lid)
+		target = fmt.Sprintf("CASE WHEN %s.src = %s THEN %s.dst ELSE %s.src END", e, lid, e, e)
 	}
-	fmt.Fprintf(&c.from, " JOIN %s AS %s ON %s", c.g.edges, e, strings.Join(append([]string{onEdge}, econds...), " AND "))
+	if c.pending != nil {
+		// Edges first: scan edges once, join the start node by key.
+		p := c.pending
+		c.pending = nil
+		fmt.Fprintf(&c.from, "FROM %s AS %s JOIN %s AS %s ON %s", c.g.edges, e, c.g.nodes, p.alias, onEdge)
+		if len(p.conds) > 0 {
+			c.from.WriteString(" AND " + strings.Join(p.conds, " AND "))
+		}
+		c.where = append(c.where, econds...)
+	} else {
+		fmt.Fprintf(&c.from, " JOIN %s AS %s ON %s", c.g.edges, e, strings.Join(append([]string{onEdge}, econds...), " AND "))
+	}
 	if bound {
-		c.where = append(c.where, fmt.Sprintf("%s.id = %s", rightAlias, target))
+		c.where = append(c.where, fmt.Sprintf("%s = %s", c.idOf(rightAlias), target))
 		c.where = append(c.where, rconds...)
+	} else if dj, err := c.derivedJoin(rn, rightAlias, target, rconds); err != nil {
+		return "", "", err
+	} else if dj != "" {
+		c.from.WriteString(dj)
+	} else if c.elidable(rn) && len(rconds) > 0 {
+		c.idExpr[rightAlias] = target
+		c.where = append(c.where, c.inNode(rightAlias, target, rconds))
 	} else {
 		on := append([]string{fmt.Sprintf("%s.id = %s", rightAlias, target)}, rconds...)
 		fmt.Fprintf(&c.from, " JOIN %s AS %s ON %s", c.g.nodes, rightAlias, strings.Join(on, " AND "))
@@ -381,17 +778,26 @@ func (c *compiler) varLen(ln *nodePat, rel *relPat) (string, string, error) {
 		return strings.Join(cs, " AND "), nil
 	}
 	startFilter := ""
+	seedEq := ""
 	conds, err := c.nodeConds("sn", ln)
 	if err != nil {
 		return "", "", err
 	}
 	// WHERE conjuncts that mention only the start node narrow where paths begin
 	// (they still run in the main WHERE): id(a) = $id then starts one walk
-	// instead of one from every node.
+	// instead of one from every node. An id() equality goes straight onto
+	// the seed edge scan (an index probe), not through an IN subquery over
+	// the nodes table, which the engine re-evaluates per scanned edge.
 	if ln.v != "" {
 		saved, had := c.vars[ln.v]
 		c.vars[ln.v] = binding{kNode, "sn"}
 		for _, w := range c.whereConj {
+			if v, rhs, ok := idEquality(w); ok && v == ln.v && seedEq == "" {
+				if sql, err := c.ex(rhs); err == nil {
+					seedEq = sql
+					continue
+				}
+			}
 			fv := map[string]bool{}
 			freeVars(w, fv)
 			if len(fv) == 1 && fv[ln.v] && !hasAgg(w) {
@@ -415,6 +821,9 @@ func (c *compiler) varLen(ln *nodePat, rel *relPat) (string, string, error) {
 	} else if t != "" {
 		seedW = append(seedW, t)
 	}
+	if seedEq != "" {
+		seedW = append(seedW, fmt.Sprintf("e.%s = %s", sc, seedEq))
+	}
 	if startFilter != "" {
 		seedW = append(seedW, fmt.Sprintf("e.%s IN (%s)", sc, startFilter))
 	}
@@ -424,8 +833,15 @@ func (c *compiler) varLen(ln *nodePat, rel *relPat) (string, string, error) {
 	}
 	if rel.min == 0 {
 		z := fmt.Sprintf("SELECT id, id, 0, ',' || id || ',' FROM %s AS zn", c.g.nodes)
+		var zw []string
+		if seedEq != "" {
+			zw = append(zw, "zn.id = "+seedEq)
+		}
 		if startFilter != "" {
-			z += " WHERE zn.id IN (" + startFilter + ")"
+			zw = append(zw, "zn.id IN ("+startFilter+")")
+		}
+		if len(zw) > 0 {
+			z += " WHERE " + strings.Join(zw, " AND ")
 		}
 		// One anchor term: the engine runs every UNION ALL branch after the
 		// first as part of the recursion.
@@ -588,12 +1004,13 @@ func (c *compiler) binary(x *binExpr) (string, error) {
 				return "", fmt.Errorf("graph: $%s must be a list for IN", p.name)
 			}
 			rv := reflect.ValueOf(v)
+			c.requireParam(p.name, true, rv.Len())
 			if rv.Len() == 0 {
 				return "(0)", nil
 			}
-			var ph []string
+			ph := make([]string, 0, rv.Len())
 			for i := 0; i < rv.Len(); i++ {
-				ph = append(ph, c.arg(rv.Index(i).Interface()))
+				ph = append(ph, c.argParam(p.name, i, rv.Index(i).Interface()))
 			}
 			return fmt.Sprintf("(%s IN (%s))", l, strings.Join(ph, ", ")), nil
 		}
@@ -656,7 +1073,7 @@ func (c *compiler) call(x *callExpr) (string, error) {
 		}
 		switch {
 		case x.name == "id":
-			return b.alias + ".id", nil
+			return c.idOf(b.alias), nil
 		case x.name == "type" && b.kind == kEdge:
 			return b.alias + ".type", nil
 		case (x.name == "label" || x.name == "labels") && b.kind == kNode:
@@ -684,6 +1101,18 @@ func (c *compiler) call(x *callExpr) (string, error) {
 	case "count":
 		if x.star {
 			return "count(*)", nil
+		}
+		if id, ok := firstArg(x).(*identExpr); ok {
+			// Counting a whole node/relationship counts identities: the
+			// JSON object form embeds the id, so DISTINCT over it is
+			// DISTINCT over id, and it is never NULL (id/label/type/props
+			// are NOT NULL). Building JSON per row to count it is waste.
+			if b, err := c.bound(id.name); err == nil {
+				if x.distinct {
+					return "count(DISTINCT " + c.idOf(b.alias) + ")", nil
+				}
+				return "count(" + c.idOf(b.alias) + ")", nil
+			}
 		}
 		a, err := one()
 		if err != nil {

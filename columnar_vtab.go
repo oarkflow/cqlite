@@ -101,6 +101,7 @@ func (columnarModule) Open(s *persistedState, vt *VirtualTable) (vtabInstance, e
 	}
 	for i, name := range vt.Columns {
 		ci.cols = append(ci.cols, columnar.Column{Name: name, Type: colTypes[typeNames[i]]})
+		ci.keys = append(ci.keys, "c"+strconv.Itoa(i))
 	}
 	ci.rowgroup, _ = strconv.Atoi(vt.ModuleKV["rowgroup"])
 	if ci.rowgroup < 16 {
@@ -113,6 +114,22 @@ func (columnarModule) Open(s *persistedState, vt *VirtualTable) (vtabInstance, e
 	if ci.gtbl == nil || ci.gdata == nil || ci.ttbl == nil || ci.tdata == nil {
 		return nil, errors.New("columnar: missing shadow tables")
 	}
+	// Positional indexes let reads skip ensureValues, which would build a
+	// map per row (and write through a possibly shared row version).
+	for _, k := range ci.keys {
+		_, idx, ok := ci.ttbl.Column(k)
+		if !ok {
+			idx = -1
+		}
+		ci.keyIdx = append(ci.keyIdx, idx)
+	}
+	for i, k := range []string{"gid", "first_id", "n_rows", "data"} {
+		_, idx, ok := ci.gtbl.Column(k)
+		if !ok {
+			idx = -1
+		}
+		ci.grpIdx[i] = idx
+	}
 	return ci, nil
 }
 
@@ -120,12 +137,18 @@ type columnarInstance struct {
 	s            *persistedState
 	vt           *VirtualTable
 	cols         []columnar.Column
+	keys         []string // shadow tail column names c0, c1, ... precomputed
+	keyIdx       []int    // positional index of each tail column, or -1
+	grpIdx       [4]int   // positional indexes of gid, first_id, n_rows, data
 	rowgroup     int
 	gtbl, ttbl   *catalog.Table
 	gdata, tdata *tableData
 
 	groupRows map[int64][][]any // decoded rows of sealed groups, for the generic path
 	tailRows  map[int64][]any
+
+	sealedKnown bool
+	sealed      int64 // cached sealedThrough; invalidated by seal
 }
 
 type groupInfo struct {
@@ -133,12 +156,18 @@ type groupInfo struct {
 	data          []byte
 }
 
-func liveVRows(d *tableData) []*rowVersion {
-	var out []*rowVersion
-	for _, row := range d.Rows.All() {
-		if row.Deleted == 0 {
-			r := row
-			out = append(out, &r)
+// liveVRows returns pointers to the live rows in storage order, without
+// copying each rowVersion. Callers must not write through them.
+func liveVRows(d *tableData) []*rowVersion { return liveVRowsHint(d, 16) }
+
+// liveVRowsHint is liveVRows with an expected live count for presizing.
+// The store also holds deleted rows (a sealed tail leaves every row
+// behind), so its length is not the live count and must not size the slice.
+func liveVRowsHint(d *tableData, hint int) []*rowVersion {
+	out := make([]*rowVersion, 0, max(min(hint, 1<<20), 0))
+	for i := 0; i < d.Rows.Len(); i++ {
+		if r := d.Rows.Ref(i); r.Deleted == 0 {
+			out = append(out, r)
 		}
 	}
 	for i := range d.Pending {
@@ -149,15 +178,23 @@ func liveVRows(d *tableData) []*rowVersion {
 	return out
 }
 
+// cell reads one shadow-table cell without mutating the row: positional
+// values first, then the value map.
+func cell(r *rowVersion, idx int, key string) any {
+	if idx >= 0 && idx < len(r.Pos) {
+		return r.Pos[idx]
+	}
+	return r.Values[key]
+}
+
 func (c *columnarInstance) groups() []groupInfo {
-	var out []groupInfo
+	out := make([]groupInfo, 0, 64)
 	for _, r := range liveVRows(c.gdata) {
-		r.ensureValues(c.gtbl)
 		g := groupInfo{}
-		g.gid, _ = asInt(r.Values["gid"])
-		g.first, _ = asInt(r.Values["first_id"])
-		g.n, _ = asInt(r.Values["n_rows"])
-		g.data, _ = r.Values["data"].([]byte)
+		g.gid, _ = asInt(cell(r, c.grpIdx[0], "gid"))
+		g.first, _ = asInt(cell(r, c.grpIdx[1], "first_id"))
+		g.n, _ = asInt(cell(r, c.grpIdx[2], "n_rows"))
+		g.data, _ = cell(r, c.grpIdx[3], "data").([]byte)
 		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].first < out[j].first })
@@ -165,12 +202,16 @@ func (c *columnarInstance) groups() []groupInfo {
 }
 
 func (c *columnarInstance) sealedThrough() int64 {
+	if c.sealedKnown {
+		return c.sealed
+	}
 	var m int64
 	for _, g := range c.groups() {
 		if e := g.first + g.n - 1; e > m {
 			m = e
 		}
 	}
+	c.sealed, c.sealedKnown = m, true
 	return m
 }
 
@@ -213,11 +254,11 @@ func coerceCell(typ columnar.Type, v any) (any, error) {
 	return columnar.Coerce(typ, v)
 }
 
-func (c *columnarInstance) tailValues(r *rowVersion) []any {
-	r.ensureValues(c.ttbl)
-	out := make([]any, len(c.cols))
+// tailValues fills out (len == len(cols), reused by the caller) with r's
+// column values in columnar form.
+func (c *columnarInstance) tailValues(r *rowVersion, out []any) []any {
 	for i, col := range c.cols {
-		v := r.Values[fmt.Sprintf("c%d", i)]
+		v := cell(r, c.keyIdx[i], c.keys[i])
 		if col.Type == columnar.Bool && v != nil {
 			n, _ := asInt(v)
 			out[i] = n != 0
@@ -242,7 +283,7 @@ func (c *columnarInstance) Insert(_ int64, values []any) (int64, error) {
 		if b, ok := cv.(bool); ok {
 			cv = sqlValue(b)
 		}
-		row[fmt.Sprintf("c%d", i)] = cv
+		row[c.keys[i]] = cv
 	}
 	id := c.ttbl.NextRowID
 	if id < 1 {
@@ -262,16 +303,20 @@ func (c *columnarInstance) Insert(_ int64, values []any) (int64, error) {
 
 // seal moves the tail into a new encoded group.
 func (c *columnarInstance) seal() error {
-	live := liveVRows(c.tdata)
+	live := liveVRowsHint(c.tdata, c.rowgroup)
 	if len(live) == 0 {
 		return nil
 	}
 	sort.Slice(live, func(i, j int) bool { return live[i].RowID < live[j].RowID })
-	rows := make([][]any, len(live))
-	for i, r := range live {
-		rows[i] = c.tailValues(r)
+	gb := columnar.NewGroupBuilder(c.cols)
+	gb.Grow(len(live))
+	row := make([]any, len(c.cols))
+	for _, r := range live {
+		if err := gb.Add(c.tailValues(r, row)); err != nil {
+			return err
+		}
 	}
-	blob, err := columnar.EncodeGroup(c.cols, rows)
+	blob, err := gb.Encode()
 	if err != nil {
 		return err
 	}
@@ -281,7 +326,7 @@ func (c *columnarInstance) seal() error {
 	}
 	c.gtbl.NextRowID = gid + 1
 	c.gdata.stageRow(c.gtbl, newRowVersion(c.gtbl, gid, map[string]any{
-		"gid": gid, "first_id": live[0].RowID, "n_rows": int64(len(rows)), "data": blob,
+		"gid": gid, "first_id": live[0].RowID, "n_rows": int64(len(live)), "data": blob,
 	}, c.s.NextTx))
 	for i := range c.tdata.Rows.Len() {
 		if c.tdata.Rows.Ref(i).Deleted == 0 {
@@ -295,6 +340,7 @@ func (c *columnarInstance) seal() error {
 		}
 	}
 	c.tailRows, c.groupRows = nil, nil
+	c.sealedKnown = false
 	return nil
 }
 
@@ -352,9 +398,13 @@ func (c *columnarInstance) Row(rowid int64) ([]any, bool) {
 		}
 	}
 	if c.tailRows == nil {
-		c.tailRows = map[int64][]any{}
-		for _, r := range liveVRows(c.tdata) {
-			vals := c.tailValues(r)
+		live := liveVRows(c.tdata)
+		c.tailRows = make(map[int64][]any, len(live))
+		// One flat arena for every tail row instead of a slice per row.
+		flat := make([]any, len(live)*len(c.cols))
+		for j, r := range live {
+			vals := flat[j*len(c.cols) : (j+1)*len(c.cols) : (j+1)*len(c.cols)]
+			c.tailValues(r, vals)
 			for i := range vals {
 				vals[i] = sqlValue(vals[i])
 			}
@@ -365,23 +415,38 @@ func (c *columnarInstance) Row(rowid int64) ([]any, bool) {
 	return v, ok
 }
 
-// table assembles the engine's view: decoded groups plus the tail.
+// table assembles the engine's view: decoded groups plus the tail, the tail
+// sealed straight from typed buffers (one reused row slice, no [][]any).
 func (c *columnarInstance) table() (*columnar.Table, error) {
-	var groups []*columnar.Group
-	for _, g := range c.groups() {
+	gs := c.groups()
+	groups := make([]*columnar.Group, 0, len(gs)+1)
+	for _, g := range gs {
 		dg, err := c.decoded(g)
 		if err != nil {
 			return nil, err
 		}
 		groups = append(groups, dg)
 	}
-	live := liveVRows(c.tdata)
-	sort.Slice(live, func(i, j int) bool { return live[i].RowID < live[j].RowID })
-	tail := make([][]any, len(live))
-	for i, r := range live {
-		tail[i] = c.tailValues(r)
+	var sealed int64
+	for _, g := range gs {
+		if e := g.first + g.n - 1; e > sealed {
+			sealed = e
+		}
 	}
-	return columnar.NewFromGroups(c.cols, groups, tail), nil
+	live := liveVRowsHint(c.tdata, int(c.ttbl.NextRowID-1-sealed))
+	if len(live) > 0 {
+		sort.Slice(live, func(i, j int) bool { return live[i].RowID < live[j].RowID })
+		gb := columnar.NewGroupBuilder(c.cols)
+		gb.Grow(len(live))
+		row := make([]any, len(c.cols))
+		for _, r := range live {
+			if err := gb.Add(c.tailValues(r, row)); err != nil {
+				return nil, err
+			}
+		}
+		groups = append(groups, gb.Group())
+	}
+	return columnar.NewFromGroups(c.cols, groups, nil), nil
 }
 
 // columnarPushdowns counts SELECTs answered by the column engine (tests check it).

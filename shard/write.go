@@ -28,7 +28,7 @@ type op struct {
 
 func lexAll(sql string) []lexer.Token {
 	lx := lexer.NewString(sql)
-	var out []lexer.Token
+	out := make([]lexer.Token, 0, len(sql)/6+8)
 	for {
 		t := lx.Next()
 		switch t.Type {
@@ -42,6 +42,23 @@ func lexAll(sql string) []lexer.Token {
 }
 
 func tokLow(t lexer.Token) string { return strings.ToLower(string(t.Raw)) }
+
+// tokIs reports whether t's raw text equals word (lowercase ASCII) ignoring
+// case, without allocating the lowered string tokLow would build.
+func tokIs(t lexer.Token, word string) bool {
+	if len(t.Raw) != len(word) {
+		return false
+	}
+	for i, c := range t.Raw {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != word[i] {
+			return false
+		}
+	}
+	return true
+}
 
 func unquoteLiteral(t lexer.Token) (any, bool) {
 	raw := string(t.Raw)
@@ -176,7 +193,7 @@ func pinned(conj []ast.Expr, alias string, spec *TableSpec, names []string, args
 func hasNestedSelect(sql string) bool {
 	n := 0
 	for _, t := range lexAll(sql) {
-		if tokLow(t) == "select" {
+		if tokIs(t, "select") {
 			n++
 		}
 	}
@@ -289,7 +306,7 @@ func (r *Router) planInsert(ctx context.Context, sql string, args []any) ([]op, 
 	toks := lexAll(sql)
 	into := -1
 	for i, t := range toks {
-		if tokLow(t) == "into" {
+		if tokIs(t, "into") {
 			into = i
 			break
 		}
@@ -325,7 +342,7 @@ func (r *Router) planInsert(ctx context.Context, sql string, args []any) ([]op, 
 		j++
 	}
 	if spec.Reference {
-		if j < len(toks) && (tokLow(toks[j]) == "select" || tokLow(toks[j]) == "with") {
+		if j < len(toks) && (tokIs(toks[j], "select") || tokIs(toks[j], "with")) {
 			return r.planInsertSelect(ctx, sql, args, toks, j, spec, cols)
 		}
 		var ops []op
@@ -334,10 +351,10 @@ func (r *Router) planInsert(ctx context.Context, sql string, args []any) ([]op, 
 		}
 		return ops, nil
 	}
-	if j < len(toks) && (tokLow(toks[j]) == "select" || tokLow(toks[j]) == "with") {
+	if j < len(toks) && (tokIs(toks[j], "select") || tokIs(toks[j], "with")) {
 		return r.planInsertSelect(ctx, sql, args, toks, j, spec, cols)
 	}
-	if j >= len(toks) || tokLow(toks[j]) != "values" {
+	if j >= len(toks) || !tokIs(toks[j], "values") {
 		return nil, errors.New("shard: INSERT needs VALUES or SELECT")
 	}
 	keyPos := -1

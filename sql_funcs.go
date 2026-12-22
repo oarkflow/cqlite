@@ -365,18 +365,31 @@ func fnFloat2(args []any, name string, f func(float64, float64) float64) (any, e
 // fnSubstr implements substr(X,Y[,Z]) with SQLite's 1-based, negative-aware
 // indexing. substr(X,Y,-N) returns the N characters that precede position Y.
 func fnSubstr(args []any) (any, error) {
-	if len(args) < 2 || len(args) > 3 {
+	var a0, a1, a2 any
+	if len(args) > 0 {
+		a0 = args[0]
+	}
+	if len(args) > 1 {
+		a1 = args[1]
+	}
+	if len(args) > 2 {
+		a2 = args[2]
+	}
+	return fnSubstrN(a0, a1, a2, len(args))
+}
+
+func fnSubstrN(a0, a1, a2 any, nargs int) (any, error) {
+	args := [3]any{a0, a1, a2}
+	if nargs < 2 || nargs > 3 {
 		return nil, errors.New("substr expects 2 or 3 arguments")
 	}
 	if args[0] == nil || args[1] == nil {
 		return nil, nil
 	}
-	if len(args) == 3 && args[2] == nil {
+	if nargs == 3 && args[2] == nil {
 		return nil, nil
 	}
 	blob, isBlob := args[0].([]byte)
-	s := stringifySQL(args[0])
-	runes := []rune(s)
 	if isBlob {
 		// BLOBs index by byte, not rune.
 		start, ok := asInt(args[1])
@@ -385,7 +398,7 @@ func fnSubstr(args []any) (any, error) {
 		}
 		n := len(blob)
 		var count int64 = int64(n)
-		hasCount := len(args) == 3
+		hasCount := nargs == 3
 		if hasCount {
 			c, ok := asInt(args[2])
 			if !ok {
@@ -417,14 +430,76 @@ func fnSubstr(args []any) (any, error) {
 		copy(out, blob[pos-1:end])
 		return out, nil
 	}
+	s := stringifySQL(args[0])
+	if !utf8.ValidString(s) {
+		// []rune replaces invalid bytes with U+FFFD; keep that behaviour
+		// for invalid text instead of slicing the raw bytes.
+		return fnSubstrRunes([]rune(s), args[:nargs])
+	}
+	n := utf8.RuneCountInString(s)
+	start, ok := asInt(args[1])
+	if !ok {
+		return nil, errors.New("substr expects integer position")
+	}
+	var count int64 = int64(n)
+	hasCount := nargs == 3
+	if hasCount {
+		c, ok := asInt(args[2])
+		if !ok {
+			return nil, errors.New("substr expects integer length")
+		}
+		count = c
+	}
+	pos := int(start)
+	if start < 0 {
+		pos = n + int(start) + 1
+	}
+	if count < 0 {
+		end := pos
+		pos = pos + int(count)
+		count = int64(end - pos)
+	}
+	if pos < 1 {
+		count -= int64(1 - pos)
+		pos = 1
+	}
+	if pos > n || count <= 0 {
+		return "", nil
+	}
+	end := pos - 1 + int(count)
+	if end > n {
+		end = n
+	}
+	// Slice the original string at rune boundaries: no []rune copy and
+	// no result copy.
+	return s[runeOffset(s, pos-1):runeOffset(s, end)], nil
+}
+
+// runeOffset returns the byte offset of the i-th rune in s (len(s) past
+// the end).
+func runeOffset(s string, i int) int {
+	if i <= 0 {
+		return 0
+	}
+	n := 0
+	for off := range s {
+		if n == i {
+			return off
+		}
+		n++
+	}
+	return len(s)
+}
+
+// fnSubstrRunes is the []rune form for invalid UTF-8 input.
+func fnSubstrRunes(runes []rune, args []any) (any, error) {
 	n := len(runes)
 	start, ok := asInt(args[1])
 	if !ok {
 		return nil, errors.New("substr expects integer position")
 	}
 	var count int64 = int64(n)
-	hasCount := len(args) == 3
-	if hasCount {
+	if len(args) == 3 {
 		c, ok := asInt(args[2])
 		if !ok {
 			return nil, errors.New("substr expects integer length")
@@ -775,6 +850,9 @@ func fnLike(args []any) (any, error) {
 	if args[0] == nil || args[1] == nil {
 		return nil, nil
 	}
+	if isBlob(args[0]) || isBlob(args[1]) {
+		return false, nil // SQLite: LIKE with a BLOB operand/pattern never matches
+	}
 	pat := stringifySQL(args[0])
 	s := stringifySQL(args[1])
 	esc := rune(0)
@@ -845,6 +923,9 @@ func fnGlob(args []any) (any, error) {
 	}
 	if args[0] == nil || args[1] == nil {
 		return nil, nil
+	}
+	if isBlob(args[0]) || isBlob(args[1]) {
+		return false, nil // SQLite: GLOB with a BLOB operand/pattern never matches
 	}
 	return matchGlob(stringifySQL(args[0]), stringifySQL(args[1])), nil
 }

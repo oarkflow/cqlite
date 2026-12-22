@@ -632,3 +632,9 @@ func rowCompare(left, right any, op lexer.TokenType, collate string) (any, error
 	}
 	return nil, errRowValueMisused
 }
+
+// isBlob reports whether v is a BLOB value.
+func isBlob(v any) bool {
+	_, ok := v.([]byte)
+	return ok
+}

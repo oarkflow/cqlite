@@ -31,9 +31,33 @@ type index struct {
 	maxID            int64
 	stamp            []int32
 	stampGen         int32
-	slot             []int32 // scratch for columnar GROUP BY: target id -> group number (0 = none); always left zeroed
+	slot             []*groupAcc // scratch for columnar GROUP BY: target id -> group; always left nilled
 	revName          map[string]map[int64][]int64
 	revKind          map[string]*Kind
+}
+
+// sprintVal is fmt.Sprint for the scalar types fields actually hold,
+// without fmt's reflection/boxing. Anything else falls back to fmt.Sprint,
+// so index keys are byte-identical to before.
+func sprintVal(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "<nil>"
+	case string:
+		return x
+	case Decimal:
+		return string(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case int:
+		return strconv.FormatInt(int64(x), 10)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	}
+	return fmt.Sprint(v)
 }
 
 func (d *DB) indexLocked() *index {
@@ -57,7 +81,7 @@ func (d *DB) indexLocked() *index {
 			idx.addUnique(k, n, d.st.Nodes)
 		}
 		for fname, v := range n.Fields {
-			key := n.Kind + "." + fname + "\x00" + fmt.Sprint(v)
+			key := n.Kind + "." + fname + "\x00" + sprintVal(v)
 			idx.field[key] = append(idx.field[key], id)
 		}
 		for role, targets := range n.Links {
@@ -145,7 +169,7 @@ func (d *DB) candidatesCovered(kindName string, where expr) ([]int64, bool, bool
 			if _, isPath := c.R.(pathExpr); isPath {
 				continue
 			}
-			lit = fmt.Sprint(c.R)
+			lit = sprintVal(c.R)
 		}
 		if len(path.Parts) == 1 {
 			key := k.Name + "." + path.Parts[0] + "\x00" + lit
@@ -193,7 +217,7 @@ func (d *DB) addNodeToIndex(n *Node) {
 		d.idx.addUnique(k, n, d.st.Nodes)
 	}
 	for fname, v := range n.Fields {
-		key := n.Kind + "." + fname + "\x00" + fmt.Sprint(v)
+		key := n.Kind + "." + fname + "\x00" + sprintVal(v)
 		d.idx.field[key] = append(d.idx.field[key], n.ID)
 	}
 	for role, targets := range n.Links {

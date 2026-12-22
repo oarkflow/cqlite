@@ -3,9 +3,11 @@ package cqlite
 import (
 	"errors"
 	"math"
+	"sort"
 	"sync/atomic"
 
 	"github.com/oarkflow/cqlite/internal/catalog"
+	isql "github.com/oarkflow/cqlite/internal/sql"
 	"github.com/oarkflow/cqlite/internal/sqlparser/ast"
 	"github.com/oarkflow/cqlite/internal/sqlparser/lexer"
 )
@@ -82,7 +84,7 @@ type joinPipe struct {
 	outs   []pipeCol // plain projection
 	keybuf []byte
 	seen   map[string]struct{}
-	rows   [][]any
+	flat   []any // plain projection output, row-major
 	vals   []any
 }
 
@@ -208,7 +210,7 @@ func execJoinPipeline(s *persistedState, st *ast.SelectStmt, args []any) (rows *
 	prevTables := s.currentTables
 	s.currentTables = tables
 	defer func() { s.currentTables = prevTables }()
-	out, outCols, rerr := p.run(args)
+	out, flat, outCols, rerr := p.run(args)
 	if errors.Is(rerr, errPipeFallback) {
 		return nil, false, nil
 	}
@@ -216,6 +218,15 @@ func execJoinPipeline(s *persistedState, st *ast.SelectStmt, args []any) (rows *
 		return nil, true, rerr
 	}
 	joinPipelineHits.Add(1)
+	if flat != nil || p.agg == nil {
+		// Plain projection: DISTINCT already applied in emitRow, no
+		// ORDER BY (compileOutputs declined it); only LIMIT remains.
+		flat, ferr := applyFlatLimit(flat, len(outCols), st.Limit, args, st)
+		if ferr != nil {
+			return nil, true, ferr
+		}
+		return isql.NewFlatRows(outCols, flat), true, nil
+	}
 	res, ferr := finishAggregated(s, st, tables, outCols, out, args)
 	return res, true, ferr
 }
@@ -546,21 +557,53 @@ func (p *joinPipe) lookup(st *pipeStep, v any) ([]int, error) {
 	if err != nil || found {
 		return m, err
 	}
-	pos, ok := equalityPositions(p.s, l.table, l.data, st.edge.b.name, []any{v})
-	if !ok {
-		return nil, errPipeFallback
-	}
-	kept := pos[:0:0]
-	n := l.data.Rows.Len()
-	for _, ps := range pos {
-		if ps < 0 || ps >= n {
-			continue
+	// Probe the index directly: equalityPositions allocated a []any{v}
+	// wrapper and a positions slice that was then filtered into a second
+	// slice, per distinct join key.
+	col := st.edge.b.name
+	var kept []int
+	keepPos := func(ps int) {
+		if ps < 0 || ps >= l.data.Rows.Len() {
+			return
 		}
 		row := l.data.Rows.At(ps)
 		if row.Deleted != 0 || (l.keep != nil && !l.keep(row)) {
-			continue
+			return
 		}
 		kept = append(kept, ps)
+	}
+	if isPrimaryKeyColumn(l.table, col) {
+		if id, ok := asInt(coerceForColumn(l.table, col, v)); ok {
+			if pos, ok := l.data.lookupRowID(id); ok {
+				keepPos(pos)
+			}
+		}
+	} else if idx := usableIndexForColumn(p.s, l.table.Name, col); idx != "" {
+		l.data.eachEqual(l.table, col, idx, coerceForColumn(l.table, col, v), func(ps int) bool {
+			keepPos(ps)
+			return true
+		})
+	} else if cidx := compositeLeadingIndex(p.s, l.table.Name, col); cidx != "" {
+		if cv := coerceForColumn(l.table, col, v); cv != nil {
+			l.data.eachEqualLeading(l.table, col, cidx, cv, func(ps int) bool {
+				keepPos(ps)
+				return true
+			})
+		}
+	} else {
+		return nil, errPipeFallback
+	}
+	if len(kept) > 1 {
+		// Same order equalityPositions gave: sorted, de-duplicated.
+		sort.Ints(kept)
+		w := 1
+		for _, ps := range kept[1:] {
+			if ps != kept[w-1] {
+				kept[w] = ps
+				w++
+			}
+		}
+		kept = kept[:w]
 	}
 	st.store(v, kept)
 	return kept, nil
@@ -631,10 +674,7 @@ func (p *joinPipe) emitAgg() error {
 	}
 	g := a.groups[string(p.keybuf)]
 	if g == nil {
-		g = &streamGroup{first: rowContext{Values: p.firstRow()}, accs: make([]aggAcc, len(a.calls))}
-		for i := range g.accs {
-			g.accs[i].allInt = true
-		}
+		g = &streamGroup{first: rowContext{Values: p.firstRow()}, accs: a.allocAccs()}
 		a.groups[string(p.keybuf)] = g
 		a.order = append(a.order, g)
 	}
@@ -663,15 +703,13 @@ func (p *joinPipe) emitRow() error {
 		}
 		p.seen[string(p.keybuf)] = struct{}{}
 	}
-	row := make([]any, len(p.outs))
-	for i, c := range p.outs {
-		row[i] = cellOf(&p.leaves[c.leaf], p.tuple[c.leaf], c)
+	for _, c := range p.outs {
+		p.flat = append(p.flat, cellOf(&p.leaves[c.leaf], p.tuple[c.leaf], c))
 	}
-	p.rows = append(p.rows, row)
 	return nil
 }
 
-func (p *joinPipe) run(args []any) ([][]any, []string, error) {
+func (p *joinPipe) run(args []any) (out [][]any, flat []any, cols []string, err error) {
 	p.tuple = make([]rowVersion, len(p.leaves))
 	emit := p.emitRow
 	if p.agg != nil {
@@ -687,11 +725,11 @@ func (p *joinPipe) run(args []any) ([][]any, []string, error) {
 		return true
 	})
 	if werr != nil {
-		return nil, nil, werr
+		return nil, nil, nil, werr
 	}
 	if p.agg == nil {
-		return p.rows, p.cols, nil
+		return nil, p.flat, p.cols, nil
 	}
-	out, cols, _, err := p.agg.finish()
-	return out, cols, err
+	out, cols, _, err = p.agg.finish()
+	return out, nil, cols, err
 }

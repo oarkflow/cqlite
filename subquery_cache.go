@@ -29,6 +29,19 @@ func (s *persistedState) resetSubqueryCache() { s.subq = nil }
 // runSubquery executes sub with outer as the enclosing row, serving
 // uncorrelated subqueries from the per-statement cache.
 func (s *persistedState) runSubquery(sub *ast.SelectStmt, outer map[string]any, args []any) (*Rows, error) {
+	flat, width, vals, cols, err := s.subqueryData(sub, outer, args)
+	if err != nil {
+		return nil, err
+	}
+	return &Rows{Columns: cols, Values: vals, Flat: flat, Width: width}, nil
+}
+
+// subqueryData is runSubquery without the *Rows wrapper: IN / EXISTS /
+// scalar subqueries evaluate per outer row, and allocating a cursor object
+// (plus a candidate slice) for every row dwarfed the actual comparison.
+// Exactly one of flat (width > 0) or vals holds the rows; both are borrowed
+// from the cache and must not be mutated.
+func (s *persistedState) subqueryData(sub *ast.SelectStmt, outer map[string]any, args []any) (flat []any, width int, vals [][]any, cols []string, err error) {
 	e := s.subq[sub]
 	if e == nil {
 		e = &subqEntry{cacheable: s.subqueryIsUncorrelated(sub)}
@@ -41,16 +54,19 @@ func (s *persistedState) runSubquery(sub *ast.SelectStmt, outer map[string]any, 
 		if e.rows == nil {
 			rows, err := execSelect(s, sub, args)
 			if err != nil {
-				return nil, err
+				return nil, 0, nil, nil, err
 			}
 			e.rows = &Rows{Columns: rows.Columns, Values: rows.Values, Flat: rows.Flat, Width: rows.Width}
 		}
-		return &Rows{Columns: e.rows.Columns, Values: e.rows.Values, Flat: e.rows.Flat, Width: e.rows.Width}, nil
+		return e.rows.Flat, e.rows.Width, e.rows.Values, e.rows.Columns, nil
 	}
 	s.outerRows = append(s.outerRows, outer)
 	rows, err := execSelect(s, sub, args)
 	s.outerRows = s.outerRows[:len(s.outerRows)-1]
-	return rows, err
+	if err != nil {
+		return nil, 0, nil, nil, err
+	}
+	return rows.Flat, rows.Width, rows.Values, rows.Columns, nil
 }
 
 var nondeterministicFuncs = map[string]bool{

@@ -274,7 +274,7 @@ func (f *fts5Instance) Insert(rowid int64, values []any) (int64, error) {
 		}
 	}
 	// Build the inverted index for this document.
-	postings := map[string][]int{}
+	postings := map[ftsPostingKey][]int{}
 	lens := make([]int64, len(cols))
 	for c, text := range texts {
 		name := strings.ToLower(cols[c])
@@ -284,21 +284,24 @@ func (f *fts5Instance) Insert(rowid int64, values []any) (int64, error) {
 			continue
 		}
 		for pos, t := range toks {
-			key := t.Term + "\x00" + strconv.Itoa(c)
+			key := ftsPostingKey{term: t.Term, col: c}
 			postings[key] = append(postings[key], pos)
 		}
 	}
-	keys := make([]string, 0, len(postings))
+	keys := make([]ftsPostingKey, 0, len(postings))
 	for k := range postings {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	// Same order the old "term\x00col" string keys sorted in.
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].term != keys[j].term {
+			return keys[i].term < keys[j].term
+		}
+		return strconv.Itoa(keys[i].col) < strconv.Itoa(keys[j].col)
+	})
 	for _, key := range keys {
-		parts := strings.SplitN(key, "\x00", 2)
-		term := parts[0]
-		col, _ := strconv.Atoi(parts[1])
 		poss := encodePositions(postings[key])
-		if err := f.shadowInsert(f.termsTable(), 0, []any{term, int64(col), rowid, poss}); err != nil {
+		if err := f.shadowInsert(f.termsTable(), 0, []any{key.term, int64(key.col), rowid, poss}); err != nil {
 			return 0, err
 		}
 	}
@@ -317,27 +320,35 @@ func intsToAny(v []int64) []any {
 }
 
 func encodePositions(pos []int) string {
-	parts := make([]string, len(pos))
+	var b strings.Builder
 	for i, p := range pos {
-		parts[i] = strconv.Itoa(p)
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(p))
 	}
-	return strings.Join(parts, ",")
+	return b.String()
 }
 
 func decodePositions(s string) []int {
-	if s == "" {
-		return nil
-	}
-	parts := strings.Split(s, ",")
-	out := make([]int, 0, len(parts))
-	for _, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil {
-			continue
+	return decodePositionsInto(nil, s)
+}
+
+// decodePositionsInto parses "1,4,9" appending to dst, without splitting
+// the string into a slice of substrings first.
+func decodePositionsInto(dst []int, s string) []int {
+	for s != "" {
+		part := s
+		if i := strings.IndexByte(s, ','); i >= 0 {
+			part, s = s[:i], s[i+1:]
+		} else {
+			s = ""
 		}
-		out = append(out, n)
+		if n, err := strconv.Atoi(part); err == nil {
+			dst = append(dst, n)
+		}
 	}
-	return out
+	return dst
 }
 
 func (f *fts5Instance) Update(rowid int64, values []any) error {
@@ -424,10 +435,18 @@ func (f *fts5Instance) Row(rowid int64) ([]any, bool) {
 		return nil, false
 	}
 	row := data.Rows.At(pos)
-	row.ensureValues(tbl)
 	out := make([]any, len(f.vt.Columns))
 	for i := range f.vt.Columns {
-		out[i] = row.Values[fmt.Sprintf("c%d", i)]
+		// Content columns are c0.. but not necessarily at position i:
+		// the shadow schema carries a leading rowid column.
+		name := "c" + strconv.Itoa(i)
+		if _, idx, ok := tbl.Column(name); ok {
+			if v, ok := row.positionalAt(idx); ok {
+				out[i] = v
+				continue
+			}
+		}
+		out[i] = row.value(tbl, name)
 	}
 	return out, true
 }
@@ -484,7 +503,7 @@ func (f *fts5Instance) RowIDs() []int64 {
 		if row.Deleted != 0 {
 			continue
 		}
-		row.ensureValues(tbl)
+		_ = tbl
 		out = append(out, row.RowID)
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a] < out[b] })
@@ -614,8 +633,38 @@ func ftsNodeHasNot(node ftsNode) bool {
 	}
 }
 
-// ftsPostings maps a term to the documents and positions containing it.
-type ftsPostings map[string]map[int64][]int // key: term + "\x00" + col
+// ftsPostings maps a (term, column) pair to the documents and positions
+// containing it. A struct key avoids building "term\x00col" strings for
+// every posting row and splitting them again on every lookup.
+type ftsPostingKey struct {
+	term string
+	col  int
+}
+
+type ftsPostings map[ftsPostingKey]map[int64][]int
+
+// shadowColPos resolves shadow-table column positions once per scan so
+// posting rows are read positionally instead of materialising a values
+// map per row with ensureValues.
+func shadowColPos(tbl *catalog.Table, names ...string) []int {
+	pos := make([]int, len(names))
+	for i, name := range names {
+		pos[i] = -1
+		if tbl != nil {
+			if _, idx, ok := tbl.Column(name); ok {
+				pos[i] = idx
+			}
+		}
+	}
+	return pos
+}
+
+func shadowValue(row *rowVersion, tbl *catalog.Table, pos int, name string) any {
+	if v, ok := row.positionalAt(pos); ok {
+		return v
+	}
+	return row.value(tbl, name)
+}
 
 func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
 	out := ftsPostings{}
@@ -649,7 +698,8 @@ func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
 		}
 		terms = expanded
 	}
-	seenRows := make(map[int]struct{})
+	seenRows := make(map[int]struct{}, 1024)
+	cpos := shadowColPos(tbl, "term", "col", "docid", "poss")
 	for _, term := range terms {
 		termValue := f.tok.QueryToken(term.term)
 		var positions []int
@@ -672,16 +722,17 @@ func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
 			if row.Deleted != 0 {
 				continue
 			}
-			row.ensureValues(tbl)
-			indexedTerm, _ := row.Values["term"].(string)
-			col, _ := asInt(row.Values["col"])
-			docid, _ := asInt(row.Values["docid"])
-			poss, _ := row.Values["poss"].(string)
-			key := indexedTerm + "\x00" + strconv.Itoa(int(col))
-			if out[key] == nil {
-				out[key] = map[int64][]int{}
+			indexedTerm, _ := shadowValue(row, tbl, cpos[0], "term").(string)
+			col, _ := asInt(shadowValue(row, tbl, cpos[1], "col"))
+			docid, _ := asInt(shadowValue(row, tbl, cpos[2], "docid"))
+			poss, _ := shadowValue(row, tbl, cpos[3], "poss").(string)
+			key := ftsPostingKey{term: indexedTerm, col: int(col)}
+			docs := out[key]
+			if docs == nil {
+				docs = map[int64][]int{}
+				out[key] = docs
 			}
-			out[key][docid] = append(out[key][docid], decodePositions(poss)...)
+			docs[docid] = decodePositionsInto(docs[docid], poss)
 		}
 	}
 	return out
@@ -689,21 +740,23 @@ func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
 
 func (f *fts5Instance) loadAllPostings(data *tableData, tbl *catalog.Table) ftsPostings {
 	out := ftsPostings{}
+	cpos := shadowColPos(tbl, "term", "col", "docid", "poss")
 	for i := range data.Rows.Len() {
 		row := data.Rows.Ref(i)
 		if row.Deleted != 0 {
 			continue
 		}
-		row.ensureValues(tbl)
-		term, _ := row.Values["term"].(string)
-		col, _ := asInt(row.Values["col"])
-		docid, _ := asInt(row.Values["docid"])
-		poss, _ := row.Values["poss"].(string)
-		key := term + "\x00" + strconv.Itoa(int(col))
-		if out[key] == nil {
-			out[key] = map[int64][]int{}
+		term, _ := shadowValue(row, tbl, cpos[0], "term").(string)
+		col, _ := asInt(shadowValue(row, tbl, cpos[1], "col"))
+		docid, _ := asInt(shadowValue(row, tbl, cpos[2], "docid"))
+		poss, _ := shadowValue(row, tbl, cpos[3], "poss").(string)
+		key := ftsPostingKey{term: term, col: int(col)}
+		docs := out[key]
+		if docs == nil {
+			docs = map[int64][]int{}
+			out[key] = docs
 		}
-		out[key][docid] = append(out[key][docid], decodePositions(poss)...)
+		docs[docid] = decodePositionsInto(docs[docid], poss)
 	}
 	return out
 }
@@ -870,26 +923,29 @@ type ftsEval struct {
 func (e ftsEval) eval(n ftsNode) map[int64]struct{} {
 	switch x := n.(type) {
 	case ftsAnd:
+		// Both operand sets are freshly built for this evaluation, so the
+		// intersection reuses the smaller one instead of a third map.
 		l := e.eval(x.l)
 		r := e.eval(x.r)
-		out := map[int64]struct{}{}
+		if len(r) < len(l) {
+			l, r = r, l
+		}
 		for id := range l {
-			if _, ok := r[id]; ok {
-				out[id] = struct{}{}
+			if _, ok := r[id]; !ok {
+				delete(l, id)
 			}
 		}
-		return out
+		return l
 	case ftsOr:
 		l := e.eval(x.l)
 		r := e.eval(x.r)
-		out := map[int64]struct{}{}
-		for id := range l {
-			out[id] = struct{}{}
+		if len(r) > len(l) {
+			l, r = r, l
 		}
 		for id := range r {
-			out[id] = struct{}{}
+			l[id] = struct{}{}
 		}
-		return out
+		return l
 	case ftsNot:
 		sub := e.eval(x.e)
 		out := map[int64]struct{}{}
@@ -914,23 +970,24 @@ func (e ftsEval) eval(n ftsNode) map[int64]struct{} {
 func (e ftsEval) termDocs(term string, prefix bool, cols []int) map[int64][]int {
 	out := map[int64][]int{}
 	for key, docs := range e.postings {
-		parts := strings.SplitN(key, "\x00", 2)
-		t, colStr := parts[0], parts[1]
-		col, _ := strconv.Atoi(colStr)
-		if cols != nil && !containsInt(cols, col) {
+		if cols != nil && !containsInt(cols, key.col) {
 			continue
 		}
-		match := false
 		if prefix {
-			match = strings.HasPrefix(t, term)
-		} else {
-			match = t == term
-		}
-		if !match {
+			if !strings.HasPrefix(key.term, term) {
+				continue
+			}
+		} else if key.term != term {
 			continue
 		}
 		for docid, poss := range docs {
-			out[docid] = append(out[docid], poss...)
+			if existing, ok := out[docid]; ok {
+				out[docid] = append(existing, poss...)
+			} else {
+				// Alias the posting list (capped, so a later append
+				// reallocates instead of writing into it).
+				out[docid] = poss[:len(poss):len(poss)]
+			}
 		}
 	}
 	return out
@@ -1085,14 +1142,12 @@ func (f *fts5Instance) bm25For(node ftsNode, docid int64, postings ftsPostings, 
 	score := 0.0
 	for _, t := range terms {
 		term := f.tok.QueryToken(t.term)
-		docs := postings[term+"\x00"+strconv.Itoa(0)]
 		// Count across all columns when the term is unrestricted.
 		n := 0
 		freq := 0
 		docLen := 0
 		for key, m := range postings {
-			parts := strings.SplitN(key, "\x00", 2)
-			if parts[0] != term {
+			if key.term != term {
 				continue
 			}
 			if len(m) > 0 {
@@ -1102,7 +1157,6 @@ func (f *fts5Instance) bm25For(node ftsNode, docid int64, postings ftsPostings, 
 				freq += len(poss)
 			}
 		}
-		_ = docs
 		if freq == 0 {
 			continue
 		}
@@ -1123,6 +1177,15 @@ func (f *fts5Instance) averageDocLength() float64 {
 		return 1
 	}
 	tbl := f.shadowSchema(f.docsizeTable())
+	lpos := make([]int, len(f.vt.Columns))
+	for j := range f.vt.Columns {
+		lpos[j] = -1
+		if tbl != nil {
+			if _, idx, ok := tbl.Column("l" + strconv.Itoa(j)); ok {
+				lpos[j] = idx
+			}
+		}
+	}
 	total := 0.0
 	n := 0
 	for i := range data.Rows.Len() {
@@ -1130,9 +1193,8 @@ func (f *fts5Instance) averageDocLength() float64 {
 		if row.Deleted != 0 {
 			continue
 		}
-		row.ensureValues(tbl)
 		for j := range f.vt.Columns {
-			v, _ := asInt(row.Values[fmt.Sprintf("l%d", j)])
+			v, _ := asInt(shadowValue(row, tbl, lpos[j], "l"+strconv.Itoa(j)))
 			total += float64(v)
 		}
 		n++
@@ -1155,10 +1217,15 @@ func (f *fts5Instance) docLength(docid int64) int {
 		if row.Deleted != 0 || row.RowID != docid {
 			continue
 		}
-		row.ensureValues(tbl)
 		total := 0
 		for j := range f.vt.Columns {
-			v, _ := asInt(row.Values[fmt.Sprintf("l%d", j)])
+			pos := -1
+			if tbl != nil {
+				if _, idx, ok := tbl.Column("l" + strconv.Itoa(j)); ok {
+					pos = idx
+				}
+			}
+			v, _ := asInt(shadowValue(row, tbl, pos, "l"+strconv.Itoa(j)))
 			total += int(v)
 		}
 		return total

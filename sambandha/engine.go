@@ -24,18 +24,36 @@ type Result struct {
 func (d *DB) Exec(stmt string, params ...any) (*Result, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	defer d.refreshGuard() // adoption may have changed (also on rollback)
+	// Adoption may have changed (also on rollback), but rebuilding the guard
+	// set allocates a map per Exec; skip it when nothing is adopted and the
+	// set is already empty.
+	defer func() {
+		if len(d.st.Adopted) > 0 || len(d.guardSet) > 0 {
+			d.refreshGuard()
+		}
+	}()
 	if d.closed {
 		return nil, fmt.Errorf("sambandha: closed")
 	}
 	var last *Result
 	pi := 0 // positional placeholders continue across the statements of one Exec
-	for _, s := range splitStatements(stmt) {
-		r, err := d.execOneAt(s, params, &pi)
-		if err != nil {
-			return nil, err
+	if !strings.Contains(stmt, ";") {
+		// single statement (the common case): no split slice
+		if s := strings.TrimSpace(stmt); s != "" {
+			r, err := d.execOneAt(s, params, &pi)
+			if err != nil {
+				return nil, err
+			}
+			last = r
 		}
-		last = r
+	} else {
+		for _, s := range splitStatements(stmt) {
+			r, err := d.execOneAt(s, params, &pi)
+			if err != nil {
+				return nil, err
+			}
+			last = r
+		}
 	}
 	if last == nil {
 		last = &Result{}
@@ -569,7 +587,7 @@ func (d *DB) findByField(kind, field string, val any) []*Node {
 	}
 	idx := d.indexLocked()
 	var out []*Node
-	for _, id := range idx.field[k.Name+"."+field+"\x00"+fmt.Sprint(normalize(val))] {
+	for _, id := range idx.field[k.Name+"."+field+"\x00"+sprintVal(normalize(val))] {
 		if n := d.st.Nodes[id]; n != nil && !n.Deleted {
 			out = append(out, n)
 		}
@@ -585,7 +603,7 @@ func (d *DB) findMatchingByField(kind, field string, val any, fields []string, o
 		return nil
 	}
 	idx := d.indexLocked()
-	key := k.Name + "." + field + "\x00" + fmt.Sprint(normalize(val))
+	key := k.Name + "." + field + "\x00" + sprintVal(normalize(val))
 	for _, id := range idx.field[key] {
 		n := d.st.Nodes[id]
 		if n == nil || n.Deleted || n.ID == skipID {
@@ -597,7 +615,7 @@ func (d *DB) findMatchingByField(kind, field string, val any, fields []string, o
 			if object != nil {
 				want, present = objectFieldValue(object, name)
 			}
-			if !present || fmt.Sprint(n.Fields[name]) != fmt.Sprint(want) {
+			if !present || sprintVal(n.Fields[name]) != sprintVal(want) {
 				match = false
 				break
 			}
@@ -833,16 +851,53 @@ func (d *DB) resolveLink(f *Field, v any) ([]int64, error) {
 	return d.resolveLink(f, converted)
 }
 
+func typeIs(t string, names ...string) bool {
+	for _, n := range names {
+		if strings.EqualFold(t, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// validDecimal reports whether s is a decimal big.Rat.SetString accepts.
+// Plain decimals (the overwhelmingly common shape) are checked by scanning,
+// without allocating a Rat; anything else falls back to the exact check, so
+// accepted syntax is unchanged (fractions, exponents, ...).
+func validDecimal(s string) bool {
+	i := 0
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+		digits++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+			digits++
+		}
+	}
+	if digits > 0 && i == len(s) {
+		return true
+	}
+	_, ok := new(big.Rat).SetString(s)
+	return ok
+}
+
 func validateValue(k *Kind, f *Field, v any) (any, error) {
 	v = normalize(v)
-	switch strings.ToLower(f.Type) {
-	case "text", "uuid", "geo", "json":
+	switch {
+	case typeIs(f.Type, "text", "uuid", "geo", "json"):
 		s, ok := v.(string)
 		if !ok {
 			return nil, fmt.Errorf("%s.%s expects text, got %T", k.Name, f.Name, v)
 		}
 		return s, nil
-	case "int", "integer":
+	case typeIs(f.Type, "int", "integer"):
 		n, ok := v.(int64)
 		if !ok {
 			return nil, fmt.Errorf("%s.%s expects int, got %v", k.Name, f.Name, v)
@@ -851,7 +906,7 @@ func validateValue(k *Kind, f *Field, v any) (any, error) {
 			return nil, err
 		}
 		return n, nil
-	case "decimal", "float":
+	case typeIs(f.Type, "decimal", "float"):
 		var dec Decimal
 		switch x := v.(type) {
 		case Decimal:
@@ -863,20 +918,20 @@ func validateValue(k *Kind, f *Field, v any) (any, error) {
 		default:
 			return nil, fmt.Errorf("%s.%s expects decimal, got %v", k.Name, f.Name, v)
 		}
-		if _, ok := new(big.Rat).SetString(string(dec)); !ok {
+		if !validDecimal(string(dec)) {
 			return nil, fmt.Errorf("%s.%s invalid decimal %q", k.Name, f.Name, dec)
 		}
 		if err := checkNum(k, f, toFloat(dec)); err != nil {
 			return nil, err
 		}
 		return dec, nil
-	case "bool", "boolean":
+	case typeIs(f.Type, "bool", "boolean"):
 		b, ok := v.(bool)
 		if !ok {
 			return nil, fmt.Errorf("%s.%s expects bool", k.Name, f.Name)
 		}
 		return b, nil
-	case "date":
+	case typeIs(f.Type, "date"):
 		s, ok := v.(string)
 		if !ok {
 			return nil, fmt.Errorf("%s.%s expects date", k.Name, f.Name)
@@ -885,13 +940,13 @@ func validateValue(k *Kind, f *Field, v any) (any, error) {
 			return nil, fmt.Errorf("%s.%s invalid date %q", k.Name, f.Name, s)
 		}
 		return s, nil
-	case "datetime", "time":
+	case typeIs(f.Type, "datetime", "time"):
 		s, ok := v.(string)
 		if !ok {
 			return nil, fmt.Errorf("%s.%s expects datetime text", k.Name, f.Name)
 		}
 		return s, nil
-	case "enum":
+	case typeIs(f.Type, "enum"):
 		s, ok := v.(string)
 		if !ok {
 			return nil, fmt.Errorf("%s.%s expects enum text", k.Name, f.Name)

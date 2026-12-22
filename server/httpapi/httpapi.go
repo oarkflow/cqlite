@@ -20,6 +20,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -31,7 +32,9 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cqlite "github.com/oarkflow/cqlite"
@@ -145,16 +148,40 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+var jsonBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+// writeJSON encodes into a pooled buffer and writes once with a
+// Content-Length, instead of a fresh encoder writing chunked pieces.
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	_ = json.NewEncoder(buf).Encode(v)
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(buf.Bytes())
+	if buf.Cap() <= 1<<20 {
+		jsonBufPool.Put(buf)
+	}
+}
+
+type errorResponse struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type queryResponse struct {
+	Columns []string `json:"columns"`
+	Rows    [][]any  `json:"rows"`
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{"code": code, "message": msg},
-	})
+	var resp errorResponse
+	resp.Error.Code, resp.Error.Message = code, msg
+	writeJSON(w, status, resp)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +189,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	writeJSON(w, http.StatusOK, struct {
+		Status string `json:"status"`
+	}{"ok"})
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
@@ -214,16 +243,14 @@ func (s *Server) decodeSQLRequest(w http.ResponseWriter, r *http.Request) (sqlRe
 		writeError(w, http.StatusBadRequest, "bad_request", "sql is required")
 		return sqlRequest{}, false
 	}
-	args := make([]any, 0, len(req.Args))
-	for _, a := range req.Args {
+	for i, a := range req.Args {
 		v, err := convertArg(a)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return sqlRequest{}, false
 		}
-		args = append(args, v)
+		req.Args[i] = v
 	}
-	req.Args = args
 	return req, true
 }
 
@@ -273,8 +300,10 @@ func (s *Server) ctx(r *http.Request) (context.Context, context.CancelFunc) {
 	if s.QueryTimeout > 0 {
 		return context.WithTimeout(r.Context(), s.QueryTimeout)
 	}
-	return r.Context(), func() {}
+	return r.Context(), noopCancel
 }
+
+func noopCancel() {}
 
 func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	sql, args, ok := s.decodeRequest(w, r)
@@ -288,19 +317,20 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	out := [][]any{}
-	for {
-		row, ok := rows.Next()
-		if !ok {
-			break
+	out := rows.Values
+	if rows.Width > 0 { // flat layout: materialize row slices
+		out = [][]any{}
+		for row, ok := rows.Next(); ok; row, ok = rows.Next() {
+			out = append(out, append([]any(nil), row...))
 		}
-		out = append(out, append([]any(nil), row...))
+	} else if out == nil {
+		out = [][]any{}
 	}
 	cols := rows.Columns
 	if cols == nil {
 		cols = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"columns": cols, "rows": out})
+	writeJSON(w, http.StatusOK, queryResponse{Columns: cols, Rows: out})
 }
 
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
@@ -315,10 +345,10 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"rows_affected":  res.RowsAffected,
-		"last_insert_id": res.LastInsertID,
-	})
+	writeJSON(w, http.StatusOK, struct {
+		RowsAffected int64 `json:"rows_affected"`
+		LastInsertID int64 `json:"last_insert_id"`
+	}{res.RowsAffected, res.LastInsertID})
 }
 
 // handleSubscribe streams a live query as server-sent events: one "snapshot"

@@ -98,10 +98,35 @@ func (d *DB) DisableChangeLog(ctx context.Context, table string) error {
 	return nil
 }
 
+// sysReady reports whether the named system tables already exist, letting
+// hot paths skip ensureSys (a sync.Map probe plus a mutex) once they do.
+func (d *DB) sysReady(names ...string) bool {
+	for _, n := range names {
+		if !d.tableExists(n) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *DB) ensureLog(ctx context.Context) error {
+	if d.sysReady("_cq_log", "_cq_cursors", "_cq_origin", "_cq_merge") {
+		return nil
+	}
+	return d.ensureSys(ctx, "log", logDDL, cursorDDL, originDDL, mergeDDL)
+}
+
+func (d *DB) ensureEventsFast(ctx context.Context) error {
+	if d.sysReady("_cq_events", "_cq_deliveries", "_cq_groups") {
+		return nil
+	}
+	return d.EnableEvents(ctx)
+}
+
 // ReadLog returns up to limit entries with a cursor greater than after,
 // optionally restricted to some tables.
 func (d *DB) ReadLog(ctx context.Context, after int64, limit int, tables ...string) ([]LogEntry, error) {
-	if err := d.ensureSys(ctx, "log", logDDL, cursorDDL, originDDL, mergeDDL); err != nil {
+	if err := d.ensureLog(ctx); err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
@@ -122,16 +147,19 @@ func (d *DB) ReadLog(ctx context.Context, after int64, limit int, tables ...stri
 	if err != nil {
 		return nil, err
 	}
-	var out []LogEntry
-	for _, r := range expandRows(rows) {
+	out := make([]LogEntry, 0, limit)
+	for r, ok := rows.Next(); ok; r, ok = rows.Next() {
 		e := LogEntry{
-			Cursor: toInt64(r[0]), TS: toInt64(r[1]), Table: fmt.Sprint(r[2]), Op: fmt.Sprint(r[3]),
-			Before: decodeJSONMap(r[4]), After: decodeJSONMap(r[5]),
+			Cursor: toInt64(r[0]), TS: toInt64(r[1]), Table: strVal(r[2]), Op: strVal(r[3]),
+			Before: decodeLogMap(r[4]), After: decodeLogMap(r[5]),
 		}
 		if r[6] != nil {
-			e.Origin = fmt.Sprint(r[6])
+			e.Origin = strVal(r[6])
 		}
 		out = append(out, e)
+	}
+	if len(out) == 0 {
+		return nil, nil
 	}
 	return out, nil
 }
@@ -331,7 +359,7 @@ func nullIfEmpty(s string) any {
 
 // Emit appends an event to a topic.
 func (d *DB) Emit(ctx context.Context, topic string, payload any, opts ...EmitOptions) (int64, error) {
-	if err := d.EnableEvents(ctx); err != nil {
+	if err := d.ensureEventsFast(ctx); err != nil {
 		return 0, err
 	}
 	return emitVia(ctx, d, topic, payload, opts)
@@ -359,100 +387,138 @@ func (t *Tx) Emit(ctx context.Context, topic string, payload any, opts ...EmitOp
 // the matching delivery rows with one range query. There is no join, so the
 // cost depends on the number of unfinished events, not on the history.
 func (d *DB) claim(ctx context.Context, topic, group string, opts ConsumeOptions) (*Message, error) {
+	msgs, err := d.claimN(ctx, topic, group, opts, 1)
+	if err != nil || len(msgs) == 0 {
+		return nil, err
+	}
+	return msgs[0], nil
+}
+
+// claimN claims up to n deliverable messages in one scan. Consume uses it
+// so the scan queries are amortised over a batch instead of repeated per
+// message; Poll keeps the single-message claim.
+func (d *DB) claimN(ctx context.Context, topic, group string, opts ConsumeOptions, n int) ([]*Message, error) {
 	low, err := d.groupLow(ctx, group, topic)
 	if err != nil {
 		return nil, err
 	}
+	var out []*Message
 	from := low
 	const batch = 64
+	type event struct {
+		id, ts, avail int64
+		key, payload  string
+		hasKey        bool
+	}
+	type delivery struct {
+		attempts, claimedUntil int64
+		done, dead             bool
+	}
 	for {
 		now := nowMicros()
-		evs, err := d.queryMaps(ctx, `SELECT id, ekey, payload, ts, available_at FROM _cq_events WHERE id > ? AND topic = ? ORDER BY id LIMIT 64`, from, topic)
-		if err != nil || len(evs) == 0 {
-			return nil, err
-		}
-		last := toInt64(evs[len(evs)-1]["id"])
-		dls, err := d.queryMaps(ctx, `SELECT event_id, attempts, claimed_until, done, dead FROM _cq_deliveries WHERE grp = ? AND event_id > ? AND event_id <= ?`, group, from, last)
+		rows, err := d.Query(ctx, `SELECT id, ekey, payload, ts, available_at FROM _cq_events WHERE id > ? AND topic = ? ORDER BY id LIMIT 64`, from, topic)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		state := make(map[int64]map[string]any, len(dls))
-		for _, r := range dls {
-			state[toInt64(r["event_id"])] = r
+		evs := make([]event, 0, batch)
+		for r, ok := rows.Next(); ok; r, ok = rows.Next() {
+			e := event{id: toInt64(r[0]), payload: strVal(r[2]), ts: toInt64(r[3]), avail: toInt64(r[4])}
+			if r[1] != nil {
+				e.key, e.hasKey = strVal(r[1]), true
+			}
+			evs = append(evs, e)
 		}
-		// Advance the low-water mark over the finished prefix.
+		if len(evs) == 0 {
+			return out, nil
+		}
+		last := evs[len(evs)-1].id
+		drows, err := d.Query(ctx, `SELECT event_id, attempts, claimed_until, done, dead FROM _cq_deliveries WHERE grp = ? AND event_id > ? AND event_id <= ?`, group, from, last)
+		if err != nil {
+			return out, err
+		}
+		state := make(map[int64]delivery, batch)
+		for r, ok := drows.Next(); ok; r, ok = drows.Next() {
+			state[toInt64(r[0])] = delivery{
+				attempts: toInt64(r[1]), claimedUntil: toInt64(r[2]),
+				done: toInt64(r[3]) == 1, dead: toInt64(r[4]) == 1,
+			}
+		}
+		// Advance the low-water mark over the finished prefix, but only in
+		// strides: setGroupLow is several statements, and a lagging mark is
+		// only a rescan cost, never a correctness issue (finished events are
+		// skipped below either way).
 		prefix := true
 		newLow := low
 		for _, e := range evs {
-			id := toInt64(e["id"])
-			if dl := state[id]; prefix && dl != nil && (toInt64(dl["done"]) == 1 || toInt64(dl["dead"]) == 1) {
-				newLow = id
+			if dl, ok := state[e.id]; prefix && ok && (dl.done || dl.dead) {
+				newLow = e.id
 			} else {
 				prefix = false
 			}
 		}
-		if newLow > low {
+		if newLow-low >= batch || (prefix && len(evs) < batch && newLow > low) {
 			d.setGroupLow(ctx, group, topic, newLow)
 			low = newLow
 		}
 		for _, e := range evs {
-			id := toInt64(e["id"])
-			if toInt64(e["available_at"]) > now {
+			if e.avail > now {
 				continue
 			}
-			dl := state[id]
-			attempts := int64(0)
-			if dl != nil {
-				if toInt64(dl["done"]) == 1 || toInt64(dl["dead"]) == 1 || toInt64(dl["claimed_until"]) > now {
+			dl, claimed := state[e.id]
+			var attempts int64
+			if claimed {
+				if dl.done || dl.dead || dl.claimedUntil > now {
 					continue
 				}
-				attempts = toInt64(dl["attempts"])
+				attempts = dl.attempts
 			}
 			if int(attempts) >= opts.MaxAttempts {
 				// Park it as dead (only if nobody changed it meanwhile).
-				if dl != nil {
-					d.Exec(ctx, `UPDATE _cq_deliveries SET dead = 1 WHERE grp = ? AND event_id = ? AND attempts = ? AND done = 0`, group, id, attempts)
+				if claimed {
+					d.Exec(ctx, `UPDATE _cq_deliveries SET dead = 1 WHERE grp = ? AND event_id = ? AND attempts = ? AND done = 0`, group, e.id, attempts)
 				}
 				continue
 			}
 			until := now + opts.Visibility.Microseconds()
 			var won bool
-			if dl == nil {
-				res, err := d.Exec(ctx, `INSERT INTO _cq_deliveries(grp, event_id, attempts, claimed_until) VALUES (?, ?, 1, ?) ON CONFLICT(grp, event_id) DO NOTHING`, group, id, until)
+			if !claimed {
+				res, err := d.Exec(ctx, `INSERT INTO _cq_deliveries(grp, event_id, attempts, claimed_until) VALUES (?, ?, 1, ?) ON CONFLICT(grp, event_id) DO NOTHING`, group, e.id, until)
 				if err != nil {
-					return nil, err
+					return out, err
 				}
 				won = res.RowsAffected == 1
 			} else {
 				res, err := d.Exec(ctx, `UPDATE _cq_deliveries SET attempts = attempts + 1, claimed_until = ? WHERE grp = ? AND event_id = ? AND done = 0 AND dead = 0 AND claimed_until <= ? AND attempts = ?`,
-					until, group, id, now, attempts)
+					until, group, e.id, now, attempts)
 				if err != nil {
-					return nil, err
+					return out, err
 				}
 				won = res.RowsAffected == 1
 			}
 			if !won {
 				continue // another worker took it
 			}
-			key := ""
-			if e["ekey"] != nil {
-				key = fmt.Sprint(e["ekey"])
+			out = append(out, &Message{ID: e.id, Topic: topic, Key: e.key, Payload: json.RawMessage(e.payload), TS: e.ts, Attempts: int(attempts) + 1})
+			if len(out) >= n {
+				return out, nil
 			}
-			return &Message{ID: id, Topic: topic, Key: key, Payload: json.RawMessage(fmt.Sprint(e["payload"])), TS: toInt64(e["ts"]), Attempts: int(attempts) + 1}, nil
 		}
 		if len(evs) < batch {
-			return nil, nil // scanned everything there is
+			return out, nil // scanned everything there is
 		}
 		from = last
 	}
 }
 
 func (d *DB) groupLow(ctx context.Context, group, topic string) (int64, error) {
-	v, ok, err := d.queryOne(ctx, `SELECT low FROM _cq_groups WHERE grp = ? AND topic = ?`, group, topic)
-	if err != nil || !ok {
+	rows, err := d.Query(ctx, `SELECT low FROM _cq_groups WHERE grp = ? AND topic = ?`, group, topic)
+	if err != nil {
 		return 0, err
 	}
-	return toInt64(v), nil
+	if r, ok := rows.Next(); ok && len(r) > 0 {
+		return toInt64(r[0]), nil
+	}
+	return 0, nil
 }
 
 // setGroupLow advances the group's low-water mark to low, but only if every
@@ -491,21 +557,25 @@ func (d *DB) setGroupLow(ctx context.Context, group, topic string, low int64) {
 // database file.
 func (d *DB) Consume(ctx context.Context, topic, group string, opts ConsumeOptions, handler func(context.Context, Message) error) error {
 	opts.defaults()
-	if err := d.EnableEvents(ctx); err != nil {
+	if err := d.ensureEventsFast(ctx); err != nil {
 		return err
 	}
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		msg, err := d.claim(ctx, topic, group, opts)
+		// Claim a small batch per scan; messages are still handled and
+		// acked one at a time, in order. If ctx is cancelled mid-batch the
+		// unhandled claims are released so another worker can take them
+		// immediately instead of waiting out the visibility timeout.
+		msgs, err := d.claimN(ctx, topic, group, opts, 16)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
-		if msg == nil {
+		if len(msgs) == 0 {
 			select {
 			case <-ctx.Done():
 				return nil
@@ -513,17 +583,42 @@ func (d *DB) Consume(ctx context.Context, topic, group string, opts ConsumeOptio
 			}
 			continue
 		}
-		if herr := handler(ctx, *msg); herr != nil {
-			retryAt := nowMicros() + (opts.Backoff << min(msg.Attempts-1, 16)).Microseconds()
-			if _, err := d.Exec(ctx, `UPDATE _cq_deliveries SET claimed_until = ?, last_error = ? WHERE grp = ? AND event_id = ?`, retryAt, herr.Error(), group, msg.ID); err != nil && ctx.Err() == nil {
+		for i, msg := range msgs {
+			if ctx.Err() != nil {
+				d.releaseClaims(ctx, group, msgs[i:])
+				return nil
+			}
+			if herr := handler(ctx, *msg); herr != nil {
+				retryAt := nowMicros() + (opts.Backoff << min(msg.Attempts-1, 16)).Microseconds()
+				if _, err := d.Exec(ctx, `UPDATE _cq_deliveries SET claimed_until = ?, last_error = ? WHERE grp = ? AND event_id = ?`, retryAt, herr.Error(), group, msg.ID); err != nil && ctx.Err() == nil {
+					d.releaseClaims(ctx, group, msgs[i+1:])
+					return err
+				}
+				continue
+			}
+			if _, err := d.Exec(ctx, `UPDATE _cq_deliveries SET done = 1, last_error = NULL WHERE grp = ? AND event_id = ?`, group, msg.ID); err != nil && ctx.Err() == nil {
+				d.releaseClaims(ctx, group, msgs[i+1:])
 				return err
 			}
-			continue
-		}
-		if _, err := d.Exec(ctx, `UPDATE _cq_deliveries SET done = 1, last_error = NULL WHERE grp = ? AND event_id = ?`, group, msg.ID); err != nil && ctx.Err() == nil {
-			return err
 		}
 	}
+}
+
+// releaseClaims makes claimed-but-unhandled messages visible again at once.
+func (d *DB) releaseClaims(ctx context.Context, group string, msgs []*Message) {
+	if len(msgs) == 0 {
+		return
+	}
+	ph := make([]string, len(msgs))
+	args := make([]any, 0, len(msgs)+1)
+	args = append(args, group)
+	for i, m := range msgs {
+		ph[i] = "?"
+		args = append(args, m.ID)
+	}
+	// Best effort on a cancelled context: use a fresh one so the release
+	// itself is not cancelled with the consumer.
+	d.Exec(context.Background(), `UPDATE _cq_deliveries SET claimed_until = 0 WHERE grp = ? AND done = 0 AND dead = 0 AND event_id IN (`+strings.Join(ph, ",")+`)`, args...)
 }
 
 // DeadLetter is an event a group gave up on.
@@ -734,28 +829,39 @@ func (d *DB) Jobs(ctx context.Context) ([]JobStatus, error) {
 
 // RunDueJobs runs every job whose time has come once and returns how many ran.
 func (d *DB) RunDueJobs(ctx context.Context) (int, error) {
-	if err := d.ensureSys(ctx, "jobs", jobsDDL); err != nil {
-		return 0, err
+	if !d.tableExists("_cq_jobs") {
+		if err := d.ensureSys(ctx, "jobs", jobsDDL); err != nil {
+			return 0, err
+		}
 	}
 	now := nowMicros()
-	rows, err := d.queryMaps(ctx, `SELECT name, every_us, sql FROM _cq_jobs WHERE next_run <= ? ORDER BY next_run`, now)
+	rows, err := d.Query(ctx, `SELECT name, every_us, sql, next_run FROM _cq_jobs WHERE next_run <= ? ORDER BY next_run`, now)
 	if err != nil {
 		return 0, err
 	}
+	type dueJob struct {
+		name    string
+		every   int64
+		sql     string
+		nextRun int64
+	}
+	var due []dueJob
+	for r, ok := rows.Next(); ok; r, ok = rows.Next() {
+		due = append(due, dueJob{strVal(r[0]), toInt64(r[1]), strVal(r[2]), toInt64(r[3])})
+	}
 	ran := 0
-	for _, r := range rows {
-		name, every := fmt.Sprint(r["name"]), toInt64(r["every_us"])
-		_, jerr := d.Exec(ctx, fmt.Sprint(r["sql"]))
+	for _, job := range due {
+		_, jerr := d.Exec(ctx, job.sql)
 		var errText any
 		if jerr != nil {
 			errText = jerr.Error()
 		}
 		// Next run is anchored to the schedule, not to when the job finished.
-		next := toInt64(r["next_run"]) + every
+		next := job.nextRun + job.every
 		if next <= now {
-			next = now + every
+			next = now + job.every
 		}
-		if _, err := d.Exec(ctx, `UPDATE _cq_jobs SET next_run = ?, last_run = ?, runs = runs + 1, last_error = ? WHERE name = ?`, next, now, errText, name); err != nil {
+		if _, err := d.Exec(ctx, `UPDATE _cq_jobs SET next_run = ?, last_run = ?, runs = runs + 1, last_error = ? WHERE name = ?`, next, now, errText, job.name); err != nil {
 			return ran, err
 		}
 		ran++
@@ -831,7 +937,7 @@ func (d *DB) ForwardLog(ctx context.Context, name, topic string, tables ...strin
 // that is neither acked nor nacked reappears after the visibility timeout.
 func (d *DB) Poll(ctx context.Context, topic, group string, opts ConsumeOptions) (*Message, error) {
 	opts.defaults()
-	if err := d.EnableEvents(ctx); err != nil {
+	if err := d.ensureEventsFast(ctx); err != nil {
 		return nil, err
 	}
 	return d.claim(ctx, topic, group, opts)
@@ -855,4 +961,332 @@ func (d *DB) Nack(ctx context.Context, group string, id int64, reason string, de
 		return fmt.Errorf("message %d is not pending for group %q", id, group)
 	}
 	return err
+}
+
+// ---------------------------------------------------------------------------
+// Fast JSON object decoding for change-log rows
+// ---------------------------------------------------------------------------
+
+// decodeLogMap is decodeJSONMap without encoding/json's decoder machinery:
+// a single recursive-descent pass producing the same map[string]any with
+// int64 for integral numbers. Anything it cannot parse exactly (invalid
+// JSON, exotic escapes, deep nesting) falls back to decodeJSONMap, so the
+// result is identical either way.
+func decodeLogMap(raw any) map[string]any {
+	var s string
+	switch x := raw.(type) {
+	case nil:
+		return nil
+	case string:
+		s = x
+	case []byte:
+		s = string(x)
+	default:
+		return nil
+	}
+	if s == "" {
+		return nil
+	}
+	p := &logJSONParser{s: s}
+	p.ws()
+	v, ok := p.value(0)
+	if !ok {
+		return decodeJSONMap(raw)
+	}
+	m, isMap := v.(map[string]any)
+	if !isMap {
+		return nil // decodeJSONMap into a map fails for non-objects too
+	}
+	return m
+}
+
+type logJSONParser struct {
+	s string
+	i int
+}
+
+func (p *logJSONParser) ws() {
+	for p.i < len(p.s) {
+		switch p.s[p.i] {
+		case ' ', '\t', '\n', '\r':
+			p.i++
+		default:
+			return
+		}
+	}
+}
+
+func (p *logJSONParser) value(depth int) (any, bool) {
+	if depth > 100 || p.i >= len(p.s) {
+		return nil, false
+	}
+	switch c := p.s[p.i]; {
+	case c == '{':
+		p.i++
+		m := map[string]any{}
+		p.ws()
+		if p.i < len(p.s) && p.s[p.i] == '}' {
+			p.i++
+			return m, true
+		}
+		for {
+			p.ws()
+			k, ok := p.str()
+			if !ok {
+				return nil, false
+			}
+			p.ws()
+			if p.i >= len(p.s) || p.s[p.i] != ':' {
+				return nil, false
+			}
+			p.i++
+			p.ws()
+			v, ok := p.value(depth + 1)
+			if !ok {
+				return nil, false
+			}
+			m[k] = v
+			p.ws()
+			if p.i >= len(p.s) {
+				return nil, false
+			}
+			if p.s[p.i] == ',' {
+				p.i++
+				continue
+			}
+			if p.s[p.i] == '}' {
+				p.i++
+				return m, true
+			}
+			return nil, false
+		}
+	case c == '[':
+		p.i++
+		var out []any
+		p.ws()
+		if p.i < len(p.s) && p.s[p.i] == ']' {
+			p.i++
+			return []any{}, true
+		}
+		for {
+			p.ws()
+			v, ok := p.value(depth + 1)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, v)
+			p.ws()
+			if p.i >= len(p.s) {
+				return nil, false
+			}
+			if p.s[p.i] == ',' {
+				p.i++
+				continue
+			}
+			if p.s[p.i] == ']' {
+				p.i++
+				return out, true
+			}
+			return nil, false
+		}
+	case c == '"':
+		return p.str()
+	case c == 't':
+		if strings.HasPrefix(p.s[p.i:], "true") {
+			p.i += 4
+			return true, true
+		}
+	case c == 'f':
+		if strings.HasPrefix(p.s[p.i:], "false") {
+			p.i += 5
+			return false, true
+		}
+	case c == 'n':
+		if strings.HasPrefix(p.s[p.i:], "null") {
+			p.i += 4
+			return nil, true
+		}
+	default:
+		return p.number(depth)
+	}
+	return nil, false
+}
+
+// str parses a JSON string. The common no-escape case returns a substring.
+func (p *logJSONParser) str() (string, bool) {
+	if p.i >= len(p.s) || p.s[p.i] != '"' {
+		return "", false
+	}
+	start := p.i + 1
+	for j := start; j < len(p.s); j++ {
+		switch c := p.s[j]; {
+		case c == '"':
+			p.i = j + 1
+			return p.s[start:j], true
+		case c == '\\':
+			return p.strEscaped(start, j)
+		case c < 0x20:
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func (p *logJSONParser) strEscaped(start, esc int) (string, bool) {
+	var b strings.Builder
+	b.WriteString(p.s[start:esc])
+	for j := esc; j < len(p.s); {
+		c := p.s[j]
+		if c == '"' {
+			p.i = j + 1
+			return b.String(), true
+		}
+		if c < 0x20 {
+			return "", false
+		}
+		if c != '\\' {
+			b.WriteByte(c)
+			j++
+			continue
+		}
+		j++
+		if j >= len(p.s) {
+			return "", false
+		}
+		switch p.s[j] {
+		case '"', '\\', '/':
+			b.WriteByte(p.s[j])
+			j++
+		case 'b':
+			b.WriteByte('\b')
+			j++
+		case 'f':
+			b.WriteByte('\f')
+			j++
+		case 'n':
+			b.WriteByte('\n')
+			j++
+		case 'r':
+			b.WriteByte('\r')
+			j++
+		case 't':
+			b.WriteByte('\t')
+			j++
+		case 'u':
+			r, n, ok := p.unicodeEscape(j)
+			if !ok {
+				return "", false
+			}
+			b.WriteRune(r)
+			j = n
+		default:
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// unicodeEscape decodes \uXXXX at s[j]=='u', combining surrogate pairs the
+// way encoding/json does (lone surrogates become U+FFFD).
+func (p *logJSONParser) unicodeEscape(j int) (rune, int, bool) {
+	hex4 := func(at int) (int, bool) {
+		if at+4 > len(p.s) {
+			return 0, false
+		}
+		v := 0
+		for k := 0; k < 4; k++ {
+			c := p.s[at+k]
+			v <<= 4
+			switch {
+			case c >= '0' && c <= '9':
+				v |= int(c - '0')
+			case c >= 'a' && c <= 'f':
+				v |= int(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				v |= int(c-'A') + 10
+			default:
+				return 0, false
+			}
+		}
+		return v, true
+	}
+	v, ok := hex4(j + 1)
+	if !ok {
+		return 0, 0, false
+	}
+	j += 5
+	if v >= 0xD800 && v < 0xDC00 { // high surrogate: look for the low half
+		if j+1 < len(p.s) && p.s[j] == '\\' && p.s[j+1] == 'u' {
+			if lo, ok := hex4(j + 2); ok && lo >= 0xDC00 && lo < 0xE000 {
+				return rune(0x10000 + (v-0xD800)<<10 + (lo - 0xDC00)), j + 6, true
+			}
+		}
+		return unicodeReplacement, j, true
+	}
+	if v >= 0xDC00 && v < 0xE000 {
+		return unicodeReplacement, j, true
+	}
+	return rune(v), j, true
+}
+
+const unicodeReplacement = '�'
+
+// number parses a JSON number with decodeJSONMap's typing: direct object
+// values become int64 when integral (float64 otherwise); numbers nested
+// inside arrays/objects stay json.Number, exactly as decodeJSONMap's
+// top-level-only normalisation left them.
+func (p *logJSONParser) number(depth int) (any, bool) {
+	start := p.i
+	if p.i < len(p.s) && p.s[p.i] == '-' {
+		p.i++
+	}
+	if p.i >= len(p.s) || p.s[p.i] < '0' || p.s[p.i] > '9' {
+		return nil, false
+	}
+	if p.s[p.i] == '0' {
+		p.i++ // a leading zero stands alone ("01" is not JSON)
+	} else {
+		for p.i < len(p.s) && p.s[p.i] >= '0' && p.s[p.i] <= '9' {
+			p.i++
+		}
+	}
+	isFloat := false
+	if p.i < len(p.s) && p.s[p.i] == '.' {
+		isFloat = true
+		p.i++
+		frac := 0
+		for p.i < len(p.s) && p.s[p.i] >= '0' && p.s[p.i] <= '9' {
+			p.i++
+			frac++
+		}
+		if frac == 0 {
+			return nil, false
+		}
+	}
+	if p.i < len(p.s) && (p.s[p.i] == 'e' || p.s[p.i] == 'E') {
+		isFloat = true
+		p.i++
+		if p.i < len(p.s) && (p.s[p.i] == '+' || p.s[p.i] == '-') {
+			p.i++
+		}
+		exp := 0
+		for p.i < len(p.s) && p.s[p.i] >= '0' && p.s[p.i] <= '9' {
+			p.i++
+			exp++
+		}
+		if exp == 0 {
+			return nil, false
+		}
+	}
+	text := p.s[start:p.i]
+	if depth > 1 {
+		return json.Number(text), true
+	}
+	if !isFloat {
+		if n, err := strconv.ParseInt(text, 10, 64); err == nil {
+			return n, true
+		}
+	}
+	f, _ := strconv.ParseFloat(text, 64)
+	return f, true
 }
