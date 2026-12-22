@@ -61,6 +61,12 @@ type LiveOptions struct {
 	// commits is evaluated once (default 0: evaluate as soon as the burst's
 	// events have been read).
 	Debounce time.Duration
+	// TypedSnapshot delivers the snapshot as positional Values aligned
+	// with Columns instead of a map per row (LiveEvent.Rows stays nil).
+	// Building 10k row maps plus a formatted string key per row cost
+	// ~20k allocs for a 10k-row snapshot; the typed form is two slice
+	// allocations. Added/updated/removed events still carry Row maps.
+	TypedSnapshot bool
 }
 
 // LiveChange is one column's old and new value in an updated row.
@@ -76,8 +82,13 @@ type LiveEvent struct {
 	TxID   uint64 `json:"tx_id,omitempty"`
 	// Columns names the result columns (snapshot).
 	Columns []string `json:"columns,omitempty"`
-	// Rows is the full result (snapshot only).
+	// Rows is the full result (snapshot only, unless TypedSnapshot).
 	Rows []map[string]any `json:"rows,omitempty"`
+	// Values is the full result as positional rows aligned with
+	// Columns (snapshot only, with LiveOptions.TypedSnapshot). The
+	// rows are copies owned by the event; mutating them does not
+	// affect the live query.
+	Values [][]any `json:"values,omitempty"`
 	// Key identifies the row (added, updated, removed).
 	Key string `json:"key,omitempty"`
 	// Row is the new row (added, updated) or the last known row (removed).
@@ -162,15 +173,21 @@ func (d *DB) Live(ctx context.Context, query string, opts LiveOptions, args ...a
 	// Subscribe to commits before reading the snapshot so nothing that commits
 	// in between is missed.
 	l.sub = d.SubscribeHandle(1024)
-	cur, cols, err := l.evaluate(ctx)
+	cur, err := l.evaluate(ctx)
 	if err != nil {
 		l.sub.Close()
 		cancel()
 		return nil, err
 	}
-	state := newLiveState(opts.Key, cols, cur, isSingleRowAggregate(query))
-	l.plan = d.simpleLivePlan(query, args, cols, state)
-	l.emit(ctx, LiveEvent{Type: LiveSnapshot, Columns: cols, Rows: state.rowsInOrder()})
+	state := newLiveState(opts.Key, cur, isSingleRowAggregate(query))
+	l.plan = d.simpleLivePlan(query, args, cur.cols, state)
+	snap := LiveEvent{Type: LiveSnapshot, Columns: cur.cols}
+	if opts.TypedSnapshot {
+		snap.Values = state.valuesInOrder()
+	} else {
+		snap.Rows = state.rowsInOrder()
+	}
+	l.emit(ctx, snap)
 	go l.run(ctx, state)
 	return l, nil
 }
@@ -249,7 +266,7 @@ func (l *LiveQuery) run(ctx context.Context, state *liveState) {
 		if !relevant {
 			continue
 		}
-		cur, cols, err := l.evaluate(ctx)
+		cur, err := l.evaluate(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
 				l.errMu.Lock()
@@ -259,7 +276,7 @@ func (l *LiveQuery) run(ctx context.Context, state *liveState) {
 			}
 			return
 		}
-		for _, ev := range state.diff(cols, cur) {
+		for _, ev := range state.diff(cur) {
 			ev.TxID = txid
 			if !l.emit(ctx, ev) {
 				return
@@ -280,29 +297,54 @@ func (l *LiveQuery) emit(ctx context.Context, ev LiveEvent) bool {
 	}
 }
 
-func (l *LiveQuery) evaluate(ctx context.Context) ([][]any, []string, error) {
+// liveResult is one evaluation of the query: positional rows, either
+// as views into a flat result (width > 0) or as row slices. Keeping
+// the flat form avoids a [][]any of row views per evaluation.
+type liveResult struct {
+	rows  [][]any
+	flat  []any
+	width int
+	cols  []string
+}
+
+func (r liveResult) n() int {
+	if r.width > 0 {
+		return len(r.flat) / r.width
+	}
+	return len(r.rows)
+}
+
+func (r liveResult) row(i int) []any {
+	if r.width > 0 {
+		return r.flat[i*r.width : (i+1)*r.width]
+	}
+	return r.rows[i]
+}
+
+func (l *LiveQuery) evaluate(ctx context.Context) (liveResult, error) {
 	rows, err := l.db.Query(ctx, l.query, l.args...)
 	if err != nil {
-		return nil, nil, err
+		return liveResult{}, err
 	}
 	if rows.Width > 0 {
-		// Row views into the flat result: no per-row slice copy. The values
-		// are only read (index clones []byte values into the state maps).
-		out := make([][]any, 0, len(rows.Flat)/rows.Width)
-		for i := 0; i+rows.Width <= len(rows.Flat); i += rows.Width {
-			out = append(out, rows.Flat[i:i+rows.Width])
-		}
-		return out, rows.Columns, nil
+		return liveResult{flat: rows.Flat, width: rows.Width, cols: rows.Columns}, nil
 	}
-	return rows.Values, rows.Columns, nil
+	return liveResult{rows: rows.Values, cols: rows.Columns}, nil
 }
 
 // liveState is the previous result of a live query, indexed by row key.
+//
+// Rows are positional ([]any aligned with cols) and keys are typed
+// values, not a map and a formatted string per row: the map form cost
+// two allocations per row (map + key string) on every snapshot and
+// every re-evaluation, for state that is only ever compared and
+// occasionally reported. Maps are materialised only for the snapshot
+// event (unless TypedSnapshot) and for rows an event actually carries.
 type liveState struct {
 	keyCols []string
 	cols    []string
-	order   []string
-	rows    map[string]map[string]any
+	order   []any // typed keys, first-seen order
+	rows    map[any][]any
 	// fullRow is set when no usable key exists: rows are matched on their whole
 	// content, so a changed row is reported as removed + added.
 	fullRow bool
@@ -315,10 +357,10 @@ type liveState struct {
 	orderClean bool
 }
 
-func newLiveState(keyCols []string, cols []string, rows [][]any, aggregate bool) *liveState {
-	s := &liveState{cols: cols, aggregate: aggregate}
-	s.chooseKey(keyCols, cols)
-	s.rows, s.order = s.indexInitial(cols, rows)
+func newLiveState(keyCols []string, res liveResult, aggregate bool) *liveState {
+	s := &liveState{cols: res.cols, aggregate: aggregate}
+	s.chooseKey(keyCols, res.cols)
+	s.rows, s.order = s.indexInitial(res)
 	return s
 }
 
@@ -377,22 +419,77 @@ func formatKeyValue(v any) string {
 	return fmt.Sprint(v)
 }
 
-func (s *liveState) keyOf(cols []string, row []any) string {
+// liveKey canonicalises a single-column key value to a typed map key
+// with exactly the equivalence the old formatted-string key had:
+// int64(1), "1" and (via the string form) 1.0-style collisions behave
+// as they did when every key was formatKeyValue(v), but the common
+// integer and string keys allocate nothing. Float, blob and exotic
+// keys keep the formatted string form.
+func liveKey(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return "<nil>"
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case int64:
+		return v // already boxed: returning x would allocate a copy
+	case int:
+		return int64(x)
+	case int8:
+		return int64(x)
+	case int16:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case uint8:
+		return int64(x)
+	case uint16:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case string:
+		// A canonical decimal string collided with the integer key.
+		if n, err := strconv.ParseInt(x, 10, 64); err == nil && strconv.FormatInt(n, 10) == x {
+			return n
+		}
+		return v // already boxed, as above
+	}
+	// Floats and exotic values key by their formatted form, except
+	// that a canonical integer form (1.0 -> "1") collided with the
+	// integer key.
+	str := formatKeyValue(v)
+	if n, err := strconv.ParseInt(str, 10, 64); err == nil && strconv.FormatInt(n, 10) == str {
+		return n
+	}
+	return str
+}
+
+// liveKeyString renders a typed key as the LiveEvent.Key string the
+// formatted-key implementation produced.
+func liveKeyString(k any) string {
+	switch x := k.(type) {
+	case string:
+		return x
+	case int64:
+		return strconv.FormatInt(x, 10)
+	}
+	return formatKeyValue(k)
+}
+
+func (s *liveState) keyOfIdx(idx []int, row []any) any {
 	switch {
 	case s.single:
 		return ""
 	case s.fullRow:
 		return fmt.Sprint(row...)
-	}
-	return s.keyOfIdx(s.keyIndexes(cols), row)
-}
-
-func (s *liveState) keyOfIdx(idx []int, row []any) string {
-	if len(idx) == 1 {
+	case len(idx) == 1:
 		if idx[0] >= 0 && idx[0] < len(row) {
-			return formatKeyValue(row[idx[0]])
+			return liveKey(row[idx[0]])
 		}
-		return ""
+		return "" // key column absent: the old formatted key was empty
 	}
 	var b strings.Builder
 	for i, j := range idx {
@@ -406,63 +503,66 @@ func (s *liveState) keyOfIdx(idx []int, row []any) string {
 	return b.String()
 }
 
-func (s *liveState) index(cols []string, rows [][]any) (map[string]map[string]any, []string) {
-	out, order, _ := s.indexMode(cols, rows)
+// cloneRowBytes copies a row only when it holds a []byte value, which
+// the caller may mutate; other rows are shared with the result they
+// came from (their values are immutable scalars/strings).
+func cloneRowBytes(row []any) []any {
+	for _, v := range row {
+		if _, ok := v.([]byte); ok {
+			out := make([]any, len(row))
+			for i, v := range row {
+				out[i] = cloneChangeValue(v)
+			}
+			return out
+		}
+	}
+	return row
+}
+
+func (s *liveState) index(res liveResult) (map[any][]any, []any) {
+	out, order, _ := s.indexMode(res)
 	s.orderClean = true
 	return out, order
 }
 
 // indexInitial is index for the first snapshot: duplicate key values mean
 // the chosen columns are not a key, so fall back to whole-row matching.
-func (s *liveState) indexInitial(cols []string, rows [][]any) (map[string]map[string]any, []string) {
-	out, order, dup := s.indexMode(cols, rows)
+func (s *liveState) indexInitial(res liveResult) (map[any][]any, []any) {
+	out, order, dup := s.indexMode(res)
 	if dup && len(s.keyCols) > 0 {
 		// Duplicate keys: not a key. Match on the whole row instead.
 		s.keyCols, s.fullRow = nil, true
-		out, order, _ = s.indexMode(cols, rows)
+		out, order, _ = s.indexMode(res)
 	}
 	s.orderClean = true
 	return out, order
 }
 
-func (s *liveState) indexMode(cols []string, rows [][]any) (map[string]map[string]any, []string, bool) {
-	out := make(map[string]map[string]any, len(rows))
-	order := make([]string, 0, len(rows))
-	idx := s.keyIndexes(cols)
+func (s *liveState) indexMode(res liveResult) (map[any][]any, []any, bool) {
+	out := make(map[any][]any, res.n())
+	order := make([]any, 0, res.n())
+	idx := s.keyIndexes(res.cols)
 	dup := false
-	for _, r := range rows {
-		m := make(map[string]any, len(cols))
-		for i, c := range cols {
-			if i < len(r) {
-				m[c] = cloneChangeValue(r[i])
-			}
-		}
-		var k string
-		switch {
-		case s.single:
-			k = ""
-		case s.fullRow:
-			k = fmt.Sprint(r...)
-		default:
-			k = s.keyOfIdx(idx, r)
-		}
+	for i := 0; i < res.n(); i++ {
+		r := res.row(i)
+		k := s.keyOfIdx(idx, r)
 		if _, exists := out[k]; exists {
 			dup = true
 		} else {
 			order = append(order, k)
 		}
-		out[k] = m
+		out[k] = cloneRowBytes(r)
 	}
 	return out, order, dup
 }
 
 // liveOrder returns the keys of the current rows in first-seen order, dropping
 // keys that have since been removed (incremental maintenance removes lazily).
-func (s *liveState) liveOrder() []string {
+func (s *liveState) liveOrder() []any {
 	if s.orderClean {
 		return s.order
 	}
-	seen := make(map[string]bool, len(s.rows))
+	seen := make(map[any]bool, len(s.rows))
 	out := s.order[:0]
 	for _, k := range s.order {
 		if _, ok := s.rows[k]; ok && !seen[k] {
@@ -475,34 +575,63 @@ func (s *liveState) liveOrder() []string {
 	return out
 }
 
+// liveRowMap materialises one positional row as the public map shape,
+// with the same keys the map-based state held (columns past the row's
+// width are absent, not nil).
+func liveRowMap(cols []string, row []any) map[string]any {
+	m := make(map[string]any, len(cols))
+	for i, c := range cols {
+		if i < len(row) {
+			m[c] = row[i]
+		}
+	}
+	return m
+}
+
 func (s *liveState) rowsInOrder() []map[string]any {
 	order := s.liveOrder()
 	out := make([]map[string]any, 0, len(order))
 	for _, k := range order {
-		out = append(out, s.rows[k])
+		out = append(out, liveRowMap(s.cols, s.rows[k]))
+	}
+	return out
+}
+
+// valuesInOrder is the typed snapshot: positional row copies carved
+// from one slab, so the event owns its rows outright.
+func (s *liveState) valuesInOrder() [][]any {
+	order := s.liveOrder()
+	width := len(s.cols)
+	slab := make([]any, len(order)*width)
+	out := make([][]any, len(order))
+	for i, k := range order {
+		row := slab[i*width : (i+1)*width]
+		copy(row, s.rows[k])
+		out[i] = row
 	}
 	return out
 }
 
 // diff compares the new result with the stored one, updates the stored one and
 // returns the events: removals first, then updates, then additions.
-func (s *liveState) diff(cols []string, rows [][]any) []LiveEvent {
-	next, order := s.index(cols, rows)
+func (s *liveState) diff(res liveResult) []LiveEvent {
+	cols := res.cols
+	next, order := s.index(res)
 	var removed, updated, added []LiveEvent
 	for _, k := range s.liveOrder() {
 		old := s.rows[k]
 		cur, ok := next[k]
 		if !ok {
-			removed = append(removed, LiveEvent{Type: LiveRemoved, Key: k, Row: old, Reason: "filter_mismatch"})
+			removed = append(removed, LiveEvent{Type: LiveRemoved, Key: liveKeyString(k), Row: liveRowMap(s.cols, old), Reason: "filter_mismatch"})
 			continue
 		}
-		if changes := rowChanges(old, cur); len(changes) > 0 {
-			updated = append(updated, LiveEvent{Type: LiveUpdated, Key: k, Row: cur, Changes: changes})
+		if changes := rowChanges(s.cols, old, cols, cur); len(changes) > 0 {
+			updated = append(updated, LiveEvent{Type: LiveUpdated, Key: liveKeyString(k), Row: liveRowMap(cols, cur), Changes: changes})
 		}
 	}
 	for _, k := range order {
 		if _, ok := s.rows[k]; !ok {
-			added = append(added, LiveEvent{Type: LiveAdded, Key: k, Row: next[k]})
+			added = append(added, LiveEvent{Type: LiveAdded, Key: liveKeyString(k), Row: liveRowMap(cols, next[k])})
 		}
 	}
 	s.rows, s.order, s.cols = next, order, cols
@@ -510,14 +639,45 @@ func (s *liveState) diff(cols []string, rows [][]any) []LiveEvent {
 	return append(out, added...)
 }
 
-func rowChanges(old, cur map[string]any) map[string]LiveChange {
+// rowChanges lists the columns of cur whose value differs from old.
+// Columns only in old are not reported, matching the map-based diff
+// (which iterated the new row's keys).
+func rowChanges(oldCols []string, old []any, cols []string, cur []any) map[string]LiveChange {
 	var changes map[string]LiveChange
-	for c, v := range cur {
-		if !changeValueEqual(old[c], v) {
+	sameCols := len(oldCols) == len(cols)
+	if sameCols {
+		for i := range cols {
+			if oldCols[i] != cols[i] {
+				sameCols = false
+				break
+			}
+		}
+	}
+	var oldIdx map[string]int
+	if !sameCols {
+		oldIdx = make(map[string]int, len(oldCols))
+		for i, c := range oldCols {
+			oldIdx[c] = i
+		}
+	}
+	for i, c := range cols {
+		if i >= len(cur) {
+			break
+		}
+		var ov, cv any
+		if sameCols {
+			if i < len(old) {
+				ov = old[i]
+			}
+		} else if j, ok := oldIdx[c]; ok && j < len(old) {
+			ov = old[j]
+		}
+		cv = cur[i]
+		if !changeValueEqual(ov, cv) {
 			if changes == nil {
 				changes = map[string]LiveChange{}
 			}
-			changes[c] = LiveChange{Old: old[c], New: v}
+			changes[c] = LiveChange{Old: ov, New: cv}
 		}
 	}
 	return changes
@@ -561,6 +721,12 @@ type livePlan struct {
 	args  []any
 	cols  []liveOutCol
 	owned interface{} // keeps the parsed AST alive
+	// norm is the evaluation row map, reused across project calls.
+	// applyChange runs on the live query's single goroutine, and
+	// expression evaluation only reads the map.
+	norm map[string]any
+	// keyIdx resolves the state's key columns into cols positions.
+	keyIdx []int
 }
 
 func (d *DB) simpleLivePlan(query string, args []any, cols []string, state *liveState) *livePlan {
@@ -635,9 +801,15 @@ func (d *DB) simpleLivePlan(query string, args []any, cols []string, state *live
 }
 
 // project evaluates the query on one table row: whether it passes the filter,
-// and the output row.
-func (p *livePlan) project(row map[string]any) (map[string]any, bool, error) {
-	norm := make(map[string]any, len(row)*3)
+// and the output row, positional in p.cols order (which is the snapshot's
+// column order).
+func (p *livePlan) project(row map[string]any) ([]any, bool, error) {
+	if p.norm == nil {
+		p.norm = make(map[string]any, len(row)*3)
+	} else {
+		clear(p.norm)
+	}
+	norm := p.norm
 	for k, v := range row {
 		n := catalog.Normalize(k)
 		norm[n] = v
@@ -655,48 +827,42 @@ func (p *livePlan) project(row map[string]any) (map[string]any, bool, error) {
 			return nil, false, nil
 		}
 	}
-	out := make(map[string]any, len(p.cols))
-	for _, c := range p.cols {
+	out := make([]any, len(p.cols))
+	for i, c := range p.cols {
 		if c.expr == nil {
-			out[c.name] = cloneChangeValue(row[c.src])
+			out[i] = cloneChangeValue(row[c.src])
 			continue
 		}
 		v, err := evalExpr(c.expr, norm, &binder{args: p.args})
 		if err != nil {
 			return nil, false, err
 		}
-		out[c.name] = v
+		out[i] = v
 	}
 	return out, true, nil
 }
 
-func (s *liveState) keyOfMap(row map[string]any) string {
-	if len(s.keyCols) == 1 {
-		kc := s.keyCols[0]
-		if v, ok := row[kc]; ok {
-			return formatKeyValue(v)
-		}
-		for c, v := range row {
-			if strings.EqualFold(c, kc) {
-				return formatKeyValue(v)
+// keyOfProjected is the typed state key of a projected row. The plan's
+// columns are the state's columns in order, so key positions resolve
+// once against them. A key column missing from the projection (the
+// plan check normally prevents this) keys as the old map form did:
+// the empty string for a single key.
+func (p *livePlan) keyOfProjected(state *liveState, row []any) any {
+	if p.keyIdx == nil {
+		p.keyIdx = make([]int, len(state.keyCols))
+		for i, kc := range state.keyCols {
+			p.keyIdx[i] = -1
+			for j, c := range p.cols {
+				if strings.EqualFold(c.name, kc) {
+					p.keyIdx[i] = j
+				}
 			}
 		}
+	}
+	if len(p.keyIdx) == 1 && p.keyIdx[0] < 0 {
 		return ""
 	}
-	var b strings.Builder
-	for i, kc := range s.keyCols {
-		if i > 0 {
-			b.WriteByte(0x1f)
-		}
-		part := ""
-		for c, v := range row {
-			if strings.EqualFold(c, kc) {
-				part = formatKeyValue(v)
-			}
-		}
-		b.WriteString(part)
-	}
-	return b.String()
+	return state.keyOfIdx(p.keyIdx, row)
 }
 
 // applyChange folds one committed row change into the state and returns the
@@ -705,8 +871,8 @@ func (s *liveState) keyOfMap(row map[string]any) string {
 func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, error) {
 	p := l.plan
 	var out []LiveEvent
-	var afterKey string
-	var after map[string]any
+	var afterKey any
+	var after []any
 	matches := false
 	if ev.After != nil {
 		var err error
@@ -715,7 +881,7 @@ func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, 
 			return nil, err
 		}
 		if matches {
-			afterKey = state.keyOfMap(after)
+			afterKey = p.keyOfProjected(state, after)
 		}
 	}
 	// The old version leaves the result when its key changed or the row was deleted.
@@ -723,9 +889,9 @@ func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, 
 		if before, was, err := p.project(ev.Before); err != nil {
 			return nil, err
 		} else if was {
-			bk := state.keyOfMap(before)
-			if _, present := state.rows[bk]; present && (!matches || bk != afterKey) {
-				out = append(out, LiveEvent{Type: LiveRemoved, Key: bk, Row: state.rows[bk], Reason: "filter_mismatch"})
+			bk := p.keyOfProjected(state, before)
+			if old, present := state.rows[bk]; present && (!matches || bk != afterKey) {
+				out = append(out, LiveEvent{Type: LiveRemoved, Key: liveKeyString(bk), Row: liveRowMap(state.cols, old), Reason: "filter_mismatch"})
 				delete(state.rows, bk)
 				state.orderClean = false
 			}
@@ -734,9 +900,9 @@ func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, 
 	if ev.After != nil && !matches {
 		// A row that no longer matches (its key is unknown from the projection
 		// when it was filtered out): find it by the unprojected key columns.
-		if k := p.rawKey(state, ev.After); k != "" {
+		if k, found := p.rawKey(state, ev.After); found {
 			if old, present := state.rows[k]; present {
-				out = append(out, LiveEvent{Type: LiveRemoved, Key: k, Row: old, Reason: "filter_mismatch"})
+				out = append(out, LiveEvent{Type: LiveRemoved, Key: liveKeyString(k), Row: liveRowMap(state.cols, old), Reason: "filter_mismatch"})
 				delete(state.rows, k)
 				state.orderClean = false
 			}
@@ -748,30 +914,28 @@ func (l *LiveQuery) applyChange(state *liveState, ev ChangeEvent) ([]LiveEvent, 
 		case !present:
 			state.rows[afterKey] = after
 			state.order = append(state.order, afterKey)
-			out = append(out, LiveEvent{Type: LiveAdded, Key: afterKey, Row: after})
+			out = append(out, LiveEvent{Type: LiveAdded, Key: liveKeyString(afterKey), Row: liveRowMap(state.cols, after)})
 		default:
-			if changes := rowChanges(old, after); len(changes) > 0 {
+			if changes := rowChanges(state.cols, old, state.cols, after); len(changes) > 0 {
 				state.rows[afterKey] = after
-				out = append(out, LiveEvent{Type: LiveUpdated, Key: afterKey, Row: after, Changes: changes})
+				out = append(out, LiveEvent{Type: LiveUpdated, Key: liveKeyString(afterKey), Row: liveRowMap(state.cols, after), Changes: changes})
 			}
 		}
 	}
 	return out, nil
 }
 
-// rawKey computes the row key from a table row whose projection was filtered
-// out, using the key columns' source columns.
-func (p *livePlan) rawKey(state *liveState, row map[string]any) string {
-	var b strings.Builder
+// rawKey computes the typed row key from a table row whose projection
+// was filtered out, using the key columns' source columns. found is
+// false when a key column cannot be resolved; unlike the old string
+// form, a legitimately empty-string key is found and removed.
+func (p *livePlan) rawKey(state *liveState, row map[string]any) (any, bool) {
+	parts := make([]any, len(state.keyCols))
 	for i, kc := range state.keyCols {
-		if i > 0 {
-			b.WriteByte(0x1f)
-		}
 		found := false
-		part := ""
 		for _, c := range p.cols {
 			if strings.EqualFold(c.name, kc) && c.expr == nil {
-				part = formatKeyValue(row[c.src])
+				parts[i] = row[c.src]
 				found = true
 			}
 		}
@@ -784,18 +948,27 @@ func (p *livePlan) rawKey(state *liveState, row map[string]any) string {
 						norm[catalog.Normalize(k)] = v
 					}
 					if v, err := evalExpr(c.expr, norm, &binder{args: p.args}); err == nil {
-						part = formatKeyValue(v)
+						parts[i] = v
 						found = true
 					}
 				}
 			}
 		}
 		if !found {
-			return ""
+			return nil, false
 		}
-		b.WriteString(part)
 	}
-	return b.String()
+	if len(parts) == 1 {
+		return liveKey(parts[0]), true
+	}
+	var b strings.Builder
+	for i, part := range parts {
+		if i > 0 {
+			b.WriteByte(0x1f)
+		}
+		b.WriteString(formatKeyValue(part))
+	}
+	return b.String(), true
 }
 
 func (l *LiveQuery) runIncremental(ctx context.Context, state *liveState) {
@@ -819,12 +992,12 @@ func (l *LiveQuery) runIncremental(ctx context.Context, state *liveState) {
 			if d := l.sub.Dropped(); d != lastDropped {
 				// Events were lost: re-run the query once and diff.
 				lastDropped = d
-				cur, cols, err := l.evaluate(ctx)
+				cur, err := l.evaluate(ctx)
 				if err != nil {
 					l.fail(ctx, err)
 					return
 				}
-				events = append(events, state.diff(cols, cur)...)
+				events = append(events, state.diff(cur)...)
 			}
 			for _, e := range events {
 				e.TxID = ev.TxID

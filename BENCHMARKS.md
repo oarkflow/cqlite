@@ -637,3 +637,41 @@ search floor (~4 allocs/row scalar-call plumbing), branch diff
 (record decode), import CSV (field strings), live snapshot (map API).
 Insert batch/upsert/triggered insert are commit/WAL-bound and barely
 moved. Rerun on target hardware before quoting ns/op.
+
+## Heavy-items pass — 2026-12-22 (shared VM, Go 1.25.5)
+
+Before/after `-benchmem` on the same machine; allocs/B exact, ns/op
+directional. Baselines are v2.6.0 numbers (worker-measured where noted).
+
+| Benchmark | Before allocs/B | After allocs/B |
+|---|---:|---:|
+| graph filter-count (25k edges) | 690,213 / 39.6 MB | 27 / 1.13 MB |
+| shard GatherFallback | 326,793 / 43.4 MB | 112,120 / 21.2 MB |
+| SyncReplicate1000Changes | 134,597 / 11.5 MB | 51,968 / 5.3 MB |
+| EventsConsume1Worker | 89,929 / 39.0 MB | 37,791 / 3.3 MB |
+| SearchTextScan5k (SQL) | 20,058 / 1.76 MB | 5,059 / 1.50 MB |
+| SearchSimilarity32dScan5k (SQL) | 20,062 / 1.77 MB | 5,062 / 1.51 MB |
+| SearchFuzzyScan5k (SQL) | 10,066 / 1.60 MB | 67 / 1.33 MB |
+| Search typed batch (new API) | — | 0 allocs/row |
+| BranchDiffAndMerge | 96,819 / 10.1 MB | 42,115 / 7.5 MB |
+| ImportCSV10k | 60,168 / 6.3 MB | ~50,151 / 6.1 MB (10x) |
+| LiveSnapshot10k (map API) | 29,987 / 4.75 MB | 20,086 / 4.81 MB |
+| Live typed snapshot (opt-in) | — | 84 / 1.94 MB |
+| CoreUpsert | 65 / 26,676 B | 45 / ~5.7 KB |
+| CoreUpsertWithTrigger | 102 / 44,239 B | 82 / 40,053 B |
+| CoreInsertBatch100InTx | 347 / 61,484 B | ~307 / ~35.9 KB |
+| WAL bytes, 5k batch + 200 upserts | 215,282 | 165,310 |
+| Checkpoint bytes written (1st) | ~448,908 | ~229,485 |
+
+Still heavy, honestly: shard gather floor is pull materialization +
+text clones + per-row Exec (core needs bulk positioned insert /
+no-clone bind / ephemeral scratch); sync/events floor is core
+statement clone per autocommit write + trigger firing ~60 allocs/row
+where not batched; search SQL floor 1 alloc/row result boxing plus
+per-row vals map in scan caller; branch one base decode per
+Diff/Merge cycle + merge Execs; CSV ~5 allocs/row core insert floor;
+live map snapshot 2 allocs/row by API shape; graph count bytes are
+core flat []any scan materialization. `WHERE pk IN (...)` with
+mostly-absent values and concurrent RETURNING capture were found
+unsafe/slow in core; RETURNING is fixed (serialized), IN-absent is
+avoided by sync and remains a core planner item.

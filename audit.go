@@ -2,6 +2,7 @@ package cqlite
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -86,21 +87,22 @@ func (d *DB) auditEvent(ev AuditEvent) {
 // event's hash. The encoding is canonical (UTC RFC3339Nano time, explicit
 // field separators) so VerifyAuditLog can recompute it from the stored JSON.
 func auditEventHash(prevHash string, ev AuditEvent) string {
-	h := sha256.New()
-	io.WriteString(h, prevHash)
-	h.Write([]byte{0})
-	io.WriteString(h, ev.Time.UTC().Format(time.RFC3339Nano))
-	h.Write([]byte{0})
-	io.WriteString(h, ev.Action)
-	h.Write([]byte{0})
-	io.WriteString(h, ev.SQL)
-	h.Write([]byte{0})
-	io.WriteString(h, strconv.FormatInt(ev.RowsAffected, 10))
-	h.Write([]byte{0})
-	io.WriteString(h, ev.Err)
-	h.Write([]byte{0})
-	io.WriteString(h, strconv.FormatInt(int64(ev.Duration), 10))
-	return hex.EncodeToString(h.Sum(nil))
+	b := make([]byte, 0, len(prevHash)+len(ev.Action)+len(ev.SQL)+len(ev.Err)+64)
+	b = append(b, prevHash...)
+	b = append(b, 0)
+	b = ev.Time.UTC().AppendFormat(b, time.RFC3339Nano)
+	b = append(b, 0)
+	b = append(b, ev.Action...)
+	b = append(b, 0)
+	b = append(b, ev.SQL...)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, ev.RowsAffected, 10)
+	b = append(b, 0)
+	b = append(b, ev.Err...)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, int64(ev.Duration), 10)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +120,7 @@ type FileAuditLogger struct {
 	prevHash string
 	err      error // first write error, if any
 	closed   bool
+	buf      bytes.Buffer // reused JSON line buffer, under mu
 }
 
 // NewFileAuditLogger opens (creating if needed) the audit log at path. If
@@ -189,13 +192,12 @@ func (l *FileAuditLogger) LogAudit(ev AuditEvent) {
 	}
 	ev.PrevHash = l.prevHash
 	ev.Hash = auditEventHash(l.prevHash, ev)
-	line, err := json.Marshal(ev)
-	if err != nil {
+	l.buf.Reset()
+	if err := json.NewEncoder(&l.buf).Encode(ev); err != nil {
 		l.err = err
 		return
 	}
-	line = append(line, '\n')
-	if _, err := l.file.Write(line); err != nil {
+	if _, err := l.file.Write(l.buf.Bytes()); err != nil {
 		l.err = err
 		return
 	}

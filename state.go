@@ -42,6 +42,11 @@ func (a *positionArena) alloc(width int) []any {
 			if width <= maxInt/1024 {
 				a.chunkCap = width * 1024
 			}
+			// Cap the slab: a wide table's arena otherwise retains
+			// width*1024 interface words (megabytes) per table clone.
+			if a.chunkCap > 4096 {
+				a.chunkCap = 4096
+			}
 			if a.chunkCap < capacity {
 				a.chunkCap = capacity
 			}
@@ -276,7 +281,11 @@ func (s persistedState) clone() persistedState {
 			pendingCapHint: data.pendingCapHint,
 		}
 		if len(data.lazyRecords) > 0 {
-			td.lazyRecords = append([]pager.Record(nil), data.lazyRecords...)
+			// Records are read-only once loaded (materializeLazy only
+			// drops the slice header on its own tableData), so clones
+			// share them cap-limited instead of copying O(rows) headers
+			// on every transaction begin / commit snapshot.
+			td.lazyRecords = data.lazyRecords[:len(data.lazyRecords):len(data.lazyRecords)]
 		}
 		td.lazyPath = data.lazyPath
 		td.lazyPageSize = data.lazyPageSize
@@ -311,6 +320,93 @@ func (s persistedState) clone() persistedState {
 		td.pendingLast = data.pendingLast
 		td.pendingAsc = data.pendingAsc
 		data.pendingShared = len(data.Pending) > 0
+		out.Tables[name] = td
+	}
+	return out
+}
+
+// cloneWithBase clones the state for a transaction's writes plus the
+// read-only base snapshot conflict detection diffs against. The base is
+// only ever read through diffTableData (Rows + Pending), so it needs no
+// catalog copy, no index trees and no second row-store Fork: it shares
+// the writes clone's chunks through its own chunk-pointer slice. Writes
+// copy a chunk before modifying it (the Fork already revoked ownership),
+// and the separate chunk slice means ownChunk/Append/Truncate on the
+// writes side can never rewrite the base's view. This halves the
+// per-Begin clone cost, which was O(tables + catalog) twice.
+func (s persistedState) cloneWithBase() (writes, base persistedState) {
+	writes = s.clone()
+	base = persistedState{
+		NextTx:  s.NextTx,
+		Pragmas: s.Pragmas,
+		Tables:  make(map[string]*tableData, len(writes.Tables)),
+		mgr:     s.mgr,
+	}
+	for name, data := range writes.Tables {
+		td := &tableData{
+			Rows: rowStore{
+				chunks: append([]*rowChunk(nil), data.Rows.chunks...),
+				n:      data.Rows.n,
+				id:     data.Rows.id,
+				mgr:    data.Rows.mgr,
+			},
+			Pending:       data.Pending[:len(data.Pending):len(data.Pending)],
+			baseRows:      data.baseRows,
+			deferRuntime:  true,
+			pendingShared: len(data.Pending) > 0,
+			lazyPath:      data.lazyPath,
+			lazyPageSize:  data.lazyPageSize,
+			lazyCount:     data.lazyCount,
+			lazyOpts:      data.lazyOpts,
+		}
+		if len(data.lazyRecords) > 0 {
+			td.lazyRecords = data.lazyRecords[:len(data.lazyRecords):len(data.lazyRecords)]
+		}
+		base.Tables[name] = td
+	}
+	return writes, base
+}
+
+// snapshotForDiff is the commit path's "before" state: it is only read
+// (delta-WAL diff, write-set diff, CDC diff) while the writer lock is
+// held and the live state is not mutated until the commit is applied, so
+// it shares the catalog and row chunks instead of cloning them. Table
+// structs are copied so lazy materialization during the diff cannot
+// disturb the live tableData, and each row store gets its own
+// chunk-pointer slice. It must never be executed against or restored
+// as the live state (that is what clone is for).
+func (s persistedState) snapshotForDiff() persistedState {
+	out := persistedState{
+		Catalog: s.Catalog,
+		NextTx:  s.NextTx,
+		Pragmas: s.Pragmas,
+		Tables:  make(map[string]*tableData, len(s.Tables)),
+		mgr:     s.mgr,
+	}
+	for name, data := range s.Tables {
+		if data == nil {
+			out.Tables[name] = nil
+			continue
+		}
+		td := &tableData{
+			Rows: rowStore{
+				chunks: append([]*rowChunk(nil), data.Rows.chunks...),
+				n:      data.Rows.n,
+				id:     data.Rows.id,
+				mgr:    data.Rows.mgr,
+			},
+			Pending:       data.Pending[:len(data.Pending):len(data.Pending)],
+			baseRows:      data.baseRows,
+			deferRuntime:  data.deferRuntime,
+			pendingShared: len(data.Pending) > 0,
+			lazyPath:      data.lazyPath,
+			lazyPageSize:  data.lazyPageSize,
+			lazyCount:     data.lazyCount,
+			lazyOpts:      data.lazyOpts,
+		}
+		if len(data.lazyRecords) > 0 {
+			td.lazyRecords = data.lazyRecords[:len(data.lazyRecords):len(data.lazyRecords)]
+		}
 		out.Tables[name] = td
 	}
 	return out

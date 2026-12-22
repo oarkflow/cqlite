@@ -38,6 +38,9 @@ func raiseSignal(action, message string) error {
 var (
 	trigBindings sync.Map // goroutine id -> map[string]map[string]any
 	trigActive   atomic.Int64
+	// trigScopePool recycles OLD/NEW scope maps: a trigger firing per
+	// row otherwise allocates one map per row change.
+	trigScopePool = sync.Pool{New: func() any { return make(map[string]map[string]any, 2) }}
 )
 
 // goroutineID returns the current goroutine's id (never reused within a process).
@@ -102,7 +105,7 @@ func triggerLookup(b *binder, qualifier, name string) (any, bool) {
 func withTriggerRows(s *persistedState, oldRow, newRow map[string]any) func() {
 	id := goroutineID()
 	prev, hadPrev := trigBindings.Load(id)
-	scope := make(map[string]map[string]any, 2)
+	scope := trigScopePool.Get().(map[string]map[string]any)
 	if oldRow != nil {
 		scope["old"] = oldRow
 	}
@@ -126,6 +129,8 @@ func withTriggerRows(s *persistedState, oldRow, newRow map[string]any) func() {
 			trigBindings.Delete(id)
 		}
 		trigActive.Add(-1)
+		clear(scope)
+		trigScopePool.Put(scope)
 	}
 }
 
@@ -343,13 +348,13 @@ func updateOfTouches(triggerCols, changedCols []string) bool {
 		// The caller could not determine the changed columns; fire conservatively.
 		return true
 	}
-	changed := make(map[string]struct{}, len(changedCols))
-	for _, c := range changedCols {
-		changed[catalog.Normalize(c)] = struct{}{}
-	}
+	// Both lists are short and already normalized by their producers;
+	// EqualFold covers any casing difference without a map allocation.
 	for _, c := range triggerCols {
-		if _, ok := changed[catalog.Normalize(c)]; ok {
-			return true
+		for _, changed := range changedCols {
+			if strings.EqualFold(c, changed) {
+				return true
+			}
 		}
 	}
 	return false
@@ -511,7 +516,15 @@ func tableHasTriggers(s *persistedState, table, event string) bool {
 	if s == nil || s.Catalog.Triggers == nil {
 		return false
 	}
-	return len(s.Catalog.TriggersFor(table, event)) > 0
+	// Scan without TriggersFor's sorted-name slice allocation: this runs
+	// per row change / per DML statement.
+	table = catalog.Normalize(table)
+	for _, tr := range s.Catalog.Triggers {
+		if tr.Table == table && tr.Event == event {
+			return true
+		}
+	}
+	return false
 }
 
 // changedColumns returns the normalized column names a SET clause assigns.

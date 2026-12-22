@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 2.7.0 — heavy-items pass (remaining BENCHMARKS.md floors)
+
+- Graph filter-count: typed zero-alloc JSON property scanner + flat
+  scans, 690,213 -> 27 allocs; general SQL fallback for unprovable
+  shapes. Note: fast count uses two scans (separate statements, same
+  precedent as ShortestPath); explicit BEGIN is respected.
+- Shard gather fallback: single-row fast positioned INSERT in one
+  uncommitted scratch transaction (multi-row VALUES took the general
+  path), 326,793 -> 112,120 allocs; wide tables (>32 cols) now gather.
+- Sync/events: batched apply/claim/ack, 134,597 -> 51,968 and
+  89,929 -> 37,791 allocs; per-entry fallback where batching is not
+  provably equivalent.
+- Search: direct scalar dispatch, SQL scan 20,058 -> 5,059 allocs
+  (1/row result-boxing floor), fuzzy 10,066 -> 67; typed batch API
+  (TextScores/Similarities) 0 allocs/row. User function overrides win.
+- Branch diff/merge 96,819 -> 42,115 allocs; live snapshot
+  29,987 -> 20,086, opt-in typed snapshot 84 allocs; CSV import
+  in-place scanner with arena-safe field handling.
+- WAL/insert: checkpoint rotates WAL by rename instead of copy,
+  catalog JSON out of per-insert records, rowStore tail-chunk claim
+  COW (upsert B/op -75%), encoder append variant. Synchronous-mode
+  durability guarantees unchanged, crash/recovery tested.
+- Bug fixes: concurrent RETURNING writes serialized (capture slot was
+  shared); parameterized INSERT ... RETURNING now returns rows (fast
+  insert path ignored RETURNING); empty-string live key removal event.
+
 ## 2.6.0 — allocation/performance pass over BENCHMARKS.md
 
 - Columnar aggregates/group-by/append are O(groups+output) allocations

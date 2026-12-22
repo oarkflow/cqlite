@@ -9,9 +9,11 @@ import (
 )
 
 // violation is a unique constraint a row being inserted would break, with the
-// position in data.Rows of the existing row it collides with.
+// position in data.Rows of the existing row it collides with. Single-column
+// constraints carry col instead of a one-element cols slice allocation.
 type violation struct {
 	cols []string
+	col  string
 	pos  int
 }
 
@@ -21,7 +23,15 @@ type violation struct {
 func violations(s *persistedState, t *catalog.Table, data *tableData, incoming map[string]any) ([]violation, error) {
 	var out []violation
 	if data.rowids == nil || data.indexes == nil || data.deferRuntime {
-		data.rebuildRuntime(t)
+		if data.canFoldPending() && len(data.lazyRecords) == 0 && data.lazyPath == "" {
+			// Trees already describe Rows: fold staged rows in instead
+			// of rebuilding every index from the whole table.
+			data.materializePending(t)
+			data.deferRuntime = false
+			data.treesValid = false
+		} else {
+			data.rebuildRuntime(t)
+		}
 	}
 	live := func(pos int) (rowVersion, bool) {
 		if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
@@ -30,7 +40,9 @@ func violations(s *persistedState, t *catalog.Table, data *tableData, incoming m
 		return data.Rows.At(pos), true
 	}
 	lowest := func(positions []int, ok func(rowVersion) bool) (int, bool) {
-		sort.Ints(positions)
+		if len(positions) > 1 {
+			sort.Ints(positions)
+		}
 		for _, p := range positions {
 			if r, isLive := live(p); isLive && ok(r) {
 				return p, true
@@ -45,7 +57,7 @@ func violations(s *persistedState, t *catalog.Table, data *tableData, incoming m
 			if id, isInt := asInt(v); isInt {
 				if pos, found := data.lookupRowID(id); found {
 					if _, isLive := live(pos); isLive {
-						out = append(out, violation{cols: []string{pk}, pos: pos})
+						out = append(out, violation{col: pk, pos: pos})
 					}
 				}
 			}
@@ -75,7 +87,7 @@ func violations(s *persistedState, t *catalog.Table, data *tableData, incoming m
 		if pos, found := lowest(positions, func(r rowVersion) bool {
 			return valuesEqual(rowColumn(t, r, col.Name), v, col.Collation)
 		}); found {
-			out = append(out, violation{cols: []string{col.Name}, pos: pos})
+			out = append(out, violation{col: col.Name, pos: pos})
 		}
 	}
 	// 3. Declared unique indexes.
@@ -103,7 +115,7 @@ func violations(s *persistedState, t *catalog.Table, data *tableData, incoming m
 // row whatever it collides with.
 func upsertRow(vs []violation, target []*ast.Ident) (pos int, ok bool) {
 	for _, v := range vs {
-		if targetMatches(target, v.cols) {
+		if targetMatches(target, v) {
 			return v.pos, true
 		}
 	}
@@ -112,19 +124,30 @@ func upsertRow(vs []violation, target []*ast.Ident) (pos int, ok bool) {
 
 // targetMatches reports whether an ON CONFLICT target names exactly the columns
 // of a violated constraint. An empty target matches every constraint.
-func targetMatches(target []*ast.Ident, cols []string) bool {
+func targetMatches(target []*ast.Ident, v violation) bool {
 	if len(target) == 0 {
 		return true
+	}
+	cols := v.cols
+	if cols == nil {
+		if len(target) != 1 {
+			return false
+		}
+		return strings.EqualFold(target[0].Unquoted, v.col)
 	}
 	if len(target) != len(cols) {
 		return false
 	}
-	want := map[string]bool{}
-	for _, c := range cols {
-		want[strings.ToLower(c)] = true
-	}
+	// Constraint column lists are short: match without a map allocation.
 	for _, id := range target {
-		if !want[strings.ToLower(id.Unquoted)] {
+		found := false
+		for _, c := range cols {
+			if strings.EqualFold(id.Unquoted, c) {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return false
 		}
 	}

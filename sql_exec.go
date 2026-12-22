@@ -230,7 +230,7 @@ func fastDirectDML(s *persistedState, stmt ast.Statement, args []any) (Result, b
 	}
 	s.materializePending()
 	upd, ok := stmt.(*ast.UpdateStmt)
-	if !ok || len(upd.Set) != 1 || len(upd.From) > 0 || upd.With != nil {
+	if !ok || len(upd.Set) != 1 || len(upd.From) > 0 || upd.With != nil || len(upd.Returning) > 0 {
 		return Result{}, false, nil
 	}
 	name, err := tableNameFromRefs(upd.Tables)
@@ -784,6 +784,7 @@ func fastInsertDML(s *persistedState, st *ast.InsertStmt, args []any) (Result, b
 	if rowid >= t.NextRowID {
 		t.NextRowID = rowid + 1
 	}
+	collectReturning(s, t, st.Returning, row, rowid)
 	return Result{RowsAffected: 1, LastInsertID: rowid}, true, nil
 }
 
@@ -8817,8 +8818,8 @@ func evalBinaryCollate(left, right any, op lexer.TokenType, collate string) (any
 		if err != nil {
 			return nil, err
 		}
-		if number, ok := value.(float64); ok {
-			return normalizeSQLiteFloat(number), nil
+		if number, ok := value.(float64); ok && math.IsNaN(number) {
+			return nil, nil
 		}
 		return value, nil
 	case lexer.AMPERSAND, lexer.PIPE, lexer.LSHIFT, lexer.RSHIFT:
@@ -8946,8 +8947,8 @@ func evalFunc(fn *ast.FuncCall, row map[string]any, b *binder) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if number, ok := value.(float64); ok {
-		return normalizeSQLiteFloat(number), nil
+	if number, ok := value.(float64); ok && math.IsNaN(number) {
+		return nil, nil
 	}
 	return value, nil
 }
@@ -9056,6 +9057,139 @@ func callScalarFuncDirect(name string, a0, a1, a2, a3 any, n int) (value any, ha
 		if n <= 1 {
 			return nil, true, nil
 		}
+	case "text_score", "similarity", "hybrid_score", "fuzzy_match", "levenshtein":
+		return callSearchFuncDirect(name, a0, a1, a2, a3, n)
+	}
+	return nil, false, nil
+}
+
+// callSearchFuncDirect is the search.go scalar functions (registered in
+// its init) without the argument slice: the slice path cost an extra
+// allocation per row on top of boxing the result. Semantics — arity
+// errors, NULL handling, types, fallbacks — mirror fnTextScore and
+// friends exactly, and the typed API in search.go. The functions are
+// registered, not built in, so a user override (or unregister) of the
+// name must win: unless the registry still holds the original function,
+// handled is false and the caller takes the slice path.
+func callSearchFuncDirect(name string, a0, a1, a2, a3 any, n int) (value any, handled bool, err error) {
+	var orig ScalarFunc
+	switch name {
+	case "text_score":
+		orig = fnTextScore
+	case "similarity":
+		orig = fnSimilarity
+	case "hybrid_score":
+		orig = fnHybridScore
+	case "fuzzy_match":
+		orig = fnFuzzyMatch
+	case "levenshtein":
+		orig = fnLevenshtein
+	}
+	registered, ok := userFuncs.Load(name)
+	if !ok || reflect.ValueOf(registered.(ScalarFunc)).Pointer() != reflect.ValueOf(orig).Pointer() {
+		return nil, false, nil
+	}
+	switch name {
+	case "text_score":
+		if n != 2 {
+			return nil, true, errors.New("text_score expects (text, query)")
+		}
+		if a0 == nil || a1 == nil {
+			return nil, true, nil
+		}
+		switch text := a0.(type) {
+		case string:
+			switch query := a1.(type) {
+			case string:
+				if v, ok := textScoreASCII(text, query); ok {
+					return v, true, nil
+				}
+			case []byte:
+				if v, ok := textScoreASCII(text, query); ok {
+					return v, true, nil
+				}
+			}
+		case []byte:
+			switch query := a1.(type) {
+			case string:
+				if v, ok := textScoreASCII(text, query); ok {
+					return v, true, nil
+				}
+			case []byte:
+				if v, ok := textScoreASCII(text, query); ok {
+					return v, true, nil
+				}
+			}
+		}
+		return textScoreGeneral(textOf(a0), textOf(a1)), true, nil
+	case "similarity":
+		if n != 2 {
+			return nil, true, errors.New("similarity expects (vector, vector)")
+		}
+		if a0 == nil || a1 == nil {
+			return nil, true, nil
+		}
+		a, aok := a0.(string)
+		b, bok := a1.(string)
+		if aok && bok {
+			v, err := similarityText(a, b)
+			return v, true, err
+		}
+		v, err := callScalarFunc("vector_distance_cosine", []any{a0, a1})
+		if err != nil || v == nil {
+			return v, true, err
+		}
+		return 1 - toFloat(v), true, nil
+	case "hybrid_score":
+		if n != 2 && n != 4 {
+			return nil, true, errors.New("hybrid_score expects (s1, s2) or (s1, s2, w1, w2)")
+		}
+		if a0 == nil && a1 == nil {
+			return nil, true, nil
+		}
+		w1, w2 := 1.0, 1.0
+		if n == 4 {
+			w1, w2 = toFloat(a2), toFloat(a3)
+		}
+		if w1 < 0 || w2 < 0 || w1+w2 == 0 {
+			return nil, true, errors.New("hybrid_score weights must be non-negative and not both zero")
+		}
+		return (w1*toFloat(a0) + w2*toFloat(a1)) / (w1 + w2), true, nil
+	case "fuzzy_match":
+		if n != 3 {
+			return nil, true, errors.New("fuzzy_match expects (text, word, max_edits)")
+		}
+		if a0 == nil || a1 == nil {
+			return nil, true, nil
+		}
+		k := int(toInt64(a2))
+		if text, ok := a0.(string); ok {
+			if target, ok := a1.(string); ok {
+				if v, ok := fuzzyASCII(text, target, k); ok {
+					return v, true, nil
+				}
+			}
+		}
+		target := strings.ToLower(textOf(a1))
+		for _, w := range words(textOf(a0)) {
+			if abs(len(w)-len(target)) <= k && levenshtein(w, target) <= k {
+				return int64(1), true, nil
+			}
+		}
+		return int64(0), true, nil
+	case "levenshtein":
+		if n != 2 {
+			return nil, true, errors.New("levenshtein expects (a, b)")
+		}
+		if a0 == nil || a1 == nil {
+			return nil, true, nil
+		}
+		if a, ok := a0.(string); ok {
+			if b, ok := a1.(string); ok && isASCII(a) && isASCII(b) {
+				return int64(levenshteinASCII(a, b)), true, nil
+			}
+		}
+		return int64(levenshtein(strings.ToLower(textOf(a0)), strings.ToLower(textOf(a1)))), true, nil
 	}
 	return nil, false, nil
 }
@@ -9068,8 +9202,8 @@ func callScalarFunc(name string, args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if number, ok := value.(float64); ok {
-		return normalizeSQLiteFloat(number), nil
+	if number, ok := value.(float64); ok && math.IsNaN(number) {
+		return nil, nil
 	}
 	return value, nil
 }

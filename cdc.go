@@ -153,6 +153,10 @@ func (d *DB) emitChanges(oldState, newState persistedState, txid uint64) {
 	defer hub.mu.Unlock()
 	for sub := range hub.subs {
 		for _, ev := range events {
+			if cap(sub.ch) > 0 && len(sub.ch) >= cap(sub.ch) {
+				sub.dropped.Add(1)
+				continue
+			}
 			// Each subscriber gets its own copies of the row maps.
 			ev.Before = cloneChangeValues(ev.Before)
 			ev.After = cloneChangeValues(ev.After)
@@ -441,6 +445,10 @@ func (d *DB) emitSimpleChanges(txid uint64, table string, rollback *simpleDirect
 	defer hub.mu.Unlock()
 	for sub := range hub.subs {
 		for _, ev := range events {
+			if cap(sub.ch) > 0 && len(sub.ch) >= cap(sub.ch) {
+				sub.dropped.Add(1)
+				continue
+			}
 			ev.Before = cloneChangeValues(ev.Before)
 			ev.After = cloneChangeValues(ev.After)
 			select {

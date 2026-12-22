@@ -110,17 +110,17 @@ func (d *DB) WorkflowStatus(ctx context.Context, id int64) (WorkflowInfo, error)
 	if err := d.ensureSys(ctx, "workflows", workflowsDDL); err != nil {
 		return WorkflowInfo{}, err
 	}
-	rows, err := d.queryMaps(ctx, `SELECT id, name, status, next_step, state, error FROM _cq_workflows WHERE id = ?`, id)
+	rows, err := d.Query(ctx, `SELECT name, status, next_step, state, error FROM _cq_workflows WHERE id = ?`, id)
 	if err != nil {
 		return WorkflowInfo{}, err
 	}
-	if len(rows) == 0 {
+	r, ok := rows.Next()
+	if !ok {
 		return WorkflowInfo{}, fmt.Errorf("no workflow %d", id)
 	}
-	r := rows[0]
-	info := WorkflowInfo{ID: id, Name: fmt.Sprint(r["name"]), Status: fmt.Sprint(r["status"]), NextStep: int(toInt64(r["next_step"])), State: decodeJSONMap(r["state"])}
-	if r["error"] != nil {
-		info.Error = fmt.Sprint(r["error"])
+	info := WorkflowInfo{ID: id, Name: strVal(r[0]), Status: strVal(r[1]), NextStep: int(toInt64(r[2])), State: decodeJSONMap(r[3])}
+	if r[4] != nil {
+		info.Error = strVal(r[4])
 	}
 	return info, nil
 }
@@ -153,34 +153,41 @@ func (d *DB) RunWorkflows(ctx context.Context, poll time.Duration) error {
 
 // stepWorkflows advances every runnable instance by one step.
 func (d *DB) stepWorkflows(ctx context.Context) (int, error) {
-	rows, err := d.queryMaps(ctx, `SELECT id FROM _cq_workflows WHERE status = 'running' AND run_after <= ? ORDER BY id`, nowMicros())
+	rows, err := d.Query(ctx, `SELECT id FROM _cq_workflows WHERE status = 'running' AND run_after <= ? ORDER BY id`, nowMicros())
 	if err != nil {
 		return 0, err
 	}
-	for _, r := range rows {
-		if err := d.advanceWorkflow(ctx, toInt64(r["id"])); err != nil {
+	var ids []int64
+	for r, ok := rows.Next(); ok; r, ok = rows.Next() {
+		ids = append(ids, toInt64(r[0]))
+	}
+	for _, id := range ids {
+		if err := d.advanceWorkflow(ctx, id); err != nil {
 			return 0, err
 		}
 	}
-	return len(rows), nil
+	return len(ids), nil
 }
 
 func (d *DB) advanceWorkflow(ctx context.Context, id int64) error {
-	rows, err := d.queryMaps(ctx, `SELECT name, input, state, next_step, attempts FROM _cq_workflows WHERE id = ?`, id)
-	if err != nil || len(rows) == 0 {
+	rows, err := d.Query(ctx, `SELECT name, input, state, next_step, attempts FROM _cq_workflows WHERE id = ?`, id)
+	if err != nil {
 		return err
 	}
-	r := rows[0]
-	name := fmt.Sprint(r["name"])
+	r, ok := rows.Next()
+	if !ok {
+		return nil
+	}
+	name := strVal(r[0])
 	steps, ok := d.workflowSteps(name)
 	if !ok {
 		return nil // defined in another process
 	}
-	wc := &WorkflowContext{ID: id, Name: name, Input: decodeJSONMap(r["input"]), State: decodeJSONMap(r["state"]), DB: d, Attempt: int(toInt64(r["attempts"])) + 1}
+	wc := &WorkflowContext{ID: id, Name: name, Input: decodeJSONMap(r[1]), State: decodeJSONMap(r[2]), DB: d, Attempt: int(toInt64(r[4])) + 1}
 	if wc.State == nil {
 		wc.State = map[string]any{}
 	}
-	idx := int(toInt64(r["next_step"]))
+	idx := int(toInt64(r[3]))
 	if idx >= len(steps) {
 		return d.finishWorkflow(ctx, id, WorkflowCompleted, "", wc.State)
 	}

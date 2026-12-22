@@ -49,6 +49,27 @@ type selectStream struct {
 	scratch    []any
 	keys       []any
 	top        bool // rows is a max-heap of the best keep rows
+	// flat is the current block result rows are carved from, so keeping
+	// a row costs no per-row slice allocation; a new block is allocated
+	// when the current one fills. Segments are cap-limited.
+	flat     []any
+	flatUsed int
+}
+
+// carve returns a cap-limited n-value segment of the flat block,
+// allocating a fresh block when the current one has no room.
+func (h *selectStream) carve(n int) []any {
+	if len(h.flat)-h.flatUsed < n {
+		size := 8192
+		if n > size {
+			size = n
+		}
+		h.flat = make([]any, size)
+		h.flatUsed = 0
+	}
+	seg := h.flat[h.flatUsed : h.flatUsed+n : h.flatUsed+n]
+	h.flatUsed += n
+	return seg
 }
 
 func (h *selectStream) Len() int { return len(h.rows) }
@@ -212,7 +233,9 @@ func (h *selectStream) add(vals map[string]any, _ bool) error {
 	seq := h.seq
 	h.seq++
 	if len(h.st.OrderBy) == 0 {
-		h.rows = append(h.rows, streamRow{out: append([]any(nil), h.scratch...), seq: seq})
+		out := h.carve(len(h.scratch))
+		copy(out, h.scratch)
+		h.rows = append(h.rows, streamRow{out: out, seq: seq})
 		if h.keep >= 0 && int64(len(h.rows)) >= h.keep {
 			return errStopScan // no ORDER BY: the first keep rows are the answer
 		}
@@ -237,7 +260,11 @@ func (h *selectStream) add(vals map[string]any, _ bool) error {
 		heap.Fix(h, 0)
 		return nil
 	}
-	row := streamRow{out: append([]any(nil), h.scratch...), keys: append([]any(nil), h.keys...), seq: seq}
+	out := h.carve(len(h.scratch))
+	copy(out, h.scratch)
+	keys := h.carve(len(h.keys))
+	copy(keys, h.keys)
+	row := streamRow{out: out, keys: keys, seq: seq}
 	if h.top {
 		heap.Push(h, row)
 	} else {

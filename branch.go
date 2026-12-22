@@ -15,8 +15,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/oarkflow/cqlite/internal/catalog"
 )
 
 // Branches.
@@ -37,6 +40,40 @@ type Branch struct {
 	DB   *DB
 	dir  string
 	base string
+	// baseDB caches the read-only handle on the base snapshot.
+	// Opening it per Diff/Merge re-decoded every base row each time
+	// (the snapshot is lazy until first read); the handle is closed
+	// when Merge advances the base or the branch is dropped. A
+	// snapshot through it still refreshes if the base files change.
+	baseMu sync.Mutex
+	baseDB *DB
+}
+
+// openBase returns the cached read-only base handle, opening it on
+// first use. The caller must not close it.
+func (b *Branch) openBase() (*DB, error) {
+	b.baseMu.Lock()
+	defer b.baseMu.Unlock()
+	if b.baseDB != nil {
+		return b.baseDB, nil
+	}
+	base, err := Open(b.base, Options{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	b.baseDB = base
+	return base, nil
+}
+
+// closeBase drops the cached base handle; the next Diff/Merge
+// reopens the (possibly replaced) base snapshot.
+func (b *Branch) closeBase() {
+	b.baseMu.Lock()
+	defer b.baseMu.Unlock()
+	if b.baseDB != nil {
+		b.baseDB.Close()
+		b.baseDB = nil
+	}
 }
 
 const branchesDDL = `CREATE TABLE IF NOT EXISTS _cq_branches (name TEXT PRIMARY KEY, dir TEXT NOT NULL, created INTEGER, expires INTEGER)`
@@ -184,6 +221,7 @@ func (d *DB) Branches(ctx context.Context) ([]string, error) {
 
 // DropBranch deletes a branch and its files.
 func (d *DB) DropBranch(ctx context.Context, b *Branch) error {
+	b.closeBase()
 	if b.DB != nil {
 		b.DB.Close()
 	}
@@ -336,16 +374,20 @@ func (r DiffResult) Counts() (ins, upd, del int) {
 
 // tableSnap is one table's rows keyed by primary key (or by whole-row
 // identity for keyless tables). Rows stay positional ([]any aligned with
-// cols): materialising a map per row, plus JSON-marshalling every row to
-// compare it, made Diff/Merge allocate ~90 objects per unchanged row.
-// Maps are built only for rows that actually changed (RowChange.Before /
-// After and Conflict), which is the public shape.
+// cols), carved from one slab, and single-column primary keys are typed
+// map keys: the previous form ran SELECT * (a result slice per row) and
+// formatted a JSON string key per row, so Diff+Merge over a 5k-row table
+// with 200 changes allocated ~97k objects, almost all for unchanged
+// rows. Maps are built only for rows that actually changed
+// (RowChange.Before / After and Conflict), which is the public shape,
+// and the public JSON key string is formatted only for those rows.
+// Composite and keyless tables keep string keys (see snapKey).
 type tableSnap struct {
 	sql  string
 	idx  string // index signature (names, columns, uniqueness)
 	sig  string // column signature: ALTER TABLE does not rewrite the stored CREATE text
 	pk   []string
-	rows map[string][]any
+	rows map[any][]any
 	cols []string
 }
 
@@ -371,8 +413,12 @@ func snapshotTable(ctx context.Context, d *DB, name string) (*tableSnap, error) 
 	snap := &tableSnap{sql: normalizeSQLText(t.SQL), pk: pkColumns(t)}
 	var sig strings.Builder
 	snap.cols = make([]string, len(t.Columns))
+	generated := false
 	for i, c := range t.Columns {
 		snap.cols[i] = c.Name
+		if c.Generated != "" {
+			generated = true
+		}
 		if i > 0 {
 			sig.WriteByte(',')
 		}
@@ -389,9 +435,118 @@ func snapshotTable(ctx context.Context, d *DB, name string) (*tableSnap, error) 
 	}
 	sort.Strings(idx)
 	snap.idx = strings.Join(idx, ";")
+	pkPos := make([]int, len(snap.pk))
+	for i, c := range snap.pk {
+		pkPos[i] = -1
+		for j, col := range snap.cols {
+			if strings.EqualFold(col, c) {
+				pkPos[i] = j
+				break
+			}
+		}
+	}
+	// The direct path reads stored rows under the read lock, with the
+	// same WAL refresh and runtime materialisation queryLocal does.
+	// It is skipped when a SELECT would not simply return the stored
+	// rows: generated columns (computed on read), a virtual table, an
+	// explicit transaction (its uncommitted state), or policy
+	// enforcement (row filtering / protected tables). It also bypasses
+	// the query audit log and result limit, which a merge must not be
+	// subject to: a truncated snapshot would merge as deletions.
+	if !generated && !(d.enforcing() && !isTrusted(ctx)) {
+		if ok, err := snap.fillDirect(ctx, d, name, t, pkPos); err != nil {
+			return nil, err
+		} else if ok {
+			return snap, nil
+		}
+	}
+	if err := snap.fillQuery(ctx, d, t, pkPos); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+// fillDirect snapshots from the row store. ok is false when the direct
+// path does not apply (explicit transaction, virtual table) and the
+// caller should use fillQuery.
+func (snap *tableSnap) fillDirect(ctx context.Context, d *DB, name string, t *catalog.Table, pkPos []int) (bool, error) {
+	if err := d.checkOpen(); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	d.explicitMu.Lock()
+	inTx := d.explicitTx != nil
+	d.explicitMu.Unlock()
+	if inTx {
+		return false, nil
+	}
+	if err := d.refreshIfWALChanged(ctx); err != nil {
+		return false, err
+	}
+	for {
+		d.mu.RLock()
+		if !d.state.hasDeferredRuntime() {
+			break
+		}
+		d.mu.RUnlock()
+		d.mu.Lock()
+		d.state.ensureRuntime()
+		d.mu.Unlock()
+	}
+	defer d.mu.RUnlock()
+	if _, isVT := hasVirtualTables(&d.state, name); isVT {
+		return false, nil
+	}
+	data := d.state.Tables[catalog.Normalize(name)]
+	width := len(snap.cols)
+	hint := 0
+	if data != nil {
+		for _, row := range data.Rows.All() {
+			if row.Deleted == 0 {
+				hint++
+			}
+		}
+	}
+	snap.rows = make(map[any][]any, hint)
+	var seen map[string]int
+	if len(snap.pk) == 0 {
+		seen = make(map[string]int, hint)
+	}
+	// Rows are copied into one slab: stored Pos slices can be edited
+	// in place by a later write to an owned chunk, so sharing them
+	// would let a concurrent update mutate the snapshot (and race
+	// with the comparison). Values themselves are shared, as they
+	// were through the SELECT * result.
+	slab := make([]any, hint*width)
+	off := 0
+	var keyBuf []byte
+	if data != nil {
+		for _, row := range data.Rows.All() {
+			if row.Deleted != 0 {
+				continue
+			}
+			dst := slab[off : off+width]
+			off += width
+			copy(dst, row.Pos)
+			for i := len(row.Pos); i < width; i++ {
+				dst[i] = row.value(t, snap.cols[i])
+			}
+			var k any
+			k, keyBuf = snap.rowKey(dst, pkPos, seen, keyBuf)
+			snap.rows[k] = dst
+		}
+	}
+	return true, nil
+}
+
+// fillQuery is the SELECT * snapshot, for tables the direct path
+// cannot read as stored rows.
+func (snap *tableSnap) fillQuery(ctx context.Context, d *DB, t *catalog.Table, pkPos []int) error {
 	rows, err := d.Query(ctx, "SELECT * FROM "+quoteIdent(t.Name))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Map result columns onto catalog columns once; SELECT * order is the
 	// catalog order in practice, but do not assume it.
@@ -405,21 +560,11 @@ func snapshotTable(ctx context.Context, d *DB, name string) (*tableSnap, error) 
 			}
 		}
 	}
-	pkPos := make([]int, len(snap.pk))
-	for i, c := range snap.pk {
-		pkPos[i] = -1
-		for j, col := range snap.cols {
-			if strings.EqualFold(col, c) {
-				pkPos[i] = j
-				break
-			}
-		}
-	}
 	hint := len(rows.Values)
 	if rows.Width > 0 {
 		hint = len(rows.Flat) / rows.Width
 	}
-	snap.rows = make(map[string][]any, hint)
+	snap.rows = make(map[any][]any, hint)
 	var seen map[string]int
 	if len(snap.pk) == 0 {
 		seen = make(map[string]int, hint)
@@ -448,31 +593,154 @@ func snapshotTable(ctx context.Context, d *DB, name string) (*tableSnap, error) 
 				}
 			}
 		}
-		var k string
-		if len(snap.pk) == 0 { // rows are a multiset: number identical copies
-			keyBuf = appendRowJSONKey(keyBuf[:0], snap.cols, row)
-			base := string(keyBuf)
-			seen[base]++
-			k = base + "#" + strconv.Itoa(seen[base])
-		} else {
-			keyBuf = keyBuf[:0]
-			keyBuf = append(keyBuf, '[')
-			for i, j := range pkPos {
-				if i > 0 {
-					keyBuf = append(keyBuf, ',')
-				}
-				var v any
-				if j >= 0 && j < len(row) {
-					v = row[j]
-				}
-				keyBuf = appendJSONValue(keyBuf, v)
-			}
-			keyBuf = append(keyBuf, ']')
-			k = string(keyBuf)
-		}
+		var k any
+		k, keyBuf = snap.rowKey(row, pkPos, seen, keyBuf)
 		snap.rows[k] = row
 	}
-	return snap, nil
+	return nil
+}
+
+// rowKey is the map key for one row: a typed value for a
+// single-column primary key, the historical JSON string for composite
+// keys, and the whole-row JSON identity (numbered for duplicates) for
+// keyless tables.
+func (snap *tableSnap) rowKey(row []any, pkPos []int, seen map[string]int, keyBuf []byte) (any, []byte) {
+	switch len(snap.pk) {
+	case 0: // rows are a multiset: number identical copies
+		keyBuf = appendRowJSONKey(keyBuf[:0], snap.cols, row)
+		base := string(keyBuf)
+		seen[base]++
+		return base + "#" + strconv.Itoa(seen[base]), keyBuf
+	case 1:
+		var v any
+		if j := pkPos[0]; j >= 0 && j < len(row) {
+			v = row[j]
+		}
+		return snapKey(v), keyBuf
+	default:
+		keyBuf = keyBuf[:0]
+		keyBuf = append(keyBuf, '[')
+		for i, j := range pkPos {
+			if i > 0 {
+				keyBuf = append(keyBuf, ',')
+			}
+			var v any
+			if j >= 0 && j < len(row) {
+				v = row[j]
+			}
+			keyBuf = appendJSONValue(keyBuf, v)
+		}
+		keyBuf = append(keyBuf, ']')
+		return string(keyBuf), keyBuf
+	}
+}
+
+// snapJSONKey is a primary-key value whose JSON form is its identity
+// (exotic types, oversized integers): a distinct type so it cannot
+// collide with a text key of the same spelling.
+type snapJSONKey string
+
+// snapSpecialKey distinguishes key values whose JSON forms collide
+// with ordinary values or each other: NaN and ±Inf marshal to nothing
+// (key "[]"), and -0 marshals as "-0", distinct from 0.
+type snapSpecialKey int
+
+const (
+	snapNaNKey snapSpecialKey = iota
+	snapNegZeroKey
+)
+
+// snapKey canonicalises a single-column primary-key value to a typed
+// map key with exactly the equivalence of the old JSON string key
+// ("[<json>]"): INTEGER 1 and REAL 1.0 are the same key, a blob keys
+// as its base64 text (colliding with that text, as JSON did), a nil
+// blob is NULL, and NaN/±Inf/-0 keep their JSON identities. The
+// common integer and text keys allocate nothing.
+func snapKey(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case bool, string, int64:
+		return v // already boxed: returning x would allocate a copy
+	case int:
+		return int64(x)
+	case int8:
+		return int64(x)
+	case int16:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case uint8:
+		return int64(x)
+	case uint16:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case uint:
+		if uint64(x) <= math.MaxInt64 {
+			return int64(x)
+		}
+	case uint64:
+		if x <= math.MaxInt64 {
+			return int64(x)
+		}
+	case float64:
+		return snapFloatKey(x)
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return snapNaNKey
+		}
+		if f == 0 && math.Signbit(f) {
+			return snapNegZeroKey
+		}
+		// JSON text of a float32 is its shortest float32 decimal;
+		// key by that decimal's float64 value so it matches the
+		// float64 key with the same JSON form.
+		if g, err := strconv.ParseFloat(strconv.FormatFloat(f, 'g', -1, 32), 64); err == nil {
+			return snapFloatKey(g)
+		}
+		return snapFloatKey(f)
+	case []byte:
+		if x == nil {
+			return nil
+		}
+		return base64.StdEncoding.EncodeToString(x)
+	}
+	return snapJSONKey(appendJSONValue(nil, v))
+}
+
+func snapFloatKey(f float64) any {
+	switch {
+	case math.IsNaN(f) || math.IsInf(f, 0):
+		return snapNaNKey
+	case f == 0 && math.Signbit(f):
+		return snapNegZeroKey
+	case f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0:
+		return int64(f)
+	}
+	return f
+}
+
+// publicKey formats the RowChange.Key string for a changed row: the
+// historical JSON key. Composite and keyless map keys already are
+// that string.
+func (snap *tableSnap) publicKey(key any, row []any) string {
+	if len(snap.pk) != 1 {
+		if s, ok := key.(string); ok {
+			return s
+		}
+		return fmt.Sprint(key)
+	}
+	var v any
+	for j, col := range snap.cols {
+		if strings.EqualFold(col, snap.pk[0]) && j < len(row) {
+			v = row[j]
+			break
+		}
+	}
+	buf := appendJSONValue([]byte{'['}, v)
+	return string(append(buf, ']'))
 }
 
 func normalizeSQLText(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -928,7 +1196,7 @@ func Diff(ctx context.Context, a, b *DB) (DiffResult, error) {
 				return res, err
 			}
 		} else {
-			sa = &tableSnap{rows: map[string][]any{}}
+			sa = &tableSnap{rows: map[any][]any{}}
 		}
 		if sb, err = snapshotTable(ctx, b, n); err != nil {
 			return res, err
@@ -943,30 +1211,47 @@ func Diff(ctx context.Context, a, b *DB) (DiffResult, error) {
 	return res, nil
 }
 
+// snapChange is a RowChange plus its typed snapshot key, so Merge can
+// look the row up in the target snapshot without re-deriving a string
+// key. RowChange.Key carries the public JSON form.
+type snapChange struct {
+	key any
+	ch  RowChange
+}
+
 func diffSnaps(table string, a, b *tableSnap) []RowChange {
-	keys := make([]string, 0, len(a.rows)+len(b.rows))
-	for k := range a.rows {
-		keys = append(keys, k)
+	internal := diffSnapsInternal(table, a, b)
+	if len(internal) == 0 {
+		return nil
 	}
-	for k := range b.rows {
-		if _, ok := a.rows[k]; !ok {
-			keys = append(keys, k)
-		}
+	out := make([]RowChange, len(internal))
+	for i, c := range internal {
+		out[i] = c.ch
 	}
-	sort.Strings(keys)
-	var out []RowChange
-	for _, k := range keys {
-		ra, oka := a.rows[k]
+	return out
+}
+
+// diffSnapsInternal compares two snapshots. Only changed rows are
+// materialised (public key string, Before/After maps); unchanged rows
+// cost one map lookup and a positional compare. Changes are sorted by
+// public key, as the string-keyed form sorted all keys.
+func diffSnapsInternal(table string, a, b *tableSnap) []snapChange {
+	var out []snapChange
+	for k, ra := range a.rows {
 		rb, okb := b.rows[k]
 		switch {
-		case oka && !okb:
-			out = append(out, RowChange{Table: table, Op: "delete", Key: k, Before: rowMap(a.cols, ra)})
-		case !oka && okb:
-			out = append(out, RowChange{Table: table, Op: "insert", Key: k, After: rowMap(b.cols, rb)})
+		case !okb:
+			out = append(out, snapChange{k, RowChange{Table: table, Op: "delete", Key: a.publicKey(k, ra), Before: rowMap(a.cols, ra)}})
 		case !sameSnapRow(a, ra, b, rb):
-			out = append(out, RowChange{Table: table, Op: "update", Key: k, Before: rowMap(a.cols, ra), After: rowMap(b.cols, rb)})
+			out = append(out, snapChange{k, RowChange{Table: table, Op: "update", Key: a.publicKey(k, ra), Before: rowMap(a.cols, ra), After: rowMap(b.cols, rb)}})
 		}
 	}
+	for k, rb := range b.rows {
+		if _, oka := a.rows[k]; !oka {
+			out = append(out, snapChange{k, RowChange{Table: table, Op: "insert", Key: b.publicKey(k, rb), After: rowMap(b.cols, rb)}})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ch.Key < out[j].ch.Key })
 	return out
 }
 
@@ -976,11 +1261,10 @@ func (b *Branch) Diff(ctx context.Context, against *DB) (DiffResult, error) {
 	if against != nil {
 		return Diff(ctx, against, b.DB)
 	}
-	base, err := Open(b.base, Options{ReadOnly: true})
+	base, err := b.openBase()
 	if err != nil {
 		return DiffResult{}, err
 	}
-	defer base.Close()
 	return Diff(ctx, base, b.DB)
 }
 
@@ -1036,11 +1320,10 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 	policy, columnLevel := opts.Policy, !opts.RowLevel
 	var res MergeResult
 	var schemaStmts, afterRows, planned []string // planned: what ApplySchema will do; res.SchemaApplied only after it has
-	base, err := Open(b.base, Options{ReadOnly: true})
+	base, err := b.openBase()
 	if err != nil {
 		return res, err
 	}
-	defer base.Close()
 	type pending struct {
 		table string
 		sql   string   // CREATE TABLE for new tables
@@ -1049,6 +1332,7 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 		keys  []string
 		pk    []string
 		cols  []string
+		stmts rowChangeStmts
 	}
 	var plans []pending
 	for _, name := range userTables(b.DB) {
@@ -1062,7 +1346,7 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 				return res, err
 			}
 		} else {
-			bs = &tableSnap{rows: map[string][]any{}}
+			bs = &tableSnap{rows: map[any][]any{}}
 		}
 		inIntoTable := into.tableExists(name)
 		p := pending{table: name, pk: theirs.pk, cols: theirs.cols}
@@ -1123,10 +1407,11 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 				return res, fmt.Errorf("table %s: columns differ between the branch and the target (only on the branch: %v, only on the target: %v); apply the schema change to the target first, then merge (or use MergeOptions{ApplySchema: true})", name, extra, missing)
 			}
 		} else {
-			ours = &tableSnap{rows: map[string][]any{}}
+			ours = &tableSnap{rows: map[any][]any{}}
 		}
-		for _, ch := range diffSnaps(name, bs, theirs) {
-			curRow, has := ours.rows[ch.Key]
+		for _, sc := range diffSnapsInternal(name, bs, theirs) {
+			ch := sc.ch
+			curRow, has := ours.rows[sc.key]
 			var cur map[string]any
 			if has {
 				cur = rowMap(ours.cols, curRow)
@@ -1229,7 +1514,7 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 			}
 		}
 		for _, ch := range p.upd {
-			if err := applyRowChange(ctx, tx, p.table, p.pk, p.cols, ch); err != nil {
+			if err := applyRowChange(ctx, tx, p.table, p.pk, p.cols, ch, &p.stmts); err != nil {
 				tx.Rollback()
 				return res, fmt.Errorf("merging %s: %w", p.table, err)
 			}
@@ -1250,103 +1535,133 @@ func (b *Branch) merge(ctx context.Context, into *DB, opts MergeOptions) (MergeR
 	if err := b.DB.Checkpoint(ctx); err != nil {
 		return res, err
 	}
+	b.closeBase()
 	if err := os.RemoveAll(b.base); err != nil {
 		return res, err
 	}
 	return res, b.DB.cloneStorageTo(ctx, b.base)
 }
 
-func applyRowChange(ctx context.Context, x execer, table string, pk, cols []string, ch RowChange) error {
-	var q strings.Builder
+// rowChangeStmts caches the two statement shapes applyRowChange uses
+// for one table (insert/upsert and delete) plus its argument slice:
+// rebuilding the SQL text and args per merged row allocated several
+// objects per row for text that never changes within a table.
+type rowChangeStmts struct {
+	insert string
+	del    string
+	args   []any
+}
+
+func applyRowChange(ctx context.Context, x execer, table string, pk, cols []string, ch RowChange, stmts *rowChangeStmts) error {
 	switch ch.Op {
 	case "delete":
 		// No key: delete one row with exactly these values.
 		keyCols := pk
 		if len(pk) == 0 {
 			keyCols = cols
-			q.WriteString("DELETE FROM ")
-			q.WriteString(quoteIdent(table))
-			q.WriteString(" WHERE rowid IN (SELECT rowid FROM ")
-			q.WriteString(quoteIdent(table))
-			q.WriteString(" WHERE ")
-		} else {
-			q.WriteString("DELETE FROM ")
-			q.WriteString(quoteIdent(table))
-			q.WriteString(" WHERE ")
 		}
-		args := make([]any, len(keyCols))
-		for i, c := range keyCols {
-			if i > 0 {
-				q.WriteString(" AND ")
-			}
-			q.WriteString(quoteIdent(c))
+		if stmts.del == "" {
+			var q strings.Builder
 			if len(pk) == 0 {
-				q.WriteString(" IS ?")
+				q.WriteString("DELETE FROM ")
+				q.WriteString(quoteIdent(table))
+				q.WriteString(" WHERE rowid IN (SELECT rowid FROM ")
+				q.WriteString(quoteIdent(table))
+				q.WriteString(" WHERE ")
 			} else {
-				q.WriteString(" = ?")
+				q.WriteString("DELETE FROM ")
+				q.WriteString(quoteIdent(table))
+				q.WriteString(" WHERE ")
 			}
+			for i, c := range keyCols {
+				if i > 0 {
+					q.WriteString(" AND ")
+				}
+				q.WriteString(quoteIdent(c))
+				if len(pk) == 0 {
+					q.WriteString(" IS ?")
+				} else {
+					q.WriteString(" = ?")
+				}
+			}
+			if len(pk) == 0 {
+				q.WriteString(" LIMIT 1)")
+			}
+			stmts.del = q.String()
+		}
+		if cap(stmts.args) < len(keyCols) {
+			stmts.args = make([]any, len(keyCols))
+		}
+		args := stmts.args[:len(keyCols)]
+		for i, c := range keyCols {
 			args[i] = sqlArg(ch.Before[c])
 		}
-		if len(pk) == 0 {
-			q.WriteString(" LIMIT 1)")
-		}
-		_, err := x.Exec(ctx, q.String(), args...)
+		_, err := x.Exec(ctx, stmts.del, args...)
 		return err
 	default:
 		row := ch.After
-		args := make([]any, len(cols))
-		q.WriteString("INSERT INTO ")
-		q.WriteString(quoteIdent(table))
-		q.WriteByte('(')
-		for i, c := range cols {
-			if i > 0 {
-				q.WriteString(", ")
-			}
-			q.WriteString(quoteIdent(c))
-			args[i] = sqlArg(row[c])
-		}
-		q.WriteString(") VALUES (")
-		for i := range cols {
-			if i > 0 {
-				q.WriteString(", ")
-			}
-			q.WriteByte('?')
-		}
-		q.WriteByte(')')
-		if len(pk) > 0 {
-			sets := 0
-			for _, c := range cols {
-				if !slices.Contains(pk, c) {
-					sets++
-				}
-			}
-			q.WriteString(" ON CONFLICT(")
-			for i, c := range pk {
+		if stmts.insert == "" {
+			var q strings.Builder
+			q.WriteString("INSERT INTO ")
+			q.WriteString(quoteIdent(table))
+			q.WriteByte('(')
+			for i, c := range cols {
 				if i > 0 {
 					q.WriteString(", ")
 				}
 				q.WriteString(quoteIdent(c))
 			}
-			if sets == 0 {
-				q.WriteString(") DO NOTHING")
-			} else {
-				q.WriteString(") DO UPDATE SET ")
-				n := 0
+			q.WriteString(") VALUES (")
+			for i := range cols {
+				if i > 0 {
+					q.WriteString(", ")
+				}
+				q.WriteByte('?')
+			}
+			q.WriteByte(')')
+			if len(pk) > 0 {
+				sets := 0
 				for _, c := range cols {
-					if slices.Contains(pk, c) {
-						continue
+					if !slices.Contains(pk, c) {
+						sets++
 					}
-					if n > 0 {
+				}
+				q.WriteString(" ON CONFLICT(")
+				for i, c := range pk {
+					if i > 0 {
 						q.WriteString(", ")
 					}
-					n++
-					q.WriteString(quoteIdent(c))
-					q.WriteString(" = excluded.")
 					q.WriteString(quoteIdent(c))
 				}
+				if sets == 0 {
+					q.WriteString(") DO NOTHING")
+				} else {
+					q.WriteString(") DO UPDATE SET ")
+					n := 0
+					for _, c := range cols {
+						if slices.Contains(pk, c) {
+							continue
+						}
+						if n > 0 {
+							q.WriteString(", ")
+						}
+						n++
+						q.WriteString(quoteIdent(c))
+						q.WriteString(" = excluded.")
+						q.WriteString(quoteIdent(c))
+					}
+				}
 			}
+			stmts.insert = q.String()
 		}
-		_, err := x.Exec(ctx, q.String(), args...)
+		if cap(stmts.args) < len(cols) {
+			stmts.args = make([]any, len(cols))
+		}
+		args := stmts.args[:len(cols)]
+		for i, c := range cols {
+			args[i] = sqlArg(row[c])
+		}
+		_, err := x.Exec(ctx, stmts.insert, args...)
 		return err
 	}
 }

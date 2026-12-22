@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // ---------------------------------------------------------------------------
@@ -343,17 +345,37 @@ func (d *DB) ExportJSONL(ctx context.Context, w io.Writer, query string, args ..
 
 // ImportCSV loads CSV (first row = column names, which must exist in table)
 // into table in one transaction. Empty fields become NULL.
+//
+// Fields are scanned in place over a reusable record buffer instead of
+// through encoding/csv, which allocated a fresh string per field even
+// with ReuseRecord (4 strings/row for the benchmark shape, of which the
+// numeric ones were immediately parsed and discarded). Numeric fields
+// are parsed from the buffer bytes; text fields alias the buffer via
+// unsafe.String, which is safe because the insert path's coerce clones
+// every string bind before retaining it (see coerce: bound text may
+// alias a caller buffer that mutates after Exec returns). The alias is
+// only used for a regular table; for a view or virtual table, whose
+// insert path may retain binds without cloning, text fields are copied
+// as before. Quoting, embedded commas/newlines, \r\n handling, blank
+// lines and parse errors follow encoding/csv with its default options
+// (error columns count bytes, where encoding/csv counts runes).
 func (d *DB) ImportCSV(ctx context.Context, r io.Reader, table string) (int, error) {
-	cr := csv.NewReader(r)
-	// Field strings are freshly allocated by encoding/csv even with
-	// ReuseRecord (only the record slice is reused), so retained text
-	// values stay valid; the header slice is copied before reuse.
-	cr.ReuseRecord = true
-	rec, err := cr.Read()
+	sc := newCSVScanner(r)
+	rec, err := sc.next()
 	if err != nil {
 		return 0, err
 	}
-	header := append([]string(nil), rec...)
+	header := make([]string, len(rec))
+	for i, f := range rec {
+		header[i] = string(f)
+	}
+	alias := false
+	if _, err := d.userTable(table); err == nil {
+		d.mu.RLock()
+		_, isVT := hasVirtualTables(&d.state, table)
+		d.mu.RUnlock()
+		alias = !isVT
+	}
 	tx, err := d.Begin(ctx, TxOptions{})
 	if err != nil {
 		return 0, err
@@ -362,7 +384,7 @@ func (d *DB) ImportCSV(ctx context.Context, r io.Reader, table string) (int, err
 	args := make([]any, len(header))
 	n := 0
 	for {
-		rec, err := cr.Read()
+		rec, err := sc.next()
 		if err == io.EOF {
 			break
 		}
@@ -371,8 +393,8 @@ func (d *DB) ImportCSV(ctx context.Context, r io.Reader, table string) (int, err
 			return 0, err
 		}
 		for i := range header {
-			if i < len(rec) && rec[i] != "" {
-				args[i] = parseScalar(rec[i])
+			if i < len(rec) && len(rec[i]) > 0 {
+				args[i] = parseScalarBytes(rec[i], alias)
 			} else {
 				args[i] = nil
 			}
@@ -388,6 +410,291 @@ func (d *DB) ImportCSV(ctx context.Context, r io.Reader, table string) (int, err
 		return 0, nil
 	}
 	return n, tx.Commit()
+}
+
+// csvScanner splits CSV records into fields that alias a reusable
+// record buffer, valid only until the next call to next. It mirrors
+// encoding/csv's default reader: comma separator, double-quote quoting
+// with "" escapes, \r\n normalised to \n (including inside quoted
+// fields), blank lines skipped, a trailing \r at EOF dropped, invalid
+// UTF-8 passed through byte for byte, and every record must have the
+// first record's field count.
+type csvScanner struct {
+	r       io.Reader
+	chunk   []byte
+	pos     int
+	end     int
+	eof     bool
+	readErr error
+	rec     []byte
+	starts  []int
+	ends    []int
+	fields  [][]byte
+	line    int // physical line of the next byte, 1-based
+	col     int // bytes consumed on the current line
+	nfields int // field count of the first record; -1 until then
+}
+
+func newCSVScanner(r io.Reader) *csvScanner {
+	return &csvScanner{r: r, chunk: make([]byte, 32<<10), line: 1, nfields: -1}
+}
+
+// fill makes at least one byte available, or reports EOF/read error.
+func (s *csvScanner) fill() bool {
+	for s.pos >= s.end {
+		if s.eof {
+			return false
+		}
+		n, err := s.r.Read(s.chunk)
+		s.pos, s.end = 0, n
+		if err != nil {
+			s.eof = true
+			if err != io.EOF {
+				s.readErr = err
+			}
+		}
+		if n == 0 && err == nil {
+			continue // a Reader may return (0, nil); encoding/csv retries too
+		}
+	}
+	return true
+}
+
+func (s *csvScanner) peek() (byte, bool) {
+	if !s.fill() {
+		return 0, false
+	}
+	return s.chunk[s.pos], true
+}
+
+// take consumes one byte; the caller has peeked it.
+func (s *csvScanner) take() byte {
+	c := s.chunk[s.pos]
+	s.pos++
+	if c == '\n' {
+		s.line++
+		s.col = 0
+	} else {
+		s.col++
+	}
+	return c
+}
+
+// span copies bytes into the record buffer until a stop byte, EOF or
+// the chunk boundary, returning the stop byte (0 at EOF/chunk end).
+// Newlines inside a quoted field are copied and counted.
+func (s *csvScanner) span(stops string) byte {
+	for s.fill() {
+		start := s.pos
+		for s.pos < s.end {
+			c := s.chunk[s.pos]
+			if strings.IndexByte(stops, c) >= 0 {
+				s.copySpan(s.chunk[start:s.pos])
+				return c
+			}
+			s.pos++
+		}
+		s.copySpan(s.chunk[start:s.pos])
+	}
+	return 0
+}
+
+// copySpan appends seg to the record buffer, counting physical lines
+// (only quoted spans can contain newlines).
+func (s *csvScanner) copySpan(seg []byte) {
+	s.rec = append(s.rec, seg...)
+	for _, c := range seg {
+		if c == '\n' {
+			s.line++
+			s.col = 0
+		} else {
+			s.col++
+		}
+	}
+}
+
+func (s *csvScanner) parseErr(startLine int, err error) error {
+	return &csv.ParseError{StartLine: startLine, Line: s.line, Column: s.col + 1, Err: err}
+}
+
+// next returns the next record's fields, io.EOF at end of input, or a
+// *csv.ParseError / read error matching encoding/csv.
+func (s *csvScanner) next() ([][]byte, error) {
+	// Skip blank lines (empty, or a lone \r\n / trailing \r at EOF).
+	for {
+		c, ok := s.peek()
+		if !ok {
+			if s.readErr != nil {
+				return nil, s.readErr
+			}
+			return nil, io.EOF
+		}
+		if c == '\n' {
+			s.take()
+			continue
+		}
+		if c == '\r' {
+			// Look past the \r: blank only if \n or EOF follows.
+			s.take()
+			c2, ok2 := s.peek()
+			if !ok2 {
+				if s.readErr != nil {
+					return nil, s.readErr
+				}
+				return nil, io.EOF
+			}
+			if c2 == '\n' {
+				s.take()
+				continue
+			}
+			// A lone \r starts an unquoted field; put it in the record
+			// by seeding the buffer and falling into the field loop
+			// with the first field already holding it.
+			return s.record(true)
+		}
+		break
+	}
+	return s.record(false)
+}
+
+// record parses one record. seedCR means a leading lone \r (already
+// consumed, not part of a blank line) belongs to the first field.
+func (s *csvScanner) record(seedCR bool) ([][]byte, error) {
+	startLine := s.line
+	s.rec = s.rec[:0]
+	s.starts = s.starts[:0]
+	s.ends = s.ends[:0]
+	if seedCR {
+		s.rec = append(s.rec, '\r')
+	}
+	for {
+		start := len(s.rec)
+		if seedCR && len(s.starts) == 0 {
+			start = 0 // the seeded \r belongs to the first field
+		}
+		s.starts = append(s.starts, start)
+		done, err := s.field(startLine, seedCR && len(s.starts) == 1)
+		if err != nil {
+			return nil, err
+		}
+		s.ends = append(s.ends, len(s.rec))
+		if done {
+			break
+		}
+	}
+	if s.nfields < 0 {
+		s.nfields = len(s.starts)
+	} else if len(s.starts) != s.nfields {
+		return nil, &csv.ParseError{StartLine: startLine, Line: startLine, Column: 1, Err: csv.ErrFieldCount}
+	}
+	s.fields = s.fields[:0]
+	for i := range s.starts {
+		s.fields = append(s.fields, s.rec[s.starts[i]:s.ends[i]])
+	}
+	return s.fields, nil
+}
+
+// field parses one field into the record buffer, consuming its
+// terminator. done reports the record ended (newline or EOF) rather
+// than a comma. seeded means the buffer already holds a leading \r, so
+// the field is unquoted whatever follows.
+func (s *csvScanner) field(startLine int, seeded bool) (bool, error) {
+	if !seeded {
+		if c, ok := s.peek(); ok && c == '"' {
+			return s.quotedField(startLine)
+		}
+	}
+	for {
+		switch s.span(",\n\"\r") {
+		case 0: // EOF
+			if s.readErr != nil {
+				return false, s.readErr
+			}
+			return true, nil
+		case ',':
+			s.take()
+			return false, nil
+		case '\n':
+			s.take()
+			return true, nil
+		case '"':
+			return false, s.parseErr(startLine, csv.ErrBareQuote)
+		case '\r':
+			s.take()
+			c, ok := s.peek()
+			if !ok {
+				if s.readErr != nil {
+					return false, s.readErr
+				}
+				return true, nil // trailing \r at EOF is dropped
+			}
+			if c == '\n' {
+				s.take()
+				return true, nil
+			}
+			s.rec = append(s.rec, '\r')
+		}
+	}
+}
+
+func (s *csvScanner) quotedField(startLine int) (bool, error) {
+	s.take() // opening quote
+	for {
+		switch s.span("\"\r") {
+		case 0: // EOF inside quotes
+			if s.readErr != nil {
+				return false, s.readErr
+			}
+			return false, s.parseErr(startLine, csv.ErrQuote)
+		case '"':
+			s.take()
+			c, ok := s.peek()
+			if ok && c == '"' { // "" escape
+				s.take()
+				s.rec = append(s.rec, '"')
+				continue
+			}
+			// Closing quote: only comma, newline, \r\n, trailing \r
+			// at EOF, or EOF may follow.
+			switch {
+			case !ok:
+				if s.readErr != nil {
+					return false, s.readErr
+				}
+				return true, nil
+			case c == ',':
+				s.take()
+				return false, nil
+			case c == '\n':
+				s.take()
+				return true, nil
+			case c == '\r':
+				s.take()
+				c2, ok2 := s.peek()
+				if !ok2 {
+					if s.readErr != nil {
+						return false, s.readErr
+					}
+					return true, nil
+				}
+				if c2 == '\n' {
+					s.take()
+					return true, nil
+				}
+				return false, s.parseErr(startLine, csv.ErrQuote)
+			default:
+				return false, s.parseErr(startLine, csv.ErrQuote)
+			}
+		case '\r':
+			s.take()
+			if c, ok := s.peek(); ok && c == '\n' {
+				s.take() // \r\n inside quotes normalises to \n
+				s.rec = append(s.rec, '\n')
+			} else {
+				s.rec = append(s.rec, '\r')
+			}
+		}
+	}
 }
 
 // ImportJSONL loads one JSON object per line into table in one transaction.
@@ -453,6 +760,176 @@ func parseScalar(s string) any {
 	return s
 }
 
+// parseScalarBytes is parseScalar over a CSV field buffer. alias lets
+// a text result alias b (the caller guarantees the insert path clones
+// string binds before retaining them, and b is not reused until Exec
+// returns); otherwise text is copied.
+func parseScalarBytes(b []byte, alias bool) any {
+	if isIntSyntaxBytes(b) {
+		if i, ok := parseInt64Bytes(b); ok {
+			return i
+		}
+		// Overflow: the original fell through to ParseFloat.
+		if f, err := strconv.ParseFloat(unsafeString(b), 64); err == nil {
+			return f
+		}
+		return scalarText(b, alias)
+	}
+	if isFloatSyntaxBytes(b) {
+		if f, err := strconv.ParseFloat(unsafeString(b), 64); err == nil {
+			return f
+		}
+		return scalarText(b, alias)
+	}
+	for _, c := range b {
+		if c == '_' {
+			if i, err := strconv.ParseInt(unsafeString(b), 10, 64); err == nil {
+				return i
+			}
+			if f, err := strconv.ParseFloat(unsafeString(b), 64); err == nil {
+				return f
+			}
+			break
+		}
+	}
+	return scalarText(b, alias)
+}
+
+func scalarText(b []byte, alias bool) any {
+	if alias {
+		return unsafeString(b)
+	}
+	return string(b)
+}
+
+// unsafeString views b as a string without copying. The result must
+// not be retained past b's next mutation unless the retainer clones
+// it first (the insert path's coerce does).
+func unsafeString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+func isIntSyntaxBytes(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	i := 0
+	if b[0] == '+' || b[0] == '-' {
+		i++
+	}
+	if i == len(b) {
+		return false
+	}
+	for ; i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseInt64Bytes parses isIntSyntaxBytes input; ok is false on
+// overflow (the caller then tries float, as parseScalar did).
+func parseInt64Bytes(b []byte) (int64, bool) {
+	i := 0
+	neg := false
+	if b[0] == '+' || b[0] == '-' {
+		neg = b[0] == '-'
+		i++
+	}
+	limit := uint64(math.MaxInt64)
+	if neg {
+		limit++
+	}
+	var n uint64
+	for ; i < len(b); i++ {
+		d := uint64(b[i] - '0')
+		if n > (limit-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	if neg {
+		if n == uint64(math.MaxInt64)+1 {
+			return math.MinInt64, true
+		}
+		return -int64(n), true
+	}
+	return int64(n), true
+}
+
+// isFloatSyntaxBytes is isFloatSyntax over bytes; keep the two in step.
+func isFloatSyntaxBytes(b []byte) bool {
+	rest := b
+	if len(rest) > 0 && (rest[0] == '+' || rest[0] == '-') {
+		rest = rest[1:]
+	}
+	if equalFoldASCII(rest, "inf") || equalFoldASCII(rest, "infinity") || equalFoldASCII(rest, "nan") {
+		return true
+	}
+	if len(rest) > 2 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X') {
+		body := rest[2:]
+		p := -1
+		for i, c := range body {
+			if c == 'p' || c == 'P' {
+				p = i
+				break
+			}
+		}
+		if p <= 0 {
+			return false
+		}
+		mant, exp := body[:p], body[p+1:]
+		if len(exp) > 0 && (exp[0] == '+' || exp[0] == '-') {
+			exp = exp[1:]
+		}
+		if !isIntSyntaxBytes(exp) {
+			return false
+		}
+		digits, dots := 0, 0
+		for _, c := range mant {
+			if c == '.' {
+				dots++
+				continue
+			}
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+			digits++
+		}
+		return digits > 0 && dots <= 1
+	}
+	i, digits, dot := 0, 0, false
+	for i < len(rest) && (rest[i] >= '0' && rest[i] <= '9' || rest[i] == '.') {
+		if rest[i] == '.' {
+			if dot {
+				return false
+			}
+			dot = true
+		} else {
+			digits++
+		}
+		i++
+	}
+	if digits == 0 {
+		return false
+	}
+	if i == len(rest) {
+		return dot
+	}
+	if rest[i] != 'e' && rest[i] != 'E' {
+		return false
+	}
+	exp := rest[i+1:]
+	if len(exp) > 0 && (exp[0] == '+' || exp[0] == '-') {
+		exp = exp[1:]
+	}
+	return len(exp) > 0 && isIntSyntaxBytes(exp)
+}
+
 func isIntSyntax(s string) bool {
 	if s == "" {
 		return false
@@ -477,8 +954,7 @@ func isFloatSyntax(s string) bool {
 	if rest != "" && (rest[0] == '+' || rest[0] == '-') {
 		rest = rest[1:]
 	}
-	switch strings.ToLower(rest) {
-	case "inf", "infinity", "nan":
+	if strings.EqualFold(rest, "inf") || strings.EqualFold(rest, "infinity") || strings.EqualFold(rest, "nan") {
 		return true
 	}
 	if len(rest) > 2 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X') {

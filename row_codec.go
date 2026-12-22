@@ -28,6 +28,16 @@ func encodeRowVersion(schema *catalog.Table, row rowVersion) ([]byte, error) {
 	return encodeRowVersionV2(schema, row)
 }
 
+// appendRowVersion is encodeRowVersion appending to dst: no per-row
+// allocation or copy for encoders that already hold an output buffer.
+// On error dst is returned at its original length.
+func appendRowVersion(dst []byte, schema *catalog.Table, row rowVersion) ([]byte, error) {
+	if schema == nil {
+		return dst, errors.New("missing table schema")
+	}
+	return appendRowVersionV2(dst, schema, row)
+}
+
 func decodeRowVersion(schema *catalog.Table, data []byte) (rowVersion, error) {
 	return decodeRowVersionWithOptions(schema, data, true)
 }

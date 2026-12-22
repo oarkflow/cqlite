@@ -919,17 +919,58 @@ func rowKey(row []any) string {
 
 // ---- gather fallback ----
 
+// bareIdent reports whether name can be written unquoted in an INSERT and
+// still parse as that table: a plain ASCII identifier that is not a keyword.
+// The unquoted form matters for speed (see gather); anything else is quoted
+// and takes the general insert path, with identical results.
+func bareIdent(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || i > 0 && '0' <= c && c <= '9' {
+			continue
+		}
+		return false
+	}
+	toks := lexAll(name)
+	return len(toks) == 1 && toks[0].Type == lexer.IDENT && string(toks[0].Raw) == name
+}
+
 func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*TableSpec) (*cqlite.Rows, error) {
 	scratch, err := cqlite.Open(":memory:", cqlite.Options{Synchronous: "OFF"}) // throwaway: no durability needed
 	if err != nil {
 		return nil, err
 	}
 	defer scratch.Close()
-	total := 0
 	for _, spec := range refs {
 		if _, err := scratch.Exec(ctx, "CREATE TABLE "+quoteIdent(spec.Name)+" ("+strings.Join(spec.ColDefs, ", ")+")"); err != nil {
 			return nil, err
 		}
+	}
+	// The gathered rows live in one transaction that is never committed:
+	// the query runs inside it and rollback discards it. Committing (the
+	// old shape) paid WAL encoding of every row plus a checkpoint of the
+	// whole scratch database on Close, all for a database that is thrown
+	// away. Rows go in one simple INSERT at a time: a multi-row VALUES
+	// list takes the core's general insert path (a row map, validation
+	// and expression evaluation per row, ~9 allocs/row), while
+	// INSERT INTO t VALUES (?, ...) takes its fast positioned path
+	// (~2 allocs/row) and its transaction log coalesces the run. The
+	// scratch schema carries no constraints beyond an INTEGER PRIMARY
+	// KEY (see CreateTable), so both paths store exactly the same rows,
+	// in the same pulled order, with the same coercion and the same
+	// duplicate-key errors. A table whose name needs quoting, or with
+	// no integer primary key, still inserts row by row through the
+	// general path, which measured cheaper than multi-row VALUES too.
+	tx, err := scratch.Begin(ctx, cqlite.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	total := 0
+	for _, spec := range refs {
 		sources := r.allShards()
 		if spec.Reference {
 			sources = []int{r.anyShard()}
@@ -962,69 +1003,29 @@ func (r *Router) gather(ctx context.Context, sql string, args []any, refs []*Tab
 				return nil, e
 			}
 		}
-		// Insert in multi-row batches: one parse/exec per chunk instead of
-		// per row (the dominant cost of the gather fallback). Same
-		// transaction, same rows, same limit accounting.
-		const chunkRows = 1000
-		ph := "(" + strings.TrimSuffix(strings.Repeat("?, ", len(spec.Columns)), ", ") + ")"
-		insertSQL := func(n int) string {
-			var sb strings.Builder
-			sb.WriteString("INSERT INTO ")
-			sb.WriteString(quoteIdent(spec.Name))
-			sb.WriteString(" VALUES ")
-			for i := 0; i < n; i++ {
-				if i > 0 {
-					sb.WriteString(", ")
-				}
-				sb.WriteString(ph)
-			}
-			return sb.String()
+		name := quoteIdent(spec.Name)
+		if bareIdent(spec.Name) {
+			name = spec.Name
 		}
-		fullSQL := insertSQL(chunkRows)
-		tx, err := scratch.Begin(ctx, cqlite.TxOptions{})
-		if err != nil {
-			return nil, err
-		}
-		flat := make([]any, 0, chunkRows*len(spec.Columns))
-		pending := 0
-		flush := func() error {
-			if pending == 0 {
-				return nil
-			}
-			stmt := fullSQL
-			if pending != chunkRows {
-				stmt = insertSQL(pending)
-			}
-			_, err := tx.Exec(ctx, stmt, flat...)
-			flat = flat[:0]
-			pending = 0
-			return err
-		}
+		insert := "INSERT INTO " + name + " VALUES (" +
+			strings.TrimSuffix(strings.Repeat("?, ", len(spec.Columns)), ", ") + ")"
 		for _, rows := range pulled {
 			for _, row := range rows {
 				if total++; total > r.cfg.GatherLimit {
-					tx.Rollback()
 					return nil, fmt.Errorf("shard: the query needs more than %d rows gathered to the router; add a shard-key predicate or raise GatherLimit", r.cfg.GatherLimit)
 				}
-				flat = append(flat, row...)
-				pending++
-				if pending == chunkRows {
-					if err := flush(); err != nil {
-						tx.Rollback()
+				if total&0xFFF == 0 {
+					if err := ctx.Err(); err != nil {
 						return nil, err
 					}
 				}
+				if _, err := tx.Exec(ctx, insert, row...); err != nil {
+					return nil, err
+				}
 			}
 		}
-		if err := flush(); err != nil {
-			tx.Rollback()
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
 	}
-	rows, err := scratch.Query(ctx, sql, args...)
+	rows, err := tx.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}

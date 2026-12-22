@@ -1,11 +1,14 @@
 package cqlite
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/oarkflow/cqlite/internal/catalog"
 )
 
 // Replication and local-first synchronisation.
@@ -72,10 +75,10 @@ func Sync(ctx context.Context, a, b *DB, nameA, nameB string, opts SyncOptions) 
 // src's.
 func pull(ctx context.Context, dst, src *DB, self, peer string, opts SyncOptions) (SyncResult, error) {
 	var res SyncResult
-	if err := dst.ensureSys(ctx, "log", logDDL, cursorDDL, originDDL, mergeDDL); err != nil {
+	if err := dst.ensureLog(ctx); err != nil {
 		return res, err
 	}
-	if err := src.ensureSys(ctx, "log", logDDL, cursorDDL, originDDL, mergeDDL); err != nil {
+	if err := src.ensureLog(ctx); err != nil {
 		return res, err
 	}
 	cursorName := "sync:" + peer
@@ -122,58 +125,112 @@ func pull(ctx context.Context, dst, src *DB, self, peer string, opts SyncOptions
 // length-prefixed so composite keys cannot collide.
 func entryKey(pk []string, row map[string]any) string {
 	if len(pk) == 1 {
-		return keyPart(row[pk[0]])
+		return string(appendKeyPart(nil, row[pk[0]]))
 	}
-	var b strings.Builder
+	var b []byte
 	for _, c := range pk {
-		b.WriteString(keyPart(row[c]))
-		b.WriteByte(0)
+		b = appendKeyPart(b, row[c])
+		b = append(b, 0)
 	}
-	return b.String()
+	return string(b)
 }
 
-func keyPart(v any) string {
+// keyFromVals is entryKey for positional pk values (in pk order).
+func keyFromVals(vals []any) string {
+	if len(vals) == 1 {
+		return string(appendKeyPart(nil, vals[0]))
+	}
+	var b []byte
+	for _, v := range vals {
+		b = appendKeyPart(b, v)
+		b = append(b, 0)
+	}
+	return string(b)
+}
+
+func appendKeyPart(b []byte, v any) []byte {
 	switch x := v.(type) {
 	case nil:
-		return "n"
+		return append(b, 'n')
 	case string:
-		return "s" + strconv.Itoa(len(x)) + ":" + x
+		b = append(b, 's')
+		b = strconv.AppendInt(b, int64(len(x)), 10)
+		b = append(b, ':')
+		return append(b, x...)
 	case int64:
-		return "i" + strconv.FormatInt(x, 10)
+		b = append(b, 'i')
+		return strconv.AppendInt(b, x, 10)
 	case int:
-		return "i" + strconv.Itoa(x)
+		b = append(b, 'i')
+		return strconv.AppendInt(b, int64(x), 10)
 	case float64:
 		if x == float64(int64(x)) && x >= -9e15 && x <= 9e15 {
-			return "i" + strconv.FormatInt(int64(x), 10)
+			b = append(b, 'i')
+			return strconv.AppendInt(b, int64(x), 10)
 		}
-		return "f" + strconv.FormatFloat(x, 'g', -1, 64)
+		b = append(b, 'f')
+		return strconv.AppendFloat(b, x, 'g', -1, 64)
 	case bool:
 		if x {
-			return "t"
+			return append(b, 't')
 		}
-		return "f"
+		return append(b, 'f')
 	case []byte:
-		return "b" + strconv.Itoa(len(x)) + ":" + string(x)
+		b = append(b, 'b')
+		b = strconv.AppendInt(b, int64(len(x)), 10)
+		b = append(b, ':')
+		return append(b, x...)
 	}
-	b, _ := json.Marshal(v)
-	return "j" + string(b)
+	j, _ := json.Marshal(v)
+	b = append(b, 'j')
+	return append(b, j...)
 }
 
 // tableApply caches the statements applyEntries runs per table, built once
 // per batch instead of rebuilt (with fmt.Sprintf and maps) per entry.
 type tableApply struct {
+	name       string // canonical table name on the destination
 	pk, cols   []string
-	upsert     string // INSERT ... ON CONFLICT(pk) DO UPDATE/NOTHING
+	pkIdx      []int    // index of each pk column in cols
+	pkTypes    []string // declared type of each pk column
+	pkCollate  []string
+	generated  bool      // any generated column (batched apply refuses these)
+	logTrig    [3]bool   // change-log triggers present: insert, update, delete
+	logTrigSQL [3]string // their CREATE TRIGGER statements, for drop/recreate
+	upsert     string    // INSERT ... ON CONFLICT(pk) DO UPDATE/NOTHING (one row)
+	upsertHead string    // INSERT INTO t(cols) VALUES
+	upsertTail string    // ON CONFLICT ... suffix ("" without a pk)
+	rowPH      string    // "(?, ?, ...)" for one row
 	deletePK   string
+	deleteHead string // DELETE FROM t WHERE pk IN (  /  WHERE (a, b) IN (
 	deleteRows string // no-pk: delete one exactly-matching row
 	current    string // SELECT cols FROM t WHERE pk = ?
 }
 
-func newTableApply(pk, cols []string, table string) *tableApply {
-	ta := &tableApply{pk: pk, cols: cols}
+func newTableApply(t *catalog.Table, pk []string) *tableApply {
+	cols := make([]string, len(t.Columns))
+	for i, c := range t.Columns {
+		cols[i] = c.Name
+	}
+	ta := &tableApply{name: t.Name, pk: pk, cols: cols}
 	isPK := make(map[string]bool, len(pk))
 	for _, c := range pk {
 		isPK[c] = true
+	}
+	for _, c := range pk {
+		for i, col := range t.Columns {
+			if col.Name == c {
+				ta.pkIdx = append(ta.pkIdx, i)
+				ta.pkTypes = append(ta.pkTypes, string(col.Type))
+				ta.pkCollate = append(ta.pkCollate, col.Collation)
+				break
+			}
+		}
+	}
+	for _, c := range t.Columns {
+		if c.Generated != "" {
+			ta.generated = true
+		}
 	}
 	names := make([]string, len(cols))
 	ph := make([]string, len(cols))
@@ -185,7 +242,8 @@ func newTableApply(pk, cols []string, table string) *tableApply {
 			sets = append(sets, quoteIdent(c)+" = excluded."+quoteIdent(c))
 		}
 	}
-	ta.upsert = fmt.Sprintf("INSERT INTO %s(%s) VALUES (%s)", quoteIdent(table), strings.Join(names, ", "), strings.Join(ph, ", "))
+	ta.rowPH = "(" + strings.Join(ph, ", ") + ")"
+	ta.upsertHead = fmt.Sprintf("INSERT INTO %s(%s) VALUES ", quoteIdent(t.Name), strings.Join(names, ", "))
 	if len(pk) > 0 {
 		pkq := make([]string, len(pk))
 		where := make([]string, len(pk))
@@ -194,20 +252,26 @@ func newTableApply(pk, cols []string, table string) *tableApply {
 			where[i] = quoteIdent(c) + " = ?"
 		}
 		if len(sets) == 0 {
-			ta.upsert += " ON CONFLICT(" + strings.Join(pkq, ", ") + ") DO NOTHING"
+			ta.upsertTail = " ON CONFLICT(" + strings.Join(pkq, ", ") + ") DO NOTHING"
 		} else {
-			ta.upsert += " ON CONFLICT(" + strings.Join(pkq, ", ") + ") DO UPDATE SET " + strings.Join(sets, ", ")
+			ta.upsertTail = " ON CONFLICT(" + strings.Join(pkq, ", ") + ") DO UPDATE SET " + strings.Join(sets, ", ")
 		}
-		ta.deletePK = fmt.Sprintf("DELETE FROM %s WHERE %s", quoteIdent(table), strings.Join(where, " AND "))
-		ta.current = fmt.Sprintf("SELECT %s FROM %s WHERE %s", strings.Join(names, ", "), quoteIdent(table), strings.Join(where, " AND "))
+		ta.deletePK = fmt.Sprintf("DELETE FROM %s WHERE %s", quoteIdent(t.Name), strings.Join(where, " AND "))
+		ta.current = fmt.Sprintf("SELECT %s FROM %s WHERE %s", strings.Join(names, ", "), quoteIdent(t.Name), strings.Join(where, " AND "))
+		if len(pk) == 1 {
+			ta.deleteHead = fmt.Sprintf("DELETE FROM %s WHERE %s IN (", quoteIdent(t.Name), pkq[0])
+		} else {
+			ta.deleteHead = fmt.Sprintf("DELETE FROM %s WHERE (%s) IN (", quoteIdent(t.Name), strings.Join(pkq, ", "))
+		}
 	} else {
 		where := make([]string, len(cols))
 		for i, c := range cols {
 			where[i] = quoteIdent(c) + " IS ?"
 		}
 		ta.deleteRows = fmt.Sprintf("DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s LIMIT 1)",
-			quoteIdent(table), quoteIdent(table), strings.Join(where, " AND "))
+			quoteIdent(t.Name), quoteIdent(t.Name), strings.Join(where, " AND "))
 	}
+	ta.upsert = ta.upsertHead + ta.rowPH + ta.upsertTail
 	return ta
 }
 
@@ -315,38 +379,352 @@ func jsonScalarEqual(a, b any) (equal, comparable bool) {
 	return false, false
 }
 
+// applyBatch is the shared preparation for one applyEntries call: per-table
+// cached statements, per-entry row keys, and the destination stamps that
+// could beat an incoming change.
+type applyBatch struct {
+	tables     map[string]*tableApply
+	pks        map[string][]string
+	keys       []string // per entry: table + "\x00" + entryKey ("" for no-pk tables)
+	local      map[string][]localStamp
+	strategies map[string]map[string]string
+	fast       bool // batched apply is provably equivalent for this batch
+}
+
 func applyEntries(ctx context.Context, dst *DB, self, peer, cursorName string, newPos int64, entries []LogEntry) (applied, skipped int, err error) {
 	strategies, err := dst.mergeStrategies(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
+	b := &applyBatch{
+		tables:     map[string]*tableApply{},
+		pks:        map[string][]string{},
+		keys:       make([]string, len(entries)),
+		strategies: strategies,
+		fast:       true,
+	}
+	for _, e := range entries {
+		if _, ok := b.tables[e.Table]; ok {
+			continue
+		}
+		t, terr := dst.userTable(e.Table)
+		if terr != nil {
+			return 0, 0, fmt.Errorf("replica is missing table %s: %w", e.Table, terr)
+		}
+		pk := pkColumns(t) // may be empty: such tables merge as multisets
+		b.tables[e.Table] = newTableApply(t, pk)
+		b.pks[e.Table] = pk
+	}
+	dst.annotateApplyTables(b)
+	for i, e := range entries {
+		ta := b.tables[e.Table]
+		if len(ta.pk) == 0 {
+			continue
+		}
+		row := e.After
+		if e.Op == "delete" {
+			row = e.Before
+		}
+		b.keys[i] = e.Table + "\x00" + entryKey(ta.pk, row)
+		if b.fast && !pkValuesNatural(ta, row) {
+			b.fast = false
+		}
+	}
+	local, err := localStamps(ctx, dst, entries, b, self)
+	if err != nil {
+		return 0, 0, err
+	}
+	b.local = local
+	if b.fast {
+		return applyEntriesBatched(ctx, dst, peer, cursorName, newPos, entries, b)
+	}
+	return applyEntriesPerEntry(ctx, dst, peer, cursorName, newPos, entries, b)
+}
+
+// annotateApplyTables records which change-log triggers each destination
+// table has and clears b.fast when the schema makes batched apply
+// non-equivalent to per-entry apply: generated columns (the upsert would
+// name them), a non-binary pk collation (database equality would match
+// rows the Go-side key keeps apart), any trigger other than the table's
+// own change-log triggers (it could read _cq_origin or write the log), a
+// trigger on _cq_log itself, or a cascading foreign key into a batch table
+// (cascade writes would add log rows the batch cannot attribute).
+func (d *DB) annotateApplyTables(b *applyBatch) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	cat := d.state.Catalog
+	for _, ta := range b.tables {
+		if len(ta.pk) == 0 {
+			continue
+		}
+		if ta.generated {
+			b.fast = false
+		}
+		for _, coll := range ta.pkCollate {
+			if coll != "" && !strings.EqualFold(coll, "binary") {
+				b.fast = false
+			}
+		}
+		for i, suffix := range []string{"i", "u", "d"} {
+			trig, ok := cat.TriggerByName("_cq_log_" + ta.name + "_" + suffix)
+			ta.logTrig[i] = ok
+			if ok {
+				ta.logTrigSQL[i] = trig.SQL
+				// Batched apply drops these triggers inside its
+				// transaction and writes the log rows itself, so it
+				// must be able to recreate them exactly and know they
+				// do nothing beyond the standard log insert.
+				if !standardLogTrigger(trig.SQL) {
+					b.fast = false
+				}
+			}
+		}
+	}
+	for name, trig := range cat.Triggers {
+		if trig.Table == catalog.Normalize("_cq_log") {
+			b.fast = false
+			continue
+		}
+		for _, ta := range b.tables {
+			if len(ta.pk) == 0 || trig.Table != catalog.Normalize(ta.name) {
+				continue
+			}
+			isLog := false
+			for _, suffix := range []string{"i", "u", "d"} {
+				if name == catalog.Normalize("_cq_log_"+ta.name+"_"+suffix) {
+					isLog = true
+				}
+			}
+			if !isLog {
+				b.fast = false
+			}
+		}
+	}
+	for _, t := range cat.Tables {
+		for _, c := range t.Columns {
+			if c.References == nil {
+				continue
+			}
+			action := strings.ToLower(c.References.OnDelete + " " + c.References.OnUpdate)
+			if !strings.Contains(action, "cascade") && !strings.Contains(action, "set ") {
+				continue
+			}
+			for _, ta := range b.tables {
+				if len(ta.pk) > 0 && catalog.Normalize(c.References.RefTable) == catalog.Normalize(ta.name) {
+					b.fast = false
+				}
+			}
+		}
+	}
+}
+
+// standardLogTrigger reports whether a change-log trigger body is the
+// single standard log insert EnableChangeLog creates (nothing else to
+// preserve when batched apply drops and recreates it).
+func standardLogTrigger(sql string) bool {
+	return sql != "" && strings.Count(sql, ";") == 1 &&
+		strings.Contains(sql, "INSERT INTO _cq_log") &&
+		strings.Contains(sql, "json_object(") &&
+		strings.Contains(sql, "_cq_origin")
+}
+
+// pkValuesNatural reports whether the entry's pk values have the types the
+// destination columns store, so a bulk IN (...) load keyed in Go finds
+// exactly the rows per-entry "WHERE pk = ?" would. A value column affinity
+// would convert (an int for a TEXT pk, a numeric string for an INTEGER pk,
+// a bool, a nested JSON value) makes the batch take the per-entry path.
+func pkValuesNatural(ta *tableApply, row map[string]any) bool {
+	for i, c := range ta.pk {
+		if i >= len(ta.pkTypes) {
+			return false
+		}
+		switch row[c].(type) {
+		case nil:
+			// A NULL pk may be auto-assigned on insert and cannot be
+			// re-read by key for the log row; per-entry apply handles it.
+			return false
+		case int64, int, float64:
+			switch ta.pkTypes[i] {
+			case "INTEGER", "NUMERIC", "REAL", "BLOB", "ANY":
+			default:
+				return false
+			}
+		case string, []byte:
+			switch ta.pkTypes[i] {
+			case "TEXT", "JSON", "BLOB", "ANY":
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// pendingWrite is one decided write waiting in a segment.
+type pendingWrite struct {
+	e        LogEntry
+	change   RowChange
+	curFound bool  // the row existed when the decision was made
+	curVals  []any // stored row before the write (log before-image), if curFound
+}
+
+// loadRowsByKey loads the stored row for each representative pk in reps,
+// keyed by entryKey. It avoids WHERE pk IN (...): in this engine an IN
+// list whose values are mostly absent (the common replication case: new
+// rows) falls back to a full scan evaluating the list per row, which is
+// orders of magnitude more allocation than the alternatives. A bounded
+// range scan on the first pk column covers the wanted keys when they
+// share a comparable type; anything it cannot prove absent (range wider
+// than the limit, mixed pk types) is checked with per-key pk = ? probes,
+// which take the index path.
+func loadRowsByKey(ctx context.Context, tx *Tx, ta *tableApply, reps []map[string]any) (map[string][]any, error) {
+	out := make(map[string][]any, len(reps))
+	if len(reps) == 0 {
+		return out, nil
+	}
+	wanted := make(map[string]map[string]any, len(reps))
+	for _, row := range reps {
+		wanted[entryKey(ta.pk, row)] = row
+	}
+	// Range scan on the first pk column, if every wanted value shares a
+	// comparable type.
+	first := ta.pk[0]
+	var lo, hi any
+	rangeOK := true
+	for _, row := range reps {
+		v := row[first]
+		switch x := v.(type) {
+		case int64:
+			if lo == nil {
+				lo, hi = x, x
+			} else if l, ok := lo.(int64); ok {
+				if x < l {
+					lo = x
+				}
+				if x > hi.(int64) {
+					hi = x
+				}
+			} else {
+				rangeOK = false
+			}
+		case int:
+			if lo == nil {
+				lo, hi = int64(x), int64(x)
+			} else if l, ok := lo.(int64); ok {
+				if int64(x) < l {
+					lo = int64(x)
+				}
+				if int64(x) > hi.(int64) {
+					hi = int64(x)
+				}
+			} else {
+				rangeOK = false
+			}
+		case string:
+			if lo == nil {
+				lo, hi = x, x
+			} else if l, ok := lo.(string); ok {
+				if x < l {
+					lo = x
+				}
+				if x > hi.(string) {
+					hi = x
+				}
+			} else {
+				rangeOK = false
+			}
+		case float64:
+			if lo == nil {
+				lo, hi = x, x
+			} else if l, ok := lo.(float64); ok {
+				if x < l {
+					lo = x
+				}
+				if x > hi.(float64) {
+					hi = x
+				}
+			} else {
+				rangeOK = false
+			}
+		default:
+			rangeOK = false
+		}
+		if !rangeOK {
+			break
+		}
+	}
+	if rangeOK {
+		limit := 4*len(reps) + 64
+		names := make([]string, len(ta.cols))
+		for i, c := range ta.cols {
+			names[i] = quoteIdent(c)
+		}
+		q := fmt.Sprintf("SELECT %s FROM %s WHERE %s >= ? AND %s <= ? LIMIT %d",
+			strings.Join(names, ", "), quoteIdent(ta.name), quoteIdent(first), quoteIdent(first), limit)
+		rows, err := tx.Query(ctx, q, lo, hi)
+		if err != nil {
+			return nil, err
+		}
+		scanned := 0
+		for r, ok := rows.Next(); ok; r, ok = rows.Next() {
+			scanned++
+			vals := make([]any, len(ta.pk))
+			for k, idx := range ta.pkIdx {
+				if idx < len(r) {
+					vals[k] = r[idx]
+				}
+			}
+			if key := keyFromVals(vals); wanted[key] != nil {
+				out[key] = append([]any(nil), r...)
+			}
+		}
+		if scanned < limit {
+			return out, nil // range exhausted: missing keys are absent
+		}
+		// Range truncated: prove the remaining keys one by one below.
+	}
+	for key, row := range wanted {
+		if _, ok := out[key]; ok {
+			continue
+		}
+		vals, found, err := ta.currentVals(ctx, tx, row)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			out[key] = append([]any(nil), vals...)
+		}
+	}
+	return out, nil
+}
+
+// applyEntriesBatched is applyEntries with the per-entry core statements
+// batched: the current rows for every key in the batch are loaded with a
+// few IN (...) queries, decisions are made sequentially against that state
+// (exactly as the per-entry path decides against the transaction), and
+// consecutive writes to one table are flushed as chunked multi-row
+// upserts / IN deletes in the same single transaction.
+//
+// Two details keep it equivalent to per-entry apply:
+//   - A key written earlier in the batch is re-read from the transaction
+//     before its next decision, because column affinity may have stored a
+//     different representation than the incoming JSON value.
+//   - Firing the change-log trigger per row is the expensive part, and
+//     it would stamp every row with the single _cq_origin ts. So the
+//     batch tables' standard log triggers are dropped inside the
+//     transaction, each chunk writes the log rows itself in one
+//     multi-row insert (each entry's own ts, stored before/after
+//     images), and the triggers are recreated before commit. A rollback
+//     restores them, and other connections see the old schema until
+//     commit.
+func applyEntriesBatched(ctx context.Context, dst *DB, peer, cursorName string, newPos int64, entries []LogEntry, b *applyBatch) (applied, skipped int, err error) {
 	tx, err := dst.Begin(ctx, TxOptions{})
 	if err != nil {
 		return 0, 0, err
 	}
 	fail := func(e error) (int, int, error) { tx.Rollback(); return 0, 0, e }
-	tables := map[string]*tableApply{}
-	pks := map[string][]string{}
-	for _, e := range entries {
-		if _, ok := tables[e.Table]; ok {
-			continue
-		}
-		t, terr := dst.userTable(e.Table)
-		if terr != nil {
-			return fail(fmt.Errorf("replica is missing table %s: %w", e.Table, terr))
-		}
-		pk := pkColumns(t) // may be empty: such tables merge as multisets
-		cols := make([]string, len(t.Columns))
-		for i, c := range t.Columns {
-			cols[i] = c.Name
-		}
-		tables[e.Table] = newTableApply(pk, cols, e.Table)
-		pks[e.Table] = pk
-	}
-	local, err := localStamps(ctx, dst, entries, pks, self)
-	if err != nil {
-		return fail(err)
-	}
 	if _, err := tx.Exec(ctx, `DELETE FROM _cq_origin`); err != nil {
 		return fail(err)
 	}
@@ -362,8 +740,429 @@ func applyEntries(ctx context.Context, dst *DB, self, peer, cursorName string, n
 		_, err := tx.Exec(ctx, `UPDATE _cq_origin SET ts = ?`, ts)
 		return err
 	}
-	for _, e := range entries {
-		ta := tables[e.Table]
+	// Drop the batch tables' log triggers for the duration of the
+	// transaction; flush writes their log rows in bulk and they are
+	// recreated below before commit.
+	var dropped []string
+	for _, ta := range b.tables {
+		if len(ta.pk) == 0 {
+			continue
+		}
+		for i, suffix := range []string{"i", "u", "d"} {
+			if !ta.logTrig[i] {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `DROP TRIGGER `+quoteIdent("_cq_log_"+ta.name+"_"+suffix)); err != nil {
+				return fail(err)
+			}
+			dropped = append(dropped, ta.logTrigSQL[i])
+		}
+	}
+	// Bulk-load the current row for every distinct pk in the batch.
+	state := map[string][]any{}
+	for table, ta := range b.tables {
+		if len(ta.pk) == 0 {
+			continue
+		}
+		seen := map[string]bool{}
+		var reps []map[string]any
+		for i, e := range entries {
+			if e.Table != table || seen[b.keys[i]] {
+				continue
+			}
+			seen[b.keys[i]] = true
+			row := e.After
+			if e.Op == "delete" {
+				row = e.Before
+			}
+			reps = append(reps, row)
+		}
+		found, err := loadRowsByKey(ctx, tx, ta, reps)
+		if err != nil {
+			return fail(err)
+		}
+		for key, vals := range found {
+			state[table+"\x00"+key] = vals
+		}
+	}
+	dirty := map[string]bool{}
+	var segTable string
+	var segDelete bool
+	var seg []pendingWrite
+	flush := func() error {
+		if len(seg) == 0 {
+			return nil
+		}
+		ta := b.tables[segTable]
+		var q strings.Builder
+		args := make([]any, 0, len(seg)*len(ta.cols))
+		if segDelete {
+			q.WriteString(ta.deleteHead)
+			for j, w := range seg {
+				if j > 0 {
+					q.WriteString(", ")
+				}
+				if len(ta.pk) > 1 {
+					q.WriteString("(")
+					for k := range ta.pk {
+						if k > 0 {
+							q.WriteString(", ")
+						}
+						q.WriteString("?")
+					}
+					q.WriteString(")")
+				} else {
+					q.WriteString("?")
+				}
+				for _, c := range ta.pk {
+					args = append(args, sqlArg(w.change.Before[c]))
+				}
+			}
+			q.WriteString(")")
+		} else {
+			q.WriteString(ta.upsertHead)
+			for j, w := range seg {
+				if j > 0 {
+					q.WriteString(", ")
+				}
+				q.WriteString(ta.rowPH)
+				for _, c := range ta.cols {
+					args = append(args, sqlArg(w.change.After[c]))
+				}
+			}
+			q.WriteString(ta.upsertTail)
+		}
+		if _, err := tx.Exec(ctx, q.String(), args...); err != nil {
+			return fmt.Errorf("applying %s %s: %w", seg[0].e.Op, segTable, err)
+		}
+		// Write the change-log rows the dropped triggers would have
+		// written, in one multi-row insert: each entry's own ts, the
+		// stored before-image, and the stored after-image re-read from
+		// the transaction (column affinity may have converted values).
+		// Only ops whose trigger was present are logged, as before.
+		type loggedWrite struct {
+			w  pendingWrite
+			op string
+		}
+		var logged []loggedWrite
+		for _, w := range seg {
+			switch {
+			case segDelete:
+				if ta.logTrig[2] {
+					logged = append(logged, loggedWrite{w, "delete"})
+				}
+			case w.curFound:
+				if ta.logTrig[1] {
+					logged = append(logged, loggedWrite{w, "update"})
+				}
+			default:
+				if ta.logTrig[0] {
+					logged = append(logged, loggedWrite{w, "insert"})
+				}
+			}
+		}
+		if len(logged) > 0 {
+			var afterVals map[string][]any
+			if !segDelete {
+				reps := make([]map[string]any, len(logged))
+				for j, lw := range logged {
+					reps[j] = lw.w.change.After
+				}
+				var err error
+				afterVals, err = loadRowsByKey(ctx, tx, ta, reps)
+				if err != nil {
+					return err
+				}
+			}
+			var q strings.Builder
+			q.WriteString(`INSERT INTO _cq_log(ts, tbl, op, before, after, origin) VALUES `)
+			args := make([]any, 0, len(logged)*3)
+			for j, lw := range logged {
+				if j > 0 {
+					q.WriteString(", ")
+				}
+				args = append(args, lw.w.e.TS)
+				q.WriteString("(?, ")
+				q.WriteString(litSQL(ta.name))
+				q.WriteString(", ")
+				q.WriteString(litSQL(lw.op))
+				q.WriteString(", ")
+				if lw.op == "insert" {
+					q.WriteString("NULL")
+				} else {
+					q.WriteString("?")
+					args = append(args, logRowJSON(ta.cols, lw.w.curVals))
+				}
+				q.WriteString(", ")
+				if lw.op == "delete" {
+					q.WriteString("NULL")
+				} else {
+					row := lw.w.change.After
+					vals := make([]any, len(ta.pk))
+					for k, c := range ta.pk {
+						vals[k] = row[c]
+					}
+					stored, ok := afterVals[keyFromVals(vals)]
+					if !ok {
+						return fmt.Errorf("applying %s %s: written row not found for change log", lw.w.e.Op, segTable)
+					}
+					q.WriteString("?")
+					args = append(args, logRowJSON(ta.cols, stored))
+				}
+				q.WriteString(", ")
+				q.WriteString(litSQL(peer))
+				q.WriteString(")")
+			}
+			if _, err := tx.Exec(ctx, q.String(), args...); err != nil {
+				return fmt.Errorf("applying %s %s: %w", seg[0].e.Op, segTable, err)
+			}
+		}
+		seg = seg[:0]
+		return nil
+	}
+	for i, e := range entries {
+		ta := b.tables[e.Table]
+		row := e.After
+		if e.Op == "delete" {
+			row = e.Before
+		}
+		if len(ta.pk) == 0 {
+			// No key: rows are a multiset and every change is applied once, in
+			// order (an update is "remove the old row, add the new one").
+			if err := flush(); err != nil {
+				return fail(err)
+			}
+			if err := setOriginTS(e.TS); err != nil {
+				return fail(err)
+			}
+			if e.Op != "insert" {
+				if err := ta.apply(ctx, tx, RowChange{Op: "delete", Before: e.Before}); err != nil {
+					return fail(err)
+				}
+			}
+			if e.Op != "delete" {
+				if err := ta.apply(ctx, tx, RowChange{Op: "insert", After: e.After}); err != nil {
+					return fail(err)
+				}
+			}
+			applied++
+			continue
+		}
+		skey := b.keys[i]
+		if dirty[skey] {
+			if err := flush(); err != nil {
+				return fail(err)
+			}
+			curVals, curFound, err := ta.currentVals(ctx, tx, row)
+			if err != nil {
+				return fail(err)
+			}
+			if curFound {
+				state[skey] = append([]any(nil), curVals...)
+			} else {
+				delete(state, skey)
+			}
+			dirty[skey] = false
+		}
+		strat := b.strategies[strings.ToLower(e.Table)]
+		// Last writer wins: skip when the destination already holds a newer
+		// change to this row (ties: the larger peer name wins).
+		newer := localIsNewer(b.local, e, skey, peer)
+		if newer && len(strat) == 0 {
+			skipped++
+			continue
+		}
+		// Already in the desired state (a change that travelled round a relay)?
+		curVals, curFound := state[skey]
+		if len(strat) == 0 && ((e.Op == "delete" && !curFound) || (e.Op != "delete" && curFound && ta.sameVals(curVals, e.After))) {
+			continue
+		}
+		change := RowChange{Op: e.Op, Before: e.Before, After: e.After}
+		if len(strat) > 0 && e.Op != "delete" && curFound {
+			// Column strategies merge the change into the local row instead of
+			// overwriting it; other columns stay last-writer-wins.
+			cur := make(map[string]any, len(ta.cols))
+			for j, c := range ta.cols {
+				cur[c] = curVals[j]
+			}
+			merged := mergeWithStrategies(cur, e.Before, e.After, strat, newer)
+			if sameRow(merged, cur) {
+				skipped++
+				continue
+			}
+			change = RowChange{Op: "update", Before: cur, After: merged}
+		} else if newer {
+			skipped++
+			continue
+		}
+		isDelete := change.Op == "delete"
+		chunkRows := 480 / len(ta.cols)
+		if isDelete {
+			chunkRows = 128 / len(ta.pk)
+		}
+		if chunkRows < 1 {
+			chunkRows = 1
+		}
+		if len(seg) > 0 && (segTable != e.Table || segDelete != isDelete || len(seg) >= chunkRows) {
+			if err := flush(); err != nil {
+				return fail(err)
+			}
+		}
+		if len(seg) == 0 {
+			segTable, segDelete = e.Table, isDelete
+		}
+		seg = append(seg, pendingWrite{e: e, change: change, curFound: curFound, curVals: curVals})
+		if isDelete {
+			delete(state, skey)
+		} else {
+			vals := make([]any, len(ta.cols))
+			for j, c := range ta.cols {
+				vals[j] = change.After[c]
+			}
+			state[skey] = vals
+		}
+		dirty[skey] = true
+		applied++
+	}
+	if err := flush(); err != nil {
+		return fail(err)
+	}
+	for _, sql := range dropped {
+		if _, err := tx.Exec(ctx, sql); err != nil {
+			return fail(err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM _cq_origin`); err != nil {
+		return fail(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO _cq_cursors(name, position) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET position = excluded.position`, cursorName, newPos); err != nil {
+		return fail(err)
+	}
+	return applied, skipped, tx.Commit()
+}
+
+// logRowJSON renders a stored row as the change-log trigger's
+// json_object(col, NEW.col, ...) would: column order preserved, JSON text
+// stored in a column embedded as JSON, integral floats as integers, blobs
+// as text. It is the before/after image batched apply writes itself.
+func logRowJSON(cols []string, vals []any) string {
+	b := make([]byte, 0, 64)
+	b = append(b, '{')
+	for i, c := range cols {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = appendLogJSONString(b, c)
+		b = append(b, ':')
+		var v any
+		if i < len(vals) {
+			v = vals[i]
+		}
+		b = appendLogValue(b, v)
+	}
+	return string(append(b, '}'))
+}
+
+func appendLogValue(b []byte, v any) []byte {
+	switch x := v.(type) {
+	case nil:
+		return append(b, "null"...)
+	case bool:
+		if x {
+			return append(b, "true"...)
+		}
+		return append(b, "false"...)
+	case int64:
+		return strconv.AppendInt(b, x, 10)
+	case int:
+		return strconv.AppendInt(b, int64(x), 10)
+	case float64:
+		if x == float64(int64(x)) && x >= -9e15 && x <= 9e15 {
+			return strconv.AppendInt(b, int64(x), 10)
+		}
+		j, err := json.Marshal(x)
+		if err != nil { // NaN/Inf: json_object stores null
+			return append(b, "null"...)
+		}
+		return append(b, j...)
+	case string:
+		if t := strings.TrimSpace(x); len(t) > 0 && (t[0] == '[' || t[0] == '{') && json.Valid([]byte(x)) {
+			var buf bytes.Buffer
+			if err := json.Compact(&buf, []byte(x)); err == nil {
+				return append(b, buf.String()...)
+			}
+		}
+		return appendLogJSONString(b, x)
+	case []byte:
+		return appendLogJSONString(b, string(x))
+	case json.Number:
+		return append(b, x...)
+	default:
+		j, err := json.Marshal(v)
+		if err != nil {
+			return append(b, "null"...)
+		}
+		return append(b, j...)
+	}
+}
+
+// appendLogJSONString appends s as a JSON string literal. Invalid UTF-8
+// becomes U+FFFD, as it does through the trigger's json_object.
+func appendLogJSONString(b []byte, s string) []byte {
+	b = append(b, '"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			b = append(b, '\\', '"')
+		case '\\':
+			b = append(b, '\\', '\\')
+		case '\n':
+			b = append(b, '\\', 'n')
+		case '\r':
+			b = append(b, '\\', 'r')
+		case '\t':
+			b = append(b, '\\', 't')
+		case '\b':
+			b = append(b, '\\', 'b')
+		case '\f':
+			b = append(b, '\\', 'f')
+		default:
+			if r < 0x20 {
+				b = append(b, fmt.Sprintf("\\u%04x", r)...)
+			} else {
+				b = append(b, string(r)...)
+			}
+		}
+	}
+	return append(b, '"')
+}
+
+// applyEntriesPerEntry is the original one-statement-per-entry apply, kept
+// for batches whose schema or pk value types make batched apply
+// non-equivalent (see annotateApplyTables and pkValuesNatural).
+func applyEntriesPerEntry(ctx context.Context, dst *DB, peer, cursorName string, newPos int64, entries []LogEntry, b *applyBatch) (applied, skipped int, err error) {
+	tx, err := dst.Begin(ctx, TxOptions{})
+	if err != nil {
+		return 0, 0, err
+	}
+	fail := func(e error) (int, int, error) { tx.Rollback(); return 0, 0, e }
+	if _, err := tx.Exec(ctx, `DELETE FROM _cq_origin`); err != nil {
+		return fail(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO _cq_origin(origin, ts) VALUES (?, 0)`, peer); err != nil {
+		return fail(err)
+	}
+	originTS := int64(0)
+	setOriginTS := func(ts int64) error {
+		if ts == originTS {
+			return nil
+		}
+		originTS = ts
+		_, err := tx.Exec(ctx, `UPDATE _cq_origin SET ts = ?`, ts)
+		return err
+	}
+	for i, e := range entries {
+		ta := b.tables[e.Table]
 		row := e.After
 		if e.Op == "delete" {
 			row = e.Before
@@ -387,11 +1186,10 @@ func applyEntries(ctx context.Context, dst *DB, self, peer, cursorName string, n
 			applied++
 			continue
 		}
-		key := entryKey(ta.pk, row)
-		strat := strategies[strings.ToLower(e.Table)]
+		strat := b.strategies[strings.ToLower(e.Table)]
 		// Last writer wins: skip when the destination already holds a newer
 		// change to this row (ties: the larger peer name wins).
-		newer := localIsNewer(local, e, key, peer)
+		newer := localIsNewer(b.local, e, b.keys[i], peer)
 		if newer && len(strat) == 0 {
 			skipped++
 			continue
@@ -409,8 +1207,8 @@ func applyEntries(ctx context.Context, dst *DB, self, peer, cursorName string, n
 			// Column strategies merge the change into the local row instead of
 			// overwriting it; other columns stay last-writer-wins.
 			cur := make(map[string]any, len(ta.cols))
-			for i, c := range ta.cols {
-				cur[c] = curVals[i]
+			for j, c := range ta.cols {
+				cur[c] = curVals[j]
 			}
 			merged := mergeWithStrategies(cur, e.Before, e.After, strat, newer)
 			if sameRow(merged, cur) {
@@ -446,54 +1244,72 @@ type localStamp struct {
 }
 
 // localStamps reads the destination's log once for a whole batch and indexes
-// the changes that could beat an incoming one (table + key -> stamps), instead
-// of re-reading the log for every entry.
-func localStamps(ctx context.Context, dst *DB, entries []LogEntry, pks map[string][]string, self string) (map[string][]localStamp, error) {
+// the changes that could beat an incoming one (table + key -> stamps),
+// instead of re-reading the log for every entry. It queries per table with
+// that table's earliest incoming ts, so unrelated tables and older history
+// are not decoded. Only the newest stamp per origin is kept per row: an
+// older stamp from the same origin can never beat a change the newer one
+// does not.
+func localStamps(ctx context.Context, dst *DB, entries []LogEntry, b *applyBatch, self string) (map[string][]localStamp, error) {
 	out := map[string][]localStamp{}
 	if len(entries) == 0 {
 		return out, nil
 	}
-	minTS := entries[0].TS
+	minTS := map[string]int64{}
 	for _, e := range entries {
-		if e.TS < minTS {
-			minTS = e.TS
+		if cur, ok := minTS[e.Table]; !ok || e.TS < cur {
+			minTS[e.Table] = e.TS
 		}
 	}
-	rows, err := dst.Query(ctx, `SELECT tbl, ts, origin, before, after FROM _cq_log WHERE ts >= ? ORDER BY seq`, minTS)
-	if err != nil {
-		return nil, err
+	add := func(skey string, ts int64, origin string) {
+		stamps := out[skey]
+		for i, st := range stamps {
+			if st.origin == origin {
+				if ts > st.ts {
+					stamps[i].ts = ts
+					out[skey] = stamps
+				}
+				return
+			}
+		}
+		out[skey] = append(stamps, localStamp{ts: ts, origin: origin})
 	}
-	for r, ok := rows.Next(); ok; r, ok = rows.Next() {
-		table := strVal(r[0])
-		pk, ok := pks[table]
-		if !ok || len(pk) == 0 {
+	for table, pk := range b.pks {
+		if len(pk) == 0 {
 			continue
 		}
-		row := decodeLogMap(r[4])
-		if row == nil {
-			row = decodeLogMap(r[3])
+		rows, err := dst.Query(ctx, `SELECT ts, origin, before, after FROM _cq_log WHERE tbl = ? AND ts >= ? ORDER BY seq`, table, minTS[table])
+		if err != nil {
+			return nil, err
 		}
-		if row == nil {
-			continue
+		for r, ok := rows.Next(); ok; r, ok = rows.Next() {
+			row := decodeLogMap(r[3])
+			if row == nil {
+				row = decodeLogMap(r[2])
+			}
+			if row == nil {
+				continue
+			}
+			origin := self
+			if r[1] != nil {
+				origin = strVal(r[1])
+			}
+			add(table+"\x00"+entryKey(pk, row), toInt64(r[0]), origin)
 		}
-		origin := self
-		if r[2] != nil {
-			origin = strVal(r[2])
-		}
-		k := table + "\x00" + entryKey(pk, row)
-		out[k] = append(out[k], localStamp{ts: toInt64(r[1]), origin: origin})
 	}
 	return out, nil
 }
 
 // localIsNewer reports whether the destination holds a change to the same row
 // that beats e under last-writer-wins (ties: the larger peer name wins).
-func localIsNewer(local map[string][]localStamp, e LogEntry, key, peer string) bool {
-	for _, st := range local[e.Table+"\x00"+key] {
-		if st.origin == peer && st.ts == e.TS {
+// skey is the entry's table + "\x00" + entryKey.
+func localIsNewer(local map[string][]localStamp, e LogEntry, skey, peer string) bool {
+	for _, st := range local[skey] {
+		origin := st.origin
+		if origin == peer && st.ts == e.TS {
 			continue // the very change being re-applied
 		}
-		if st.ts > e.TS || (st.ts == e.TS && strings.Compare(st.origin, peer) > 0) {
+		if st.ts > e.TS || (st.ts == e.TS && strings.Compare(origin, peer) > 0) {
 			return true
 		}
 	}
@@ -547,7 +1363,7 @@ func (d *DB) SetMergeStrategy(ctx context.Context, table, column, strategy strin
 	if !found {
 		return fmt.Errorf("no column %s.%s", table, column)
 	}
-	if err := d.ensureSys(ctx, "log", logDDL, cursorDDL, originDDL, mergeDDL); err != nil {
+	if err := d.ensureLog(ctx); err != nil {
 		return err
 	}
 	if strategy == "lww" {
@@ -652,13 +1468,20 @@ func unionJSONArrays(a, b any) any {
 // did; entries that originated from self are ignored. Pass the cursor of the
 // last entry of the batch as upTo, and use PeerCursor to find where to resume.
 func (d *DB) ApplyRemote(ctx context.Context, self, peer string, upTo int64, entries []LogEntry) (SyncResult, error) {
-	if err := d.ensureSys(ctx, "log", logDDL, cursorDDL, originDDL, mergeDDL); err != nil {
+	if err := d.ensureLog(ctx); err != nil {
 		return SyncResult{}, err
 	}
-	var ship []LogEntry
-	for _, e := range entries {
-		if e.Origin != self {
-			ship = append(ship, e)
+	ship := entries
+	for i, e := range entries {
+		if e.Origin == self { // came from this peer originally
+			ship = make([]LogEntry, 0, len(entries)-1)
+			ship = append(ship, entries[:i]...)
+			for _, e2 := range entries[i+1:] {
+				if e2.Origin != self {
+					ship = append(ship, e2)
+				}
+			}
+			break
 		}
 	}
 	applied, skipped, err := applyEntries(ctx, d, self, peer, "sync:"+peer, upTo, ship)

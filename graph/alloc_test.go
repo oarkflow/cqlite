@@ -285,7 +285,9 @@ func TestMatchAllocations(t *testing.T) {
 			for _, ok := rows.Next(); ok; _, ok = rows.Next() {
 			}
 		}},
-		{"filter-count", 250000, func() {
+		// Fast count path (fastcount.go): two flat table scans, ~27 allocs
+		// at any scale; the threshold catches a fall back to the join.
+		{"filter-count", 2000, func() {
 			rows, err := g.Match(ctx, `MATCH (a:Person)-[:KNOWS]->(b) WHERE b.age > 70 RETURN count(*)`, nil)
 			if err != nil {
 				t.Fatal(err)

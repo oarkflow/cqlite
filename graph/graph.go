@@ -61,6 +61,9 @@ type Graph struct {
 	// fresh, so errors and semantics are exactly the uncached ones.
 	mu    sync.RWMutex
 	cache map[string]*compiledQuery
+	// Compiled count/filter fast-path plans by query text (see
+	// fastcount.go); a nil plan means the general SQL path handles it.
+	fastCache map[string]*fastPlan
 }
 
 type argSlot struct {
@@ -252,6 +255,15 @@ func (g *Graph) compileFresh(query string, params map[string]any, store bool) (s
 // Match runs a Cypher MATCH ... RETURN query. A node or relationship returned
 // whole is a JSON object ({"id", "label"/"type", "properties"}).
 func (g *Graph) Match(ctx context.Context, query string, params map[string]any) (*cqlite.Rows, error) {
+	// Count/filter shapes run from two plain table scans instead of the
+	// general join when provably equivalent (see fastcount.go); anything
+	// else, and any data the fast path cannot prove equivalent, falls
+	// through to the compiled SQL below.
+	if plan := g.fastPlanFor(query); plan != nil {
+		if rows, ok := g.execFastCount(ctx, plan, params); ok {
+			return rows, nil
+		}
+	}
 	sql, args, err := g.Compile(query, params)
 	if err != nil {
 		return nil, err

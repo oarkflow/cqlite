@@ -1,7 +1,6 @@
 package cqlite
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -21,6 +20,18 @@ import (
 const rowCodecV2Magic = "CQR2"
 
 func encodeRowVersionV2(schema *catalog.Table, row rowVersion) ([]byte, error) {
+	size, err := encodedRowVersionSize(schema, row)
+	if err != nil {
+		return nil, err
+	}
+	return appendRowVersionV2(make([]byte, 0, size), schema, row)
+}
+
+// appendRowVersionV2 is encodeRowVersionV2 appending to dst, so encoders
+// that already hold an output buffer (the delta WAL) pay no per-row
+// allocation and no second copy of the encoded row. On error dst is
+// returned unchanged in length (its spare capacity may hold partial data).
+func appendRowVersionV2(dst []byte, schema *catalog.Table, row rowVersion) ([]byte, error) {
 	schema.EnsureColumnIDs()
 	row.ensurePositioned(schema)
 	values := row.positionedValues()
@@ -28,114 +39,163 @@ func encodeRowVersionV2(schema *catalog.Table, row rowVersion) ([]byte, error) {
 	for last >= 0 && (last >= len(values) || values[last] == nil) {
 		last--
 	}
-	var buf bytes.Buffer
-	buf.WriteString(rowCodecV2Magic)
-	var tmp [binary.MaxVarintLen64]byte
-	putU := func(v uint64) {
-		n := binary.PutUvarint(tmp[:], v)
-		buf.Write(tmp[:n])
-	}
-	putZ := func(v int64) {
-		n := binary.PutVarint(tmp[:], v)
-		buf.Write(tmp[:n])
-	}
-	putZ(row.RowID)
-	putU(row.Created)
-	putU(row.Deleted)
-	putU(uint64(last + 1))
+	start := len(dst)
+	dst = append(dst, rowCodecV2Magic...)
+	dst = binary.AppendVarint(dst, row.RowID)
+	dst = binary.AppendUvarint(dst, row.Created)
+	dst = binary.AppendUvarint(dst, row.Deleted)
+	dst = binary.AppendUvarint(dst, uint64(last+1))
 	for i := 0; i <= last; i++ {
-		putU(uint64(schema.Columns[i].ID))
-		if err := encodeRowValueV2(&buf, values[i]); err != nil {
-			return nil, err
+		dst = binary.AppendUvarint(dst, uint64(schema.Columns[i].ID))
+		var err error
+		dst, err = appendRowValueV2(dst, values[i])
+		if err != nil {
+			return dst[:start], err
 		}
 	}
-	return buf.Bytes(), nil
+	return dst, nil
 }
 
-func encodeRowValueV2(buf *bytes.Buffer, value any) error {
-	var tmp [binary.MaxVarintLen64]byte
-	putZ := func(v int64) {
-		n := binary.PutVarint(tmp[:], v)
-		buf.Write(tmp[:n])
+// encodedRowVersionSize is the exact length appendRowVersionV2 will
+// produce, with the same errors, so length-prefixed encoders can write
+// the prefix first instead of encoding to a scratch buffer and copying.
+func encodedRowVersionSize(schema *catalog.Table, row rowVersion) (int, error) {
+	schema.EnsureColumnIDs()
+	row.ensurePositioned(schema)
+	values := row.positionedValues()
+	last := len(schema.Columns) - 1
+	for last >= 0 && (last >= len(values) || values[last] == nil) {
+		last--
 	}
+	size := len(rowCodecV2Magic) + varintSize(row.RowID) +
+		uvarintSize(row.Created) + uvarintSize(row.Deleted) +
+		uvarintSize(uint64(last+1))
+	for i := 0; i <= last; i++ {
+		n, err := encodedRowValueSize(values[i])
+		if err != nil {
+			return 0, err
+		}
+		size += uvarintSize(uint64(schema.Columns[i].ID)) + n
+	}
+	return size, nil
+}
+
+func uvarintSize(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
+}
+
+func varintSize(v int64) int {
+	return uvarintSize(uint64(v<<1) ^ uint64(v>>63))
+}
+
+func encodedRowValueSize(value any) (int, error) {
 	switch v := value.(type) {
 	case nil:
-		buf.WriteByte(rowValueNull)
+		return 1, nil
 	case bool:
-		buf.WriteByte(rowValueInteger)
-		if v {
-			putZ(1)
-		} else {
-			putZ(0)
-		}
+		return 2, nil // tag + one-byte zigzag 0/1
 	case int:
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
+		return 1 + varintSize(int64(v)), nil
 	case int8:
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
+		return 1 + varintSize(int64(v)), nil
 	case int16:
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
+		return 1 + varintSize(int64(v)), nil
 	case int32:
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
+		return 1 + varintSize(int64(v)), nil
 	case int64:
-		buf.WriteByte(rowValueInteger)
-		putZ(v)
+		return 1 + varintSize(v), nil
 	case uint:
 		if uint64(v) > math.MaxInt64 {
-			return errors.New("unsigned integer exceeds INTEGER range")
+			return 0, errors.New("unsigned integer exceeds INTEGER range")
 		}
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
+		return 1 + varintSize(int64(v)), nil
 	case uint8:
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
+		return 1 + varintSize(int64(v)), nil
 	case uint16:
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
+		return 1 + varintSize(int64(v)), nil
 	case uint32:
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
+		return 1 + varintSize(int64(v)), nil
 	case uint64:
 		if v > math.MaxInt64 {
-			return errors.New("unsigned integer exceeds INTEGER range")
+			return 0, errors.New("unsigned integer exceeds INTEGER range")
 		}
-		buf.WriteByte(rowValueInteger)
-		putZ(int64(v))
-	case float32:
-		buf.WriteByte(rowValueReal)
-		var b [8]byte
-		binary.LittleEndian.PutUint64(b[:], math.Float64bits(float64(v)))
-		buf.Write(b[:])
-	case float64:
-		buf.WriteByte(rowValueReal)
-		var b [8]byte
-		binary.LittleEndian.PutUint64(b[:], math.Float64bits(v))
-		buf.Write(b[:])
+		return 1 + varintSize(int64(v)), nil
+	case float32, float64:
+		return 9, nil
 	case string:
-		buf.WriteByte(rowValueText)
-		n := binary.PutUvarint(tmp[:], uint64(len(v)))
-		buf.Write(tmp[:n])
-		buf.WriteString(v)
+		return 1 + uvarintSize(uint64(len(v))) + len(v), nil
 	case []byte:
 		if v == nil {
-			buf.WriteByte(rowValueNull)
-			return nil
+			return 1, nil
 		}
-		buf.WriteByte(rowValueBlob)
-		n := binary.PutUvarint(tmp[:], uint64(len(v)))
-		buf.Write(tmp[:n])
-		buf.Write(v)
+		return 1 + uvarintSize(uint64(len(v))) + len(v), nil
 	default:
-		// Fall back to the v1 encoder's normalization (json.Number etc.)
-		// by re-encoding through a one-value v1 buffer is overkill; the
-		// engine normalizes values to storage classes before persistence,
-		// so anything else is a bug worth surfacing.
-		return errors.New("unsupported row value type for codec v2")
+		return 0, errors.New("unsupported row value type for codec v2")
 	}
-	return nil
+}
+
+func appendRowValueV2(dst []byte, value any) ([]byte, error) {
+	switch v := value.(type) {
+	case nil:
+		return append(dst, rowValueNull), nil
+	case bool:
+		if v {
+			return binary.AppendVarint(append(dst, rowValueInteger), 1), nil
+		}
+		return binary.AppendVarint(append(dst, rowValueInteger), 0), nil
+	case int:
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case int8:
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case int16:
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case int32:
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case int64:
+		return binary.AppendVarint(append(dst, rowValueInteger), v), nil
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return dst, errors.New("unsigned integer exceeds INTEGER range")
+		}
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case uint8:
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case uint16:
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case uint32:
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case uint64:
+		if v > math.MaxInt64 {
+			return dst, errors.New("unsigned integer exceeds INTEGER range")
+		}
+		return binary.AppendVarint(append(dst, rowValueInteger), int64(v)), nil
+	case float32:
+		dst = append(dst, rowValueReal)
+		return binary.LittleEndian.AppendUint64(dst, math.Float64bits(float64(v))), nil
+	case float64:
+		dst = append(dst, rowValueReal)
+		return binary.LittleEndian.AppendUint64(dst, math.Float64bits(v)), nil
+	case string:
+		dst = append(dst, rowValueText)
+		dst = binary.AppendUvarint(dst, uint64(len(v)))
+		return append(dst, v...), nil
+	case []byte:
+		if v == nil {
+			return append(dst, rowValueNull), nil
+		}
+		dst = append(dst, rowValueBlob)
+		dst = binary.AppendUvarint(dst, uint64(len(v)))
+		return append(dst, v...), nil
+	default:
+		// The engine normalizes values to storage classes before
+		// persistence, so anything else is a bug worth surfacing.
+		return dst, errors.New("unsupported row value type for codec v2")
+	}
 }
 
 func decodeRowVersionV2(schema *catalog.Table, data []byte, includeValues bool) (rowVersion, error) {

@@ -16,21 +16,180 @@ import (
 // (when changed), pragmas, and the rows that actually changed, instead of
 // every row of every table. Format:
 //
-//	0xB0 | uvarint flags | [catalogJSON len+bytes] | [pragmasJSON len+bytes] |
+//	0xB0 | byte flags | [catalogJSON len+bytes] | [pragmasJSON len+bytes] |
 //	uvarint nextTx | uvarint tableCount |
-//	{ name16, uvarint upserts { zigzag rowid, len+rowCodecV2 }*,
+//	{ name len+bytes, uvarint upserts { zigzag rowid, len+rowCodecV2 }*,
 //	  uvarint deletes { zigzag rowid }* }* |
-//	uvarint droppedCount { name16 }*
+//	uvarint droppedCount { name len+bytes }*
+//
+// 0xB1 is the same layout plus one optional section, present when
+// deltaFlagNextRowIDs is set, between the pragmas blob and nextTx:
+//
+//	uvarint count { name len+bytes, zigzag nextRowID }*
+//
+// NextRowID advances on almost every insert, so including it in the
+// catalog comparison used to force a full catalog JSON blob (and two
+// catalog marshals to detect the change) into every delta record. The
+// catalog is now compared structurally, ignoring NextRowID, and a
+// NextRowID-only change travels as the small section above. Records
+// without that section keep the 0xB0 magic, so only records an older
+// binary could not parse carry the new magic (it rejects them instead
+// of misreading them).
 const deltaWALMagic byte = 0xB0
+const deltaWALMagicV2 byte = 0xB1
 
 const (
 	deltaFlagCatalog = 1 << iota
 	deltaFlagPragmas
+	deltaFlagNextRowIDs
 )
 
 func encodeDeltaWAL(before, after *persistedState) ([]byte, error) {
 	data, _, err := encodeDeltaWALChanges(before, after)
 	return data, err
+}
+
+type nextRowIDDelta struct {
+	name string
+	next int64
+}
+
+// catalogDelta reports whether the catalog changed in any way other than
+// per-table NextRowID, and collects the NextRowID-only changes. It is a
+// structural comparison: marshaling both catalogs to JSON just to compare
+// them cost several allocations and kilobytes per commit.
+func catalogDelta(before, after catalog.Catalog) (changed bool, nextRowIDs []nextRowIDDelta) {
+	if len(before.Tables) != len(after.Tables) || len(before.Views) != len(after.Views) ||
+		len(before.Triggers) != len(after.Triggers) || len(before.VirtualTables) != len(after.VirtualTables) {
+		return true, nil
+	}
+	for name, at := range after.Tables {
+		bt := before.Tables[name]
+		if bt == nil {
+			return true, nil
+		}
+		if bt == at {
+			continue // shared table definition: NextRowID included
+		}
+		if !tableEqualExceptNextRowID(bt, at) {
+			return true, nil
+		}
+		if bt.NextRowID != at.NextRowID {
+			nextRowIDs = append(nextRowIDs, nextRowIDDelta{name: name, next: at.NextRowID})
+		}
+	}
+	for name, av := range after.Views {
+		bv := before.Views[name]
+		if bv == nil || (bv != av && !viewEqual(bv, av)) {
+			return true, nil
+		}
+	}
+	for name, at := range after.Triggers {
+		bt := before.Triggers[name]
+		if bt == nil || (bt != at && !triggerEqual(bt, at)) {
+			return true, nil
+		}
+	}
+	for name, av := range after.VirtualTables {
+		bv := before.VirtualTables[name]
+		if bv == nil || (bv != av && !virtualTableEqual(bv, av)) {
+			return true, nil
+		}
+	}
+	sort.Slice(nextRowIDs, func(i, j int) bool { return nextRowIDs[i].name < nextRowIDs[j].name })
+	return false, nextRowIDs
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func columnsEqual(a, b []catalog.Column) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ca, cb := &a[i], &b[i]
+		if ca.ID != cb.ID || ca.Name != cb.Name || ca.Type != cb.Type ||
+			ca.DeclType != cb.DeclType || ca.NotNull != cb.NotNull ||
+			ca.PrimaryKey != cb.PrimaryKey || ca.Unique != cb.Unique ||
+			ca.DefaultSQL != cb.DefaultSQL || ca.Check != cb.Check ||
+			ca.Collation != cb.Collation || ca.Generated != cb.Generated ||
+			ca.Stored != cb.Stored || ca.AutoIncrement != cb.AutoIncrement {
+			return false
+		}
+		if !scalarValuesEqual(ca.Default, cb.Default) {
+			return false
+		}
+		if (ca.References == nil) != (cb.References == nil) {
+			return false
+		}
+		if ca.References != nil && !reflect.DeepEqual(ca.References, cb.References) {
+			return false
+		}
+	}
+	return true
+}
+
+func indexesEqual(a, b []catalog.Index) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ia, ib := &a[i], &b[i]
+		if ia.Name != ib.Name || ia.Unique != ib.Unique || ia.Expression != ib.Expression ||
+			ia.Where != ib.Where || ia.Partial != ib.Partial || ia.SQL != ib.SQL ||
+			!stringSlicesEqual(ia.Columns, ib.Columns) {
+			return false
+		}
+	}
+	return true
+}
+
+// tableEqualExceptNextRowID compares every persisted table field except
+// NextRowID (carried separately) and the unexported-from-JSON PK cache.
+func tableEqualExceptNextRowID(a, b *catalog.Table) bool {
+	return a.Name == b.Name && a.SchemaVers == b.SchemaVers && a.Strict == b.Strict &&
+		a.SQL == b.SQL && a.WithoutRowID == b.WithoutRowID &&
+		columnsEqual(a.Columns, b.Columns) &&
+		stringSlicesEqual(a.PrimaryKeyColumns, b.PrimaryKeyColumns) &&
+		indexesEqual(a.Indexes, b.Indexes) &&
+		stringSlicesEqual(a.Checks, b.Checks) &&
+		reflect.DeepEqual(a.ForeignKeys, b.ForeignKeys)
+}
+
+func viewEqual(a, b *catalog.View) bool {
+	return a.Name == b.Name && a.SQL == b.SQL && a.SelectSQL == b.SelectSQL &&
+		a.SchemaVers == b.SchemaVers && columnsEqual(a.Columns, b.Columns)
+}
+
+func triggerEqual(a, b *catalog.Trigger) bool {
+	return a.Name == b.Name && a.Table == b.Table && a.Timing == b.Timing &&
+		a.Event == b.Event && a.ForEachRow == b.ForEachRow && a.WhenSQL == b.WhenSQL &&
+		a.BodySQL == b.BodySQL && a.SQL == b.SQL && a.Temporary == b.Temporary &&
+		stringSlicesEqual(a.UpdateOf, b.UpdateOf)
+}
+
+func virtualTableEqual(a, b *catalog.VirtualTable) bool {
+	if a.Name != b.Name || a.Module != b.Module || a.Args != b.Args || a.SQL != b.SQL ||
+		!stringSlicesEqual(a.Columns, b.Columns) || !stringSlicesEqual(a.Shadows, b.Shadows) ||
+		len(a.ModuleKV) != len(b.ModuleKV) {
+		return false
+	}
+	for k, v := range a.ModuleKV {
+		if bv, ok := b.ModuleKV[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }
 
 // encodeDeltaWALChanges also returns the write set (table -> changed
@@ -41,48 +200,6 @@ func encodeDeltaWALChanges(before, after *persistedState) ([]byte, map[string]ma
 		return nil, nil, errors.New("delta WAL requires before/after states")
 	}
 	after.materializePending()
-	var buf bytes.Buffer
-	buf.WriteByte(deltaWALMagic)
-	var flags byte
-	catalogJSON, err := json.Marshal(after.Catalog)
-	if err != nil {
-		return nil, nil, err
-	}
-	beforeCatalogJSON, _ := json.Marshal(before.Catalog)
-	if !bytes.Equal(catalogJSON, beforeCatalogJSON) {
-		flags |= deltaFlagCatalog
-	}
-	pragmasJSON, err := json.Marshal(after.Pragmas)
-	if err != nil {
-		return nil, nil, err
-	}
-	beforePragmasJSON, _ := json.Marshal(before.Pragmas)
-	if !bytes.Equal(pragmasJSON, beforePragmasJSON) {
-		flags |= deltaFlagPragmas
-	}
-	buf.WriteByte(flags)
-	writeBlob := func(b []byte) {
-		var tmp [binary.MaxVarintLen64]byte
-		n := binary.PutUvarint(tmp[:], uint64(len(b)))
-		buf.Write(tmp[:n])
-		buf.Write(b)
-	}
-	if flags&deltaFlagCatalog != 0 {
-		writeBlob(catalogJSON)
-	}
-	if flags&deltaFlagPragmas != 0 {
-		writeBlob(pragmasJSON)
-	}
-	var tmp [binary.MaxVarintLen64]byte
-	putU := func(v uint64) {
-		n := binary.PutUvarint(tmp[:], v)
-		buf.Write(tmp[:n])
-	}
-	putZ := func(v int64) {
-		n := binary.PutVarint(tmp[:], v)
-		buf.Write(tmp[:n])
-	}
-	putU(after.NextTx)
 
 	type tableDelta struct {
 		name    string
@@ -124,27 +241,99 @@ func encodeDeltaWALChanges(before, after *persistedState) ([]byte, map[string]ma
 	}
 	sort.Slice(deltas, func(i, j int) bool { return deltas[i].name < deltas[j].name })
 	sort.Strings(dropped)
-	putU(uint64(len(deltas)))
+
+	var flags byte
+	var catalogJSON, pragmasJSON []byte
+	catalogChanged, nextRowIDs := catalogDelta(before.Catalog, after.Catalog)
+	if catalogChanged {
+		flags |= deltaFlagCatalog
+		nextRowIDs = nil // the catalog blob already carries NextRowID
+		var err error
+		catalogJSON, err = json.Marshal(after.Catalog)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if len(nextRowIDs) > 0 {
+		flags |= deltaFlagNextRowIDs
+	}
+	if before.Pragmas != after.Pragmas {
+		flags |= deltaFlagPragmas
+		var err error
+		pragmasJSON, err = json.Marshal(after.Pragmas)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// Size the record once instead of growing a bytes.Buffer through the
+	// catalog blob and every row.
+	estimate := 32 + len(catalogJSON) + len(pragmasJSON)
+	for _, d := range nextRowIDs {
+		estimate += len(d.name) + 12
+	}
+	for _, td := range deltas {
+		estimate += len(td.name) + 8 + len(td.deletes)*4
+		width := 0
+		if schema := after.Catalog.Tables[td.name]; schema != nil {
+			width = len(schema.Columns)
+		}
+		estimate += len(td.upserts) * (16 + width*10)
+	}
+	if estimate > 4<<20 {
+		estimate = 4 << 20
+	}
+	buf := make([]byte, 0, estimate)
+	if flags&deltaFlagNextRowIDs != 0 {
+		buf = append(buf, deltaWALMagicV2, flags)
+	} else {
+		buf = append(buf, deltaWALMagic, flags)
+	}
+	appendBlob := func(b []byte) {
+		buf = binary.AppendUvarint(buf, uint64(len(b)))
+		buf = append(buf, b...)
+	}
+	if flags&deltaFlagCatalog != 0 {
+		appendBlob(catalogJSON)
+	}
+	if flags&deltaFlagPragmas != 0 {
+		appendBlob(pragmasJSON)
+	}
+	if flags&deltaFlagNextRowIDs != 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(nextRowIDs)))
+		for _, d := range nextRowIDs {
+			appendBlob([]byte(d.name))
+			buf = binary.AppendVarint(buf, d.next)
+		}
+	}
+	buf = binary.AppendUvarint(buf, after.NextTx)
+	buf = binary.AppendUvarint(buf, uint64(len(deltas)))
 	for _, td := range deltas {
 		schema := after.Catalog.Tables[td.name]
-		writeBlob([]byte(td.name))
-		putU(uint64(len(td.upserts)))
+		appendBlob([]byte(td.name))
+		buf = binary.AppendUvarint(buf, uint64(len(td.upserts)))
 		for _, r := range td.upserts {
-			encoded, err := encodeRowVersion(schema, r)
+			// Length prefix first (exact size, same errors), then the
+			// row encoded straight into buf: no per-row allocation or
+			// second copy through a scratch buffer.
+			size, err := encodedRowVersionSize(schema, r)
 			if err != nil {
 				return nil, nil, err
 			}
-			putZ(r.RowID)
-			writeBlob(encoded)
+			buf = binary.AppendVarint(buf, r.RowID)
+			buf = binary.AppendUvarint(buf, uint64(size))
+			buf, err = appendRowVersion(buf, schema, r)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
-		putU(uint64(len(td.deletes)))
+		buf = binary.AppendUvarint(buf, uint64(len(td.deletes)))
 		for _, id := range td.deletes {
-			putZ(id)
+			buf = binary.AppendVarint(buf, id)
 		}
 	}
-	putU(uint64(len(dropped)))
+	buf = binary.AppendUvarint(buf, uint64(len(dropped)))
 	for _, name := range dropped {
-		writeBlob([]byte(name))
+		appendBlob([]byte(name))
 	}
 	changes := make(map[string]map[int64]bool, len(deltas)+len(dropped))
 	for _, td := range deltas {
@@ -160,7 +349,7 @@ func encodeDeltaWALChanges(before, after *persistedState) ([]byte, map[string]ma
 	for _, name := range dropped {
 		changes[name] = nil
 	}
-	return buf.Bytes(), changes, nil
+	return buf, changes, nil
 }
 
 func rowsEqual(a, b rowVersion) bool {
@@ -341,7 +530,9 @@ func diffRowSeqs(before, after rowSeq) (upserts []rowVersion, deletes []int64) {
 	return upserts, deletes
 }
 
-func isDeltaWAL(data []byte) bool { return len(data) > 0 && data[0] == deltaWALMagic }
+func isDeltaWAL(data []byte) bool {
+	return len(data) > 0 && (data[0] == deltaWALMagic || data[0] == deltaWALMagicV2)
+}
 
 func applyDeltaWAL(state *persistedState, data []byte) error {
 	rest := data[1:]
@@ -378,7 +569,8 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 	}
 	flags := rest[0]
 	rest = rest[1:]
-	if flags&deltaFlagCatalog != 0 {
+	catalogChanged := flags&deltaFlagCatalog != 0
+	if catalogChanged {
 		blob, err := readBlob()
 		if err != nil {
 			return err
@@ -401,6 +593,27 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 			return err
 		}
 	}
+	if flags&deltaFlagNextRowIDs != 0 {
+		count, err := next()
+		if err != nil {
+			return err
+		}
+		for i := uint64(0); i < count; i++ {
+			nameBlob, err := readBlob()
+			if err != nil {
+				return err
+			}
+			nextRowID, err := nextZ()
+			if err != nil {
+				return err
+			}
+			// Applied exactly (not max): the record is the after-state, and
+			// the upserts below still bump it past any row they carry.
+			if schema := state.Catalog.Tables[string(nameBlob)]; schema != nil {
+				schema.NextRowID = nextRowID
+			}
+		}
+	}
 	nextTx, err := next()
 	if err != nil {
 		return err
@@ -419,6 +632,7 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 	if err != nil {
 		return err
 	}
+	var rebuild []string
 	for t := uint64(0); t < tableCount; t++ {
 		nameBlob, err := readBlob()
 		if err != nil {
@@ -435,13 +649,32 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 				return err
 			}
 		}
+		// With a valid runtime and no deletes, positions never move, so the
+		// rowid tree answers lookups and addRuntime folds each upsert into
+		// the indexes (stale entries are filtered by readers, exactly as
+		// for a live UPDATE). Anything else rebuilds this table only.
+		incremental := !catalogChanged && !data.deferRuntime && data.rowids != nil && data.indexes != nil
+		if incremental {
+			// addRuntime creates a missing index tree holding only the
+			// upserted rows; readers would then trust it as complete.
+			// Only fold incrementally when every runtime index exists.
+			for _, idx := range runtimeIndexes(schema) {
+				if len(idx.Columns) > 0 && data.indexes[idx.Name] == nil {
+					incremental = false
+					break
+				}
+			}
+		}
 		upserts, err := next()
 		if err != nil {
 			return err
 		}
-		posByRowID := make(map[int64]int, data.Rows.Len())
-		for i, r := range data.Rows.All() {
-			posByRowID[r.RowID] = i
+		var posByRowID map[int64]int
+		if !incremental && upserts > 0 {
+			posByRowID = make(map[int64]int, data.Rows.Len())
+			for i, r := range data.Rows.All() {
+				posByRowID[r.RowID] = i
+			}
 		}
 		for i := uint64(0); i < upserts; i++ {
 			rowID, err := nextZ()
@@ -457,11 +690,23 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 				return err
 			}
 			row.RowID = rowID
-			if pos, ok := posByRowID[rowID]; ok {
+			pos, ok := 0, false
+			if incremental {
+				pos, ok = data.lookupRowID(rowID)
+			} else {
+				pos, ok = posByRowID[rowID]
+			}
+			if ok {
 				data.Rows.Set(pos, row)
 			} else {
-				posByRowID[rowID] = data.Rows.Len()
+				pos = data.Rows.Len()
+				if posByRowID != nil {
+					posByRowID[rowID] = pos
+				}
 				data.Rows.Append(row)
+			}
+			if incremental {
+				data.addRuntime(schema, pos)
 			}
 			if rowID >= schema.NextRowID {
 				schema.NextRowID = rowID + 1
@@ -487,6 +732,10 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 				}
 			}
 			data.Rows = newRowStore(kept)
+			incremental = false
+		}
+		if !incremental {
+			rebuild = append(rebuild, name)
 		}
 	}
 	dropped, err := next()
@@ -500,7 +749,19 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 		}
 		delete(state.Tables, string(nameBlob))
 	}
-	state.rebuildRuntime()
+	if catalogChanged {
+		// Schema moved under every table: full runtime rebuild, as before.
+		state.rebuildRuntime()
+		return nil
+	}
+	state.materializePending()
+	for _, name := range rebuild {
+		if data := state.Tables[name]; data != nil {
+			if schema := state.Catalog.Tables[name]; schema != nil {
+				data.rebuildRuntime(schema)
+			}
+		}
+	}
 	return nil
 }
 

@@ -87,14 +87,37 @@ func (d *DB) loadTableSegments(name string, schema *catalog.Table, segs []uint64
 
 // writeTableSegment writes only the changed rows (ids) as a new segment
 // file. Rows that are deleted or gone become tombstones.
-func (d *DB) writeTableSegment(name string, schema *catalog.Table, table *tableData, ids map[int64]bool, gen uint64) error {
+func (d *DB) writeTableSegment(name string, schema *catalog.Table, table *tableData, dirtyIDs []int64, gen uint64) error {
 	pg, err := d.tablePagerFor(name, gen)
 	if err != nil {
 		return err
 	}
 	defer pg.Close()
-	byID := make(map[int64]rowVersion, len(ids))
-	if table != nil {
+	// Dirty ids accumulate with duplicates between checkpoints; sort
+	// and dedup once here instead of paying a map insert per commit.
+	sorted := append([]int64(nil), dirtyIDs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	unique := sorted[:0]
+	var prev int64
+	for i, id := range sorted {
+		if i == 0 || id != prev {
+			unique = append(unique, id)
+			prev = id
+		}
+	}
+	sorted = unique
+	// Resolve changed rows by rowid lookup when the runtime describes
+	// Rows: scanning the whole table to find a checkpoint's dirty rows
+	// made segment checkpointing O(table) again. The scan remains for
+	// staged/lazy tables whose runtime cannot answer.
+	var byID map[int64]rowVersion
+	lookup := table != nil && len(table.Pending) == 0 && !table.deferRuntime && table.rowids != nil
+	if !lookup && table != nil {
+		ids := make(map[int64]bool, len(sorted))
+		for _, id := range sorted {
+			ids[id] = true
+		}
+		byID = make(map[int64]rowVersion, len(sorted))
 		for _, row := range table.Rows.All() {
 			if ids[row.RowID] {
 				byID[row.RowID] = row
@@ -106,17 +129,22 @@ func (d *DB) writeTableSegment(name string, schema *catalog.Table, table *tableD
 			}
 		}
 	}
-	sorted := make([]int64, 0, len(ids))
-	for id := range ids {
-		sorted = append(sorted, id)
+	rowFor := func(id int64) (rowVersion, bool) {
+		if lookup {
+			if pos, ok := table.lookupRowID(id); ok && pos >= 0 && pos < table.Rows.Len() {
+				return table.Rows.At(pos), true
+			}
+			return rowVersion{}, false
+		}
+		row, ok := byID[id]
+		return row, ok
 	}
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 	w, err := pg.NewRecordWriter()
 	if err != nil {
 		return err
 	}
 	for _, id := range sorted {
-		row, ok := byID[id]
+		row, ok := rowFor(id)
 		if !ok || row.Deleted != 0 {
 			if err := w.Write(pager.Record{Key: id, Values: []byte(segmentTombstone)}); err != nil {
 				_ = w.Close()

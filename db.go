@@ -47,6 +47,7 @@ type DB struct {
 	opened       time.Time
 	closed       atomic.Bool
 	explicitMu   sync.Mutex
+	returningMu  sync.Mutex // serializes RETURNING capture (shared state slot)
 	explicitTx   *Tx
 	hasAttached  atomic.Bool
 	// flags holds hot-path switches of the modern layer (query stats on,
@@ -70,7 +71,10 @@ type DB struct {
 	dirtyTables map[string]bool // nil means every table is dirty
 	// dirtyRows tracks changed rowids since last checkpoint per table;
 	// dirtyFull marks tables whose changed rows are unknown (full rewrite).
-	dirtyRows map[string]map[int64]bool
+	// dirtyRows accumulates changed rowids as a slice (duplicates
+	// included): appending is far cheaper than a map insert per row on
+	// every commit, and segment checkpointing sorts/dedups once.
+	dirtyRows map[string][]int64
 	dirtyFull map[string]bool
 	// tableSegs lists checkpoint segment generations per table, oldest
 	// first; the last segment wins per rowid on load. prevTableSegs keeps
@@ -88,13 +92,19 @@ type DB struct {
 	markerMod        time.Time
 	markerPath       string
 	markerMu         sync.Mutex
-	markerMap        atomic.Pointer[markerMapping]
-	markerMapFailed  bool
-	nextGen          uint64
-	stats            map[string]*TableStats
-	plans            planCache
-	mgr              *chunkMgr // spills row chunks when Options.MemoryLimit is set
-	commitLog        []commitWriteSet
+	// markerSeqSeen is the clean-marker sequence this handle last wrote
+	// or observed with a current WAL fd. A change seen in refresh means
+	// another handle checkpointed (and may have rotated db.wal by
+	// rename), so the WAL handle must be reopened before appending.
+	markerSeqSeen   uint64
+	markerSeqKnown  bool
+	markerMap       atomic.Pointer[markerMapping]
+	markerMapFailed bool
+	nextGen         uint64
+	stats           map[string]*TableStats
+	plans           planCache
+	mgr             *chunkMgr // spills row chunks when Options.MemoryLimit is set
+	commitLog       []commitWriteSet
 }
 
 type commitWriteSet struct {
@@ -360,6 +370,9 @@ func openWithPath(path string, opts Options) (*DB, error) {
 	if d.applied != d.checkpointed {
 		d.dirtyTables = nil
 	}
+	if _, seq, ok := d.cleanMarkerTxSeq(); ok {
+		d.markerSeqSeen, d.markerSeqKnown = seq, true
+	}
 	return d, nil
 }
 
@@ -560,10 +573,13 @@ func (d *DB) Begin(ctx context.Context, opts TxOptions) (*Tx, error) {
 		return nil, err
 	}
 	d.mu.Lock()
-	writes := d.state.clone()
-	var base persistedState
+	var writes, base persistedState
 	if !opts.ReadOnly && !d.opts.ReadOnly {
-		base = d.state.clone() // shares rows copy-on-write: O(tables), not O(rows)
+		// One full clone plus a lightweight read-only base for conflict
+		// detection, instead of two full clones per Begin.
+		writes, base = d.state.cloneWithBase()
+	} else {
+		writes = d.state.clone()
 	}
 	baseApplied := d.applied
 	d.mu.Unlock()
@@ -1428,7 +1444,16 @@ func (d *DB) appendLogicalDelta(txid uint64, before *persistedState, query strin
 }
 
 func (d *DB) appendWALRecord(rec wal.Record) error {
-	n, err := d.wal.AppendSized(rec, d.walSyncEnabled())
+	return d.appendWALRecordSync(rec, d.walSyncEnabled())
+}
+
+// appendWALRecordSync appends with an explicit fsync choice. Callers that
+// batch several records whose durability is covered by a later fsync of
+// the same file (checkpoint page records, synced by WAL rotation) pass
+// false; commit records always use walSyncEnabled so synchronous=FULL
+// keeps its per-commit fsync.
+func (d *DB) appendWALRecordSync(rec wal.Record, sync bool) error {
+	n, err := d.wal.AppendSized(rec, sync)
 	d.walSize += n
 	return err
 }
@@ -1461,16 +1486,13 @@ func (d *DB) applyWriteSetLocked(tables map[string]map[int64]bool) {
 			continue
 		}
 		if d.dirtyRows == nil {
-			d.dirtyRows = make(map[string]map[int64]bool)
+			d.dirtyRows = make(map[string][]int64)
 		}
 		set := d.dirtyRows[name]
-		if set == nil {
-			set = make(map[int64]bool, len(ids))
-			d.dirtyRows[name] = set
-		}
 		for id := range ids {
-			set[id] = true
+			set = append(set, id)
 		}
+		d.dirtyRows[name] = set
 		if len(set) > dirtyRowCap {
 			if d.dirtyFull == nil {
 				d.dirtyFull = make(map[string]bool)
@@ -2546,6 +2568,11 @@ func (d *DB) Query(ctx context.Context, query string, args ...any) (*Rows, error
 	if isReturningWrite(query) {
 		// INSERT/UPDATE/DELETE ... RETURNING through Query: run the write
 		// through the normal commit path and hand back captured rows.
+		// Capture lives in a shared state slot, so serialize the whole
+		// capture+exec+read; concurrent RETURNING writes must not
+		// hand each other's rows to the wrong caller.
+		d.returningMu.Lock()
+		defer d.returningMu.Unlock()
 		d.mu.Lock()
 		d.state.returning = &returningCapture{}
 		capture := d.state.returning
@@ -2812,12 +2839,44 @@ func (d *DB) refreshIfWALChanged(ctx context.Context) error {
 	return d.refreshWALLocked()
 }
 
+// reopenWALLocked swaps the WAL handle for a fresh open of db.wal. The
+// caller holds d.mu (and the writer lock in commit paths).
+func (d *DB) reopenWALLocked() error {
+	log, err := wal.OpenWithOptions(filepath.Join(d.path, "db.wal"), d.walOptions())
+	if err != nil {
+		return err
+	}
+	old := d.wal
+	d.wal = log
+	d.walSize = -1 // force the size comparison below to replay/refresh
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
+
 func (d *DB) refreshWALLocked() error {
+	markerTx, seq, markerOK := d.cleanMarkerTxSeq()
+	if markerOK {
+		if !d.markerSeqKnown || seq != d.markerSeqSeen {
+			// Another handle wrote the marker since this handle last
+			// looked: it may have checkpointed and rotated db.wal by
+			// rename, leaving this handle's fd on the retained
+			// db.wal.prev inode. Reopen before trusting size or
+			// appending. This runs under the writer lock in every
+			// commit path, so no append can slip onto the old inode
+			// after the rotation's marker write.
+			if err := d.reopenWALLocked(); err != nil {
+				return err
+			}
+		}
+		d.markerSeqSeen, d.markerSeqKnown = seq, true
+	}
 	size, err := d.wal.Size()
 	if err != nil {
 		return err
 	}
-	if markerTx, ok := d.cleanMarkerTx(); ok && markerTx > d.checkpointed {
+	if markerOK && markerTx > d.checkpointed {
 		if err := d.loadSnapshot(); err != nil {
 			return err
 		}
@@ -3349,7 +3408,10 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 	var before persistedState
 	var beforePtr *persistedState
 	if !pendingOnly || d.hasSubscribers() {
-		before = deepCloneState(d.state)
+		// Read-only diff snapshot: the live state is not mutated until
+		// the commit applies, under this same lock, so sharing the
+		// catalog/chunks is safe and avoids a full clone per commit.
+		before = d.state.snapshotForDiff()
 		beforePtr = &before
 	}
 	data, writeSet, err := encodeTxWAL(tx, beforePtr)
@@ -3675,19 +3737,22 @@ func (d *DB) writeCheckpointPages(state persistedState, applied uint64) error {
 	if err := d.cleanupCheckpointGenerations(state, gen); err != nil {
 		return err
 	}
-	if err := d.writeCleanCheckpointMarker(applied); err != nil {
+	// Rotate the WAL into the retained previous segment by rename, then
+	// write the clean marker once, against the fresh empty WAL. The old
+	// sequence copied the whole WAL to db.wal.prev (a second full write
+	// of every checkpointed byte, plus fsync), truncated it in place,
+	// and wrote+fsynced the marker twice. A crash before the marker
+	// leaves it dirty/stale, so recovery replays the (empty or intact)
+	// WAL over the already-synced checkpoint and skips records at or
+	// below the checkpointed tx: same outcome, one marker write.
+	rotated, err := d.rotateWALSegment()
+	if err != nil {
 		return err
 	}
-	if d.opts.ArchiveDir != "" {
+	if d.opts.ArchiveDir != "" && rotated {
 		if err := d.archiveWALSegment(applied); err != nil {
 			return err
 		}
-	}
-	if err := d.retainPreviousWALSegment(); err != nil {
-		return err
-	}
-	if err := d.wal.Truncate(); err != nil {
-		return err
 	}
 	d.walSize = 0
 	d.dirtyTables = make(map[string]bool)
@@ -3696,23 +3761,69 @@ func (d *DB) writeCheckpointPages(state persistedState, applied uint64) error {
 	return d.writeCleanCheckpointMarker(applied)
 }
 
-// retainPreviousWALSegment keeps one bounded previous WAL segment
-// (db.wal.prev) so a checkpoint whose files are lost/corrupt can still be
-// recovered by replaying prev+current, without unbounded WAL growth.
-func (d *DB) retainPreviousWALSegment() error {
-	tmp := filepath.Join(d.path, "db.wal.prev.tmp")
-	n, err := copyFileSynced(filepath.Join(d.path, "db.wal"), tmp, !d.syncOff())
+// rotateWALSegment retains the current WAL as the previous segment
+// (db.wal.prev) so a checkpoint whose files are lost/corrupt can still
+// be recovered by replaying prev+current, without unbounded WAL growth.
+// It renames db.wal to db.wal.prev and opens a fresh db.wal instead of
+// copying every byte: the segment content and its durability are the
+// same (the file is fsynced first unless synchronous=OFF, matching the
+// old copy's fsync, which is also what makes the batched checkpoint
+// page records durable), but checkpoint write amplification drops by
+// one full WAL write.
+//
+// Crash windows, with the checkpoint meta/segments already synced:
+//   - before the rename: db.wal intact; recovery replays it over the
+//     checkpoint and skips checkpointed records.
+//   - after the rename, before the new db.wal exists: db.wal.prev holds
+//     the segment; open recreates db.wal and the stale/dirty marker
+//     makes recovery replay the empty WAL over the checkpoint. The
+//     corrupt-checkpoint fallback replays prev+current as before.
+//   - the rename atomically replaces the older prev segment, so there
+//     is never a partially written prev.
+//
+// Other handles/processes hold an fd on the renamed inode; they detect
+// the checkpoint via the clean-marker sequence in refreshWALLocked and
+// reopen db.wal under the writer lock before appending, so no commit
+// can land in the retained segment.
+func (d *DB) rotateWALSegment() (bool, error) {
+	size, err := d.wal.Size()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if n == 0 {
-		_ = os.Remove(tmp)
-		return nil
+	if size == 0 {
+		return false, nil // keep the older retained segment
 	}
-	if err := os.Rename(tmp, filepath.Join(d.path, "db.wal.prev")); err != nil {
-		return err
+	if !d.syncOff() {
+		if err := d.wal.Sync(); err != nil {
+			return false, err
+		}
 	}
-	return syncDir(d.path)
+	walPath := filepath.Join(d.path, "db.wal")
+	_ = d.wal.Close()
+	if err := os.Rename(walPath, d.prevWALPath()); err != nil {
+		// Restore a usable handle on the un-rotated WAL.
+		if log, openErr := wal.OpenWithOptions(walPath, d.walOptions()); openErr == nil {
+			d.wal = log
+		}
+		return false, err
+	}
+	log, err := wal.OpenWithOptions(walPath, d.walOptions())
+	if err != nil {
+		// Try to put the segment back so the database stays usable;
+		// if that also fails, reopening from disk still recovers
+		// (checkpoint + db.wal.prev are durable).
+		if renameErr := os.Rename(d.prevWALPath(), walPath); renameErr == nil {
+			if log2, openErr := wal.OpenWithOptions(walPath, d.walOptions()); openErr == nil {
+				d.wal = log2
+			}
+		}
+		return false, err
+	}
+	d.wal = log
+	if err := syncDir(d.path); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // copyFileSynced stream-copies src to dst (kernel copy_file_range when
@@ -3743,18 +3854,29 @@ func copyFileSynced(src, dst string, sync bool) (int64, error) {
 
 func (d *DB) prevWALPath() string { return filepath.Join(d.path, "db.wal.prev") }
 
-// archiveWALSegment copies the current WAL into ArchiveDir for PITR.
+// archiveWALSegment retains the just-rotated previous segment in
+// ArchiveDir for PITR. It hardlinks db.wal.prev when possible (the next
+// rotation replaces the prev name, leaving the archive inode intact),
+// falling back to a synced copy across filesystems.
 func (d *DB) archiveWALSegment(applied uint64) error {
 	if err := os.MkdirAll(d.opts.ArchiveDir, 0o700); err != nil {
 		return err
 	}
 	name := fmt.Sprintf("wal-%020d.log", applied)
-	n, err := copyFileSynced(filepath.Join(d.path, "db.wal"), filepath.Join(d.opts.ArchiveDir, name), !d.syncOff())
+	dst := filepath.Join(d.opts.ArchiveDir, name)
+	_ = os.Remove(dst)
+	if err := os.Link(d.prevWALPath(), dst); err == nil {
+		if !d.syncOff() {
+			return syncDir(d.opts.ArchiveDir)
+		}
+		return nil
+	}
+	n, err := copyFileSynced(d.prevWALPath(), dst, !d.syncOff())
 	if err != nil {
 		return err
 	}
 	if n == 0 {
-		_ = os.Remove(filepath.Join(d.opts.ArchiveDir, name))
+		_ = os.Remove(dst)
 	}
 	return nil
 }
@@ -3775,9 +3897,16 @@ func (d *DB) appendPhysicalPagerWAL(txid uint64) error {
 		frame := wal.PageRecord{
 			PageID: uint64(pg.ID),
 			LSN:    pg.LSN,
-			Data:   append([]byte(nil), raw[off:off+d.opts.PageSize]...),
+			Data:   raw[off : off+d.opts.PageSize],
 		}
-		if err := d.appendWALRecord(wal.Record{Type: wal.RecordPage, TxID: txid, Data: wal.EncodePageRecord(frame)}); err != nil {
+		// No per-record fsync: these records are a redundant copy of
+		// the pager blob that was just synced, and WAL rotation fsyncs
+		// the whole segment before retaining it (unless synchronous=
+		// OFF, where nothing fsyncs). A crash in between can tear this
+		// tail, which replay truncates; the commit records before it
+		// keep whatever durability their own synchronous mode gave
+		// them, and the checkpoint itself is already durable.
+		if err := d.appendWALRecordSync(wal.Record{Type: wal.RecordPage, TxID: txid, Data: wal.EncodePageRecord(frame)}, false); err != nil {
 			return err
 		}
 	}
@@ -4382,8 +4511,7 @@ func (t *Tx) execTransactionControl(query string) (bool, error) {
 	case "rollback":
 		if name == "" {
 			t.db.mu.RLock()
-			t.writes = t.db.state.clone()
-			t.base = t.db.state.clone()
+			t.writes, t.base = t.db.state.cloneWithBase()
 			t.baseApplied = t.db.applied
 			t.db.mu.RUnlock()
 			t.savepoints = nil
