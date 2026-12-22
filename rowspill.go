@@ -223,7 +223,7 @@ func (c *rowChunk) clean() bool { return c.onDisk && !c.dirty }
 
 // spill.Evictable
 func (c *rowChunk) Spillable() bool {
-	return c.d.Load() != nil && !c.noSpill.Load() && (c.sealed.Load() || c.clean())
+	return c.d.Load() != nil && !c.noSpill.Load() && c.sealed.Load()
 }
 func (c *rowChunk) Referenced() bool { return c.ref.Swap(false) }
 func (c *rowChunk) Evict() bool      { return c.evict(c.mgr) }

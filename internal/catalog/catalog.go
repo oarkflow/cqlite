@@ -301,6 +301,12 @@ func (c Catalog) DropTable(name string, ifExists bool) error {
 		return errors.New("table does not exist: " + name)
 	}
 	delete(c.Tables, key)
+	// A table's triggers go with it.
+	for name, tr := range c.Triggers {
+		if Normalize(tr.Table) == key {
+			delete(c.Triggers, name)
+		}
+	}
 	return nil
 }
 

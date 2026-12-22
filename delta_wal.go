@@ -650,9 +650,8 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 			}
 		}
 		// With a valid runtime and no deletes, positions never move, so the
-		// rowid tree answers lookups and addRuntime folds each upsert into
-		// the indexes (stale entries are filtered by readers, exactly as
-		// for a live UPDATE). Anything else rebuilds this table only.
+		// rowid tree answers lookups and each upsert is folded into the
+		// indexes. Anything else rebuilds this table only.
 		incremental := !catalogChanged && !data.deferRuntime && data.rowids != nil && data.indexes != nil
 		if incremental {
 			// addRuntime creates a missing index tree holding only the
@@ -696,7 +695,9 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 			} else {
 				pos, ok = posByRowID[rowID]
 			}
+			var old rowVersion
 			if ok {
+				old = data.Rows.At(pos)
 				data.Rows.Set(pos, row)
 			} else {
 				pos = data.Rows.Len()
@@ -705,7 +706,13 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 				}
 				data.Rows.Append(row)
 			}
-			if incremental {
+			switch {
+			case !incremental:
+			case ok:
+				if !data.reindexRows(schema, []rowBefore{{pos: pos, row: old}}) {
+					data.rebuildRuntime(schema)
+				}
+			default:
 				data.addRuntime(schema, pos)
 			}
 			if rowID >= schema.NextRowID {

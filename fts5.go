@@ -899,7 +899,7 @@ func (f *fts5Instance) shadowDeleteTerms(docid int64) error {
 		}
 	}
 	for i := range data.Rows.Len() {
-		row := data.Rows.Ref(i)
+		row := data.Rows.At(i) // a copy: the chunk may be shared
 		if row.Deleted != 0 {
 			continue
 		}

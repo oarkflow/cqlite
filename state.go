@@ -3,6 +3,7 @@ package cqlite
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -913,6 +914,9 @@ func (t *tableData) lazyRowByID(schema *catalog.Table, rowid int64) (rowVersion,
 
 func (t *tableData) addRuntime(schema *catalog.Table, pos int) {
 	if t.deferRuntime {
+		// The trees no longer describe Rows: they must be rebuilt, not
+		// reused as if the row were in them.
+		t.treesValid = false
 		return
 	}
 	if t.rowids == nil || t.indexes == nil {
@@ -1228,6 +1232,102 @@ func (t *tableData) lookupRowID(rowid int64) (int, bool) {
 		return 0, false // stale: that row has since moved to another key
 	}
 	return pos, ok
+}
+
+// rowBefore is the row at pos as it was before a change in place.
+type rowBefore struct {
+	pos int
+	row rowVersion
+}
+
+// reindexLimit is how many changed rows are worth reindexing one by one;
+// past it, rebuilding the indexes is cheaper. Each one is held until the
+// statement ends, so a memory limit caps the number.
+func (t *tableData) reindexLimit() int {
+	n := max(t.Rows.Len()/8, 1)
+	if t.Rows.mgr != nil {
+		n = min(n, 4096)
+	}
+	return n
+}
+
+// reindexRows moves the changed positions from the index keys their rows had
+// to the keys they have now, rewriting each affected entry once. Positions
+// stay in ascending order, as a rebuild leaves them. It reports false, having
+// done nothing, when the indexes need a rebuild instead.
+func (t *tableData) reindexRows(schema *catalog.Table, changed []rowBefore) bool {
+	if t.deferRuntime || t.rowids == nil || t.indexes == nil || len(changed) > t.reindexLimit() {
+		return false
+	}
+	indexes := runtimeIndexes(schema)
+	for _, idx := range indexes {
+		if len(idx.Columns) > 0 && t.indexes[idx.Name] == nil {
+			return false
+		}
+	}
+	for i := range changed {
+		changed[i].row.ensurePositioned(schema)
+	}
+	for _, idx := range indexes {
+		if len(idx.Columns) == 0 {
+			continue
+		}
+		// key -> position -> whether the entry should list it.
+		edits := map[string]map[int]bool{}
+		edit := func(key []byte, pos int, listed bool) {
+			m := edits[string(key)]
+			if m == nil {
+				m = map[int]bool{}
+				edits[string(key)] = m
+			}
+			m[pos] = listed
+		}
+		for _, c := range changed {
+			old, row := c.row, t.Rows.At(c.pos)
+			before := appendIndexRuntimeKeyRow(nil, idx, schema, old)
+			after := appendIndexRuntimeKeyRow(nil, idx, schema, row)
+			was, is := old.Deleted == 0, row.Deleted == 0
+			// An entry whose key did not change is left alone.
+			if was && is && string(before) == string(after) {
+				continue
+			}
+			if was {
+				edit(before, c.pos, false)
+			}
+			if is {
+				edit(after, c.pos, true)
+			}
+		}
+		for key, m := range edits {
+			t.editIndexEntry(idx.Name, []byte(key), m)
+		}
+	}
+	return true
+}
+
+func (t *tableData) editIndexEntry(indexName string, key []byte, edits map[int]bool) {
+	tr := t.indexes[indexName]
+	var positions []int
+	tr.View(key, func(raw []byte) {
+		positions = make([]int, 0, len(raw)/8+len(edits))
+		eachEncodedIndexPosition(raw, func(p int) bool {
+			if _, edited := edits[p]; !edited {
+				positions = append(positions, p)
+			}
+			return true
+		})
+	})
+	for p, listed := range edits {
+		if listed {
+			positions = append(positions, p)
+		}
+	}
+	if len(positions) == 0 {
+		tr.Delete(key)
+		return
+	}
+	slices.Sort(positions)
+	tr.Put(key, encodeIndexPositions(positions))
 }
 
 // rowIDMove is a row whose rowid an UPDATE changed.

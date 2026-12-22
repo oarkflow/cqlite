@@ -74,6 +74,10 @@ func (l *Log) Written() int64 {
 
 // Size returns the current on-disk WAL size, including records appended by
 // other processes that share the database.
+// Stat describes the open log file, which a checkpoint elsewhere may since
+// have renamed away from its path.
+func (l *Log) Stat() (os.FileInfo, error) { return l.file.Stat() }
+
 func (l *Log) Size() (int64, error) {
 	return fileSize(l.file)
 }

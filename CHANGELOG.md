@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Faster updates of indexed columns
+
+- Changing an indexed column moves only the changed rows between index keys
+  instead of rebuilding every index. On 200k rows a single-row update went
+  from 70ms to under 0.1ms (190ms to 0.3ms or less under `MemoryLimit`).
+
+### Fixed (reliability)
+
+- Concurrent transactions could lose an update when one wrote a value that did
+  not change, or when replay reached rows the transaction never saw. Both now
+  return `ErrConflict`.
+- Rows inserted by a transaction that committed after another could be missing
+  from secondary indexes.
+- After recovery from the log, an index could list an updated row twice.
+- With several handles on one file, a handle could miss another's checkpoint,
+  losing updates or failing with "unknown table".
+- Data races: caching row values in shared rows, and spilling rows or index
+  pages that could still be written (`MemoryLimit`).
+- SQL `ROLLBACK` inside a transaction kept the old conflict snapshot and copied
+  shared state without the exclusive lock.
+- `DROP TABLE` now drops the table's triggers. `ALTER TABLE ... RENAME TO`
+  updates triggers and foreign keys, and refuses an existing name.
+
 - Fixed lost updates under concurrent transactions (since `52616ac`): a
   store forked before another appended could overwrite that committed row.
 - Changing a primary key updates the rowid index instead of rebuilding

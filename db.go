@@ -588,6 +588,7 @@ func (d *DB) Begin(ctx context.Context, opts TxOptions) (*Tx, error) {
 	}
 	baseApplied := d.applied
 	d.mu.Unlock()
+	writes.trackWrites(true)
 	return &Tx{db: d, tx: d.txmgr.Begin(opts.Isolation), writes: writes, base: base, baseApplied: baseApplied, readOnly: opts.ReadOnly || d.opts.ReadOnly}, nil
 }
 
@@ -1674,7 +1675,7 @@ func (d *DB) checkWriteConflicts(tx *Tx) error {
 	if tx.tx != nil && tx.tx.Isolation == txn.SerializableIsolation {
 		return ErrConflict
 	}
-	mine := changedRows(tx.base, tx.writes)
+	mine := writtenRows(tx.base, tx.writes)
 	if len(mine) == 0 {
 		return nil
 	}
@@ -1694,6 +1695,50 @@ func (d *DB) checkWriteConflicts(tx *Tx) error {
 		}
 	}
 	return nil
+}
+
+// trackWrites starts, or stops and discards, the recording of written rows.
+func (s *persistedState) trackWrites(on bool) {
+	for _, data := range s.Tables {
+		if data != nil {
+			data.Rows.track, data.Rows.written = on, nil
+		}
+	}
+}
+
+// writtenRows is changedRows plus the rows written without changing.
+func writtenRows(base, after persistedState) map[string]map[int64]bool {
+	out := changedRows(base, after)
+	for name, data := range after.Tables {
+		if data == nil || len(data.Rows.written) == 0 {
+			continue
+		}
+		if out == nil {
+			out = map[string]map[int64]bool{}
+		}
+		if out[name] == nil {
+			out[name] = make(map[int64]bool, len(data.Rows.written))
+		}
+		for _, id := range data.Rows.written {
+			out[name][id] = true
+		}
+	}
+	return out
+}
+
+// writesOutside reports whether s wrote an existing row not listed in allowed.
+func writesOutside(s persistedState, allowed map[string]map[int64]bool) bool {
+	for name, data := range s.Tables {
+		if data == nil {
+			continue
+		}
+		for _, id := range data.Rows.written {
+			if !allowed[name][id] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // changedRows returns, per table, the rowids that after changed relative to
@@ -2883,7 +2928,7 @@ func (d *DB) refreshIfWALChanged(ctx context.Context) error {
 	d.mu.RLock()
 	size, err := d.wal.Size()
 	stale := err == nil && size != d.walSize
-	if markerTx, ok := d.cleanMarkerTx(); ok && markerTx > d.checkpointed {
+	if markerTx, seq, ok := d.cleanMarkerTxSeq(); ok && (markerTx > d.checkpointed || !d.markerSeqKnown || seq != d.markerSeqSeen) {
 		stale = true
 	}
 	d.mu.RUnlock()
@@ -2897,7 +2942,7 @@ func (d *DB) refreshIfWALChanged(ctx context.Context) error {
 		return nil
 	}
 	if size == d.walSize {
-		if markerTx, ok := d.cleanMarkerTx(); !ok || markerTx <= d.checkpointed {
+		if markerTx, seq, ok := d.cleanMarkerTxSeq(); !ok || markerTx <= d.checkpointed && d.markerSeqKnown && seq == d.markerSeqSeen {
 			return nil
 		}
 	}
@@ -2934,6 +2979,7 @@ func (d *DB) reopenWALLocked() error {
 
 func (d *DB) refreshWALLocked() error {
 	markerTx, seq, markerOK := d.cleanMarkerTxSeq()
+	rotated := false
 	if markerOK {
 		if !d.markerSeqKnown || seq != d.markerSeqSeen {
 			// Another handle wrote the marker since this handle last
@@ -2943,9 +2989,21 @@ func (d *DB) refreshWALLocked() error {
 			// appending. This runs under the writer lock in every
 			// commit path, so no append can slip onto the old inode
 			// after the rotation's marker write.
+			old := d.wal
+			info, statErr := old.Stat()
 			if err := d.reopenWALLocked(); err != nil {
 				return err
 			}
+			// A different file means another handle checkpointed: records
+			// this handle has not applied are in the checkpoint, not in the
+			// log. The marker may no longer say so, if they have committed
+			// again since.
+			now, err := d.wal.Stat()
+			if err != nil {
+				return err
+			}
+			rotated = statErr == nil && !os.SameFile(info, now)
+			d.clean = markerTx != 0
 		}
 		d.markerSeqSeen, d.markerSeqKnown = seq, true
 	}
@@ -2953,7 +3011,7 @@ func (d *DB) refreshWALLocked() error {
 	if err != nil {
 		return err
 	}
-	if markerOK && markerTx > d.checkpointed {
+	if rotated || markerOK && markerTx > d.checkpointed {
 		if err := d.loadSnapshot(); err != nil {
 			return err
 		}
@@ -2967,7 +3025,16 @@ func (d *DB) refreshWALLocked() error {
 	if size == d.walSize && !d.wal.HasIncompleteTail() {
 		return nil
 	}
-	return d.replayWithRepair()
+	before := d.applied
+	if err := d.replayWithRepair(); err != nil {
+		return err
+	}
+	if d.applied != before {
+		// Another handle's commits: this handle does not know which rows
+		// they changed, so its next checkpoint rewrites every table.
+		d.markAllDirty()
+	}
+	return nil
 }
 
 // queryDatabaseList answers PRAGMA database_list, which must see the
@@ -3487,10 +3554,18 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 		// under the writer lock, then apply this transaction to the latest state
 		// so a stale snapshot cannot erase another writer's changes.
 		latest := d.state.clone()
+		latest.trackWrites(true)
+		// As Tx.Exec does: statements expect the runtime structures.
+		latest.ensureRuntime()
 		for _, op := range tx.ops {
 			if _, err := execute(context.Background(), &latest, op.SQL, op.Args...); err != nil {
 				return err
 			}
+		}
+		// Replayed on newer data, a statement can reach rows it never saw.
+		// Committing that would change rows the caller did not decide on.
+		if writesOutside(latest, writtenRows(tx.base, tx.writes)) {
+			return ErrConflict
 		}
 		tx.writes = latest
 	}
@@ -3531,6 +3606,7 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 		return nil
 	}
 	tx.writes.materializePending()
+	tx.writes.trackWrites(false)
 	d.state = tx.writes
 	d.applied = next
 	d.recordCommitLocked(next, beforePtr)
@@ -4360,6 +4436,20 @@ type Tx struct {
 	directMutated bool
 }
 
+// restart discards everything the transaction did and takes a new snapshot.
+// The exclusive lock is needed because cloning marks the source as shared.
+func (t *Tx) restart() {
+	t.db.mu.Lock()
+	t.writes, t.base = t.db.state.cloneWithBase()
+	t.baseApplied = t.db.applied
+	t.db.mu.Unlock()
+	t.writes.trackWrites(true)
+	t.savepoints = nil
+	t.ops = nil
+	t.pendingInserts = nil
+	t.directMutated = false
+}
+
 type savepoint struct {
 	name           string
 	state          persistedState
@@ -4702,13 +4792,7 @@ func (t *Tx) execTransactionControl(query string) (bool, error) {
 		return true, nil
 	case "rollback":
 		if name == "" {
-			t.db.mu.RLock()
-			t.writes, t.base = t.db.state.cloneWithBase()
-			t.baseApplied = t.db.applied
-			t.db.mu.RUnlock()
-			t.savepoints = nil
-			t.ops = nil
-			t.pendingInserts = nil
+			t.restart()
 			return true, nil
 		}
 		for i := len(t.savepoints) - 1; i >= 0; i-- {
@@ -4781,10 +4865,7 @@ func (t *Tx) execTransactionCommand(cmd txCommand) (Result, error) {
 	case "commit":
 		return Result{}, nil
 	case "rollback":
-		t.writes = t.db.state.clone()
-		t.savepoints = nil
-		t.ops = nil
-		t.pendingInserts = nil
+		t.restart()
 		return Result{}, nil
 	case "rollback_to":
 		if cmd.name == "" {

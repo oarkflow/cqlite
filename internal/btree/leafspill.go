@@ -125,7 +125,9 @@ func (n *node) Spillable() bool {
 	if l == nil || n.d.Load() == nil || l.noSpill.Load() {
 		return false
 	}
-	return (l.onDisk && !l.dirty) || !l.sp.Live(n.owner)
+	// Never a leaf a tree may still write: it could be serialised halfway
+	// through a change, which would then be lost.
+	return !l.sp.Live(n.owner)
 }
 
 func (n *node) Referenced() bool { return n.ls.ref.Swap(false) }

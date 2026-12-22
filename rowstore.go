@@ -31,6 +31,11 @@ type rowStore struct {
 	id     uint64
 	// mgr, when set, lets chunks spill to disk under a memory limit.
 	mgr *chunkMgr
+	// track makes Mut and Set record in written the rowid of each row they
+	// hand out: a transaction's write set, which comparing values cannot
+	// give (writing the value a row already holds is still a write).
+	track   bool
+	written []int64
 	// modified is set by any write since the store was created or forked, so a
 	// forked store with modified == false still equals the state it came from.
 	modified bool
@@ -90,6 +95,9 @@ func (s *rowStore) Mut(i int) *rowVersion {
 	c := s.ownChunkForWrite(i)
 	c.markDirty()
 	r := &c.get()[i&rowChunkMask]
+	if s.track {
+		s.written = append(s.written, r.RowID)
+	}
 	if slot := i & rowChunkMask; c.vshared != nil && slot < len(c.vshared) && c.vshared[slot] {
 		// Pos and Values are still shared with the snapshot this chunk
 		// was copied/claimed from: give this row private copies before
@@ -149,6 +157,9 @@ func (s *rowStore) Set(i int, r rowVersion) {
 	if slot := i & rowChunkMask; c.vshared != nil && slot < len(c.vshared) {
 		c.vshared[slot] = false // r replaces the shared row wholesale
 	}
+	if s.track {
+		s.written = append(s.written, c.get()[i&rowChunkMask].RowID)
+	}
 	c.get()[i&rowChunkMask] = r
 }
 
@@ -159,7 +170,9 @@ func (s *rowStore) Modified() bool { return s.modified }
 func (s *rowStore) ownChunk(ci int) *rowChunk {
 	id := s.ensureID()
 	c := s.chunks[ci]
-	if c.owner == id {
+	// A sealed chunk may be on its way to disk: writing it in place then
+	// would be lost.
+	if c.owner == id && !c.sealed.Load() {
 		return c
 	}
 	return s.copyChunk(ci)
@@ -280,7 +293,7 @@ func (s *rowStore) Append(r rowVersion) {
 		s.chunks = append(s.chunks, newChunk(s.ensureID(), make([]rowVersion, 0, rowChunkSize), s.mgr))
 	}
 	var c *rowChunk
-	if cur := s.chunks[ci]; cur.owner == s.id && s.id != 0 {
+	if cur := s.chunks[ci]; cur.owner == s.id && s.id != 0 && !cur.sealed.Load() {
 		if s.n < s.sharedUpTo && cur.borrowed {
 			// Truncated back into snapshot rows of a borrowed chunk:
 			// the slot is a snapshot row, so copy before writing it.
@@ -344,7 +357,7 @@ func (s *rowStore) Fork() rowStore { return s.forkInto(make([]*rowChunk, len(s.c
 // capacity, for the new store's chunk pointers.
 func (s *rowStore) forkInto(chunks []*rowChunk) rowStore {
 	copy(chunks, s.chunks)
-	f := rowStore{chunks: chunks, n: s.n, id: rowStoreIDs.Add(1), mgr: s.mgr, sharedUpTo: s.n}
+	f := rowStore{track: s.track, written: s.written[:len(s.written):len(s.written)], chunks: chunks, n: s.n, id: rowStoreIDs.Add(1), mgr: s.mgr, sharedUpTo: s.n}
 	if s.n > s.sharedUpTo {
 		s.sharedUpTo = s.n
 	}
@@ -375,6 +388,13 @@ func (s *rowStore) Slice() []rowVersion {
 	return out
 }
 
+// mayEvict reports whether a scan of s may evict c: nothing can write it
+// (sealed), or only s can, and s is here reading, not writing. Evictions
+// from other goroutines take sealed chunks only.
+func (s *rowStore) mayEvict(c *rowChunk) bool {
+	return c.sealed.Load() || c.owner == s.id && c.clean()
+}
+
 // All iterates the rows in order. With a memory limit it lets go of chunks it
 // has finished with, so a scan holds a few chunks, not the table.
 func (s *rowStore) All() iter.Seq2[int, rowVersion] {
@@ -388,7 +408,7 @@ func (s *rowStore) All() iter.Seq2[int, rowVersion] {
 					return
 				}
 			}
-			if s.mgr != nil && s.mgr.over() && (c.sealed.Load() || c.clean()) {
+			if s.mgr != nil && s.mgr.over() && s.mayEvict(c) {
 				c.ref.Store(false)
 				c.evict(s.mgr)
 			}
@@ -411,7 +431,7 @@ func (s *rowStore) Chunks() iter.Seq[[]rowVersion] {
 			if !yield(rows) {
 				return
 			}
-			if s.mgr != nil && s.mgr.over() && (c.sealed.Load() || c.clean()) {
+			if s.mgr != nil && s.mgr.over() && s.mayEvict(c) {
 				c.ref.Store(false)
 				c.evict(s.mgr)
 			}
@@ -432,7 +452,7 @@ func (s *rowStore) chunk(ci int) []rowVersion {
 }
 
 func (s *rowStore) release(ci int) {
-	if c := s.chunks[ci]; s.mgr != nil && s.mgr.over() && (c.sealed.Load() || c.clean()) {
+	if c := s.chunks[ci]; s.mgr != nil && s.mgr.over() && s.mayEvict(c) {
 		c.ref.Store(false)
 		c.evict(s.mgr)
 	}
@@ -441,7 +461,7 @@ func (s *rowStore) release(ci int) {
 // SharesChunk reports whether row i sits in a chunk another store can see.
 func (s *rowStore) SharesChunk(i int) bool {
 	c := s.chunks[i>>rowChunkShift]
-	if c.owner != s.id || s.id == 0 {
+	if c.owner != s.id || s.id == 0 || c.sealed.Load() {
 		return true
 	}
 	return i < s.sharedUpTo && c.borrowed

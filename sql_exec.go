@@ -677,7 +677,9 @@ func fastDeleteWhere(s *persistedState, table, where string, args []any, record 
 		if pos < 0 || pos >= data.Rows.Len() {
 			return true, nil
 		}
-		row := data.Rows.Ref(pos)
+		// A copy: filling in Values must not write to a shared row.
+		private := data.Rows.At(pos)
+		row := &private
 		if row.Deleted != 0 {
 			return true, nil
 		}
@@ -2447,6 +2449,32 @@ func execDropTable(s *persistedState, st *ast.DropTableStmt, rawSQL string) (Res
 	return Result{}, nil
 }
 
+// renameTableReferences points triggers and foreign keys at a renamed table.
+// Foreign keys are copied first: states share them.
+func renameTableReferences(s *persistedState, from, to string) {
+	for _, tr := range s.Catalog.Triggers {
+		if tr.Table == from {
+			tr.Table = to
+		}
+	}
+	for _, t := range s.Catalog.Tables {
+		for i, fk := range t.ForeignKeys {
+			if catalog.Normalize(fk.RefTable) != from {
+				continue
+			}
+			t.ForeignKeys = append([]catalog.ForeignKey(nil), t.ForeignKeys...)
+			t.ForeignKeys[i].RefTable = to
+		}
+		for i, col := range t.Columns {
+			if col.References != nil && catalog.Normalize(col.References.RefTable) == from {
+				ref := *col.References
+				ref.RefTable = to
+				t.Columns[i].References = &ref
+			}
+		}
+	}
+}
+
 func isDropViewSQL(query string) bool {
 	q := strings.ToLower(strings.TrimSpace(query))
 	return strings.HasPrefix(q, "drop view ") || strings.HasPrefix(q, "drop materialized view ")
@@ -2853,6 +2881,13 @@ func execAlterTable(s *persistedState, st *ast.AlterTableStmt) (Result, error) {
 			}
 		case *ast.RenameTableCmd:
 			newName := qname(c.NewName)
+			if _, taken := s.Catalog.Table(newName); taken {
+				return Result{}, fmt.Errorf("table already exists: %s", newName)
+			}
+			if _, taken := s.Catalog.Views[newName]; taken {
+				return Result{}, fmt.Errorf("view already exists: %s", newName)
+			}
+			renameTableReferences(s, t.Name, newName)
 			delete(s.Catalog.Tables, t.Name)
 			s.Catalog.Tables[newName] = t
 			s.Tables[newName] = s.Tables[t.Name]
@@ -3434,7 +3469,9 @@ func addRowNamedSource(out map[string]any, value any) bool {
 // applyUpsert runs the DO UPDATE half of an upsert against the row at position
 // i, the row the insert collided with.
 func applyUpsert(s *persistedState, t *catalog.Table, data *tableData, i int, incoming map[string]any, assigns []ast.Assignment, where ast.Expr, returning []ast.SelectColumn, args []any) (applied bool, err error) {
-	row := data.Rows.Ref(i)
+	// A copy: filling in Values must not write to a shared row.
+	private := data.Rows.At(i)
+	row := &private
 	row.ensureValues(t)
 	if where != nil {
 		scope := cloneValues(row.Values)
@@ -3490,11 +3527,17 @@ func applyUpsert(s *persistedState, t *catalog.Table, data *tableData, i int, in
 			break
 		}
 	}
+	var old rowVersion
+	if keysChanged {
+		old = data.Rows.At(i)
+		old.ensurePositioned(t)
+		old.Values = nil
+	}
 	data.copyRow(i)
 	row = data.Rows.Ref(i)
 	row.Values = next
 	row.syncPositioned(t)
-	if keysChanged {
+	if keysChanged && !data.reindexRows(t, []rowBefore{{pos: i, row: old}}) {
 		data.rebuildRuntime(t)
 	}
 	collectReturning(s, t, returning, next, row.RowID)
@@ -3714,17 +3757,19 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 	movedTo := map[int64]struct{}{}
 	vacated := map[int64]struct{}{}
 	updCols := changedColumns(st.Set)
-	// A statement that only moves rows to new rowids can update those keys
-	// in place; anything that changes an index key rebuilds.
+	// The changed rows move to their new index keys afterwards; past
+	// reindexLimit rows the indexes are rebuilt instead.
 	var moved []rowIDMove
-	keysChanged := false
+	var reindex []rowBefore
 	// One scope map reused for every row: expression evaluation reads it
 	// synchronously (subqueries included) and never retains it, so cloning
 	// the row's values and rebuilding qualified keys per row was pure waste.
 	scopeScratch := newMutationScope(t, true)
 	evalScratch := make(map[string]any, len(t.Columns)*2+6)
 	for _, i := range positions {
-		row := data.Rows.Ref(i)
+		// A copy: filling in Values must not write to a shared row.
+		private := data.Rows.At(i)
+		row := &private
 		if row.Deleted != 0 {
 			continue
 		}
@@ -3812,6 +3857,12 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 			continue
 		}
 		oldValues := cloneValues(row.Values)
+		if runtimeTouched && data.indexes != nil && len(reindex) <= data.reindexLimit() {
+			old := private
+			old.ensurePositioned(t)
+			old.Values = nil
+			reindex = append(reindex, rowBefore{pos: i, row: old})
+		}
 		data.copyRow(i)
 		row = data.Rows.Ref(i)
 		row.Values = next
@@ -3835,12 +3886,11 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 			// Later rows of this statement are checked against the runtime
 			// indexes (a unique column set to the same value on two rows must
 			// fail on the second), so register this row's new keys now. Stale
-			// entries under the old keys are harmless: hits are verified. The
-			// rebuild after the statement refreshes everything.
+			// entries under the old keys are harmless until they are removed
+			// after the statement: hits are verified.
 			for _, idx := range runtimeIndexes(t) {
 				if len(idx.Columns) > 0 && indexRuntimeKey(idx, oldValues) != indexRuntimeKey(idx, next) {
 					data.addIndexPosition(t, idx, i)
-					keysChanged = true
 				}
 			}
 		}
@@ -3851,8 +3901,10 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		}
 		collectReturning(s, t, st.Returning, next, row.RowID)
 	}
-	if changed && runtimeTouched && (keysChanged || !data.moveRowIDs(moved)) {
-		data.rebuildRuntime(t)
+	if changed && runtimeTouched {
+		if (len(moved) > 0 && !data.moveRowIDs(moved)) || !data.reindexRows(t, reindex) {
+			data.rebuildRuntime(t)
+		}
 	}
 	return Result{RowsAffected: affected}, nil
 }
@@ -3923,7 +3975,9 @@ func prefilterWhere(s *persistedState, t *catalog.Table, data *tableData, positi
 	out := make([]int, 0, min(len(positions), 256))
 	scopeScratch := newMutationScope(t, true)
 	for _, i := range positions {
-		row := data.Rows.Ref(i)
+		// A copy: filling in Values must not write to a shared row.
+		private := data.Rows.At(i)
+		row := &private
 		if row.Deleted != 0 {
 			continue
 		}
@@ -3991,7 +4045,9 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 	changed := false
 	scopeScratch := newMutationScope(t, false)
 	for _, i := range positions {
-		row := data.Rows.Ref(i)
+		// A copy: filling in Values must not write to a shared row.
+		private := data.Rows.At(i)
+		row := &private
 		if row.Deleted != 0 {
 			continue
 		}

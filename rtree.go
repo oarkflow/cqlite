@@ -149,7 +149,9 @@ func (r *rtreeInstance) Row(rowid int64) ([]any, bool) {
 		if row.RowID != rowid || row.Deleted != 0 {
 			return nil, false
 		}
-		row.ensureValues(tbl)
+		private := *row // filling in Values must not write to a shared row
+		private.ensureValues(tbl)
+		row = &private
 		out := make([]any, len(r.vt.Columns))
 		for i := range out {
 			if i < len(tbl.Columns) {
