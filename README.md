@@ -383,3 +383,18 @@ separate `benchmark/` module pulls `mattn/go-sqlite3` for comparison.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Storage platform (S3 + filesystem + metadata + platform services)
+
+`cmd/cqlite-storage` serves S3-compatible object storage, a WebDAV
+filesystem, share links, and platform services (KV, queue, cache, secrets,
+website hosting) from one data directory, with an edge cache in front of
+object reads. Metadata lives in cQlite (queryable with SQL); bytes live in a
+deduplicated, content-addressed chunk store. See [STORAGE.md](STORAGE.md).
+
+```sh
+go run ./cmd/cqlite-storage -data ./storage-data -addr 127.0.0.1:9000 \
+    -access-key mykey -secret-key mysecret
+aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://media
+go run ./examples/storage
+```

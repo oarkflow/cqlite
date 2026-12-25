@@ -1,0 +1,1 @@
+{"description":"cQlite Storage S3-compatible client (SigV4, zero dependencies)","engines":{"node":">=18"},"exports":"./client.ts","license":"MIT","name":"@cqlite/storage","scripts":{"test":"node test.mjs"},"type":"module","types":"./client.ts","version":"0.1.0"}

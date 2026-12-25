@@ -1,6 +1,72 @@
+## 2.12.0 — HA, rebalance, SFTP, FUSE, tenancy, console, SDKs (2026-12-25)
+
+- Metadata HA: log shipping leader->follower (Export/ApplyMetaChanges,
+  idempotent, ErrMetaGap on gaps, Options.ReadOnly follower, promotion by
+  reopening writable); cmd -meta-role/-meta-leader with HTTP sync.
+- Placement rebalancing: RebalanceChunks cluster->cluster, local->cluster,
+  cluster->local, reads live throughout, -rebalance-nodes one-shot.
+- Index snapshot fast-open (tail-only replay; ~7% at 10k objects — DB open
+  dominates, stated honestly).
+- SFTP: SSH transport + SFTP v3 from stdlib primitives, verified against
+  real OpenSSH sftp client; -sftp-addr with persisted host key.
+- FUSE: raw Linux /dev/fuse protocol subset, protocol-tested over
+  socketpair; mount untested on build VM (no /dev/fuse), loud stub elsewhere.
+- Tenants (scoped buckets/quotas, no listing leak), embedded web console at
+  /console, usage auto-flush, lifecycle prefix scoping.
+- SDKs: TypeScript + Python (SigV4, verified vs AWS vector and live server).
+- examples/storage_ha added.
+
+## 2.11.0 — cluster backend + node daemon (2026-12-25)
+
+- objectstore: `Options.ClusterNodes/ClusterToken/ClusterK/ClusterM` wires
+  chunkcluster in as the chunk backend — non-inline chunks are erasure-coded
+  shards across nodes, zero local chunk files, dedup skips re-upload, GC
+  deletes shards (errors instead of leaking when nodes are down), scrub +
+  `RepairChunks` heal corrupt/missing shards, get reconstructs with m nodes
+  down. Local-disk mode unchanged when unconfigured.
+- chunkcluster: `Exists`, sidecar shard checksums, k-shard fast-path Get.
+- cmd/cqlite-storage: `-mode gateway|node|all`, `-node-addr`,
+  `-cluster-nodes/-cluster-token/-cluster-k/-cluster-m`; hourly repair.
+  One binary is gateway, chunk node, or both.
+- examples/storage_cluster now also proves objectstore-over-cluster:
+  0 local chunk files, 2 nodes killed, byte-identical get, repair.
+
+## 2.10.0 — storage gaps closed + complete examples (2026-12-25)
+
+- objectstore: metadata log compaction (`CompactMetadata`), small-object
+  inlining (1KB Put 312us -> 94us measured), durable config KV, bucket quotas
+  (`ErrQuotaExceeded`), cross-store `SyncBucketTo` replication, `ObjectChunks`.
+- s3api: CORS/policy/bucket-tags/website persist across restart; `?lifecycle`
+  endpoint + `RunLifecycleNow`; per-user IAM policies (allow/deny, prefix
+  scope, presigned checked); admin users/usage/quota APIs; usage metering.
+- fsapi: FTP server (passive, MLSD/MLST, REST resume) beside WebDAV/share links.
+- chunkcluster: erasure-coded chunk placement across nodes, get with m nodes
+  down, repair of missing/corrupt shards, health.
+- Six complete examples under examples/storage_* (each README + test.sh):
+  s3, filesystem, metadata, platform, cluster, edge. cmd/cqlite-storage now
+  wires FTP (-ftp-addr) and hourly lifecycle/GC/compaction.
+
 # Changelog
 
-## Unreleased
+## 2.9.0 — storage platform (2026-12-25)
+
+### Storage platform: S3 object storage, filesystem, metadata, platform services
+
+- `objectstore`: buckets, streaming put/get/range/delete/list, content-defined
+  chunking with dedup+refcounts, compression, AES-256-GCM chunk encryption,
+  versioning/delete markers, multipart, zero-byte copy, tags, lifecycle, GC,
+  scrub, events, SQL over metadata. Metadata is an append-only log in cQlite
+  with an in-memory index; bytes are content-addressed chunk files.
+- `server/s3api`: SigV4 + presigned URLs, path/virtual-host style, multipart,
+  copy, batch delete, tagging, versioning, CORS, bucket policy public-read,
+  website hosting, S3 XML errors.
+- `server/fsapi`: WebDAV filesystem + signed share links.
+- `erasure`: Reed-Solomon GF(256). `edgecache`: LRU HTTP cache with ETag
+  revalidation, range-from-cache, request coalescing.
+- `platform`: KV+TTL, durable queue+DLQ, cache, versioned encrypted secrets,
+  website hosting. `cmd/cqlite-storage` serves all of it on one port;
+  `examples/storage` demonstrates it. See STORAGE.md for measured numbers
+  and honest limits (single-node chunk store, in-memory metadata index).
 
 ### Faster updates of indexed columns
 
