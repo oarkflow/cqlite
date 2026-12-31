@@ -10,17 +10,16 @@ import (
 )
 
 type wal struct {
-	f    *os.File
-	w    *bufio.Writer
-	sync bool
+	f *os.File
+	w *bufio.Writer
 }
 
-func openWAL(path string, sync bool) (*wal, error) {
+func openWAL(path string) (*wal, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	return &wal{f: f, w: bufio.NewWriterSize(f, 1<<16), sync: sync}, nil
+	return &wal{f: f, w: bufio.NewWriterSize(f, 1<<16)}, nil
 }
 
 func encodeBatch(firstSeq uint64, ops []batchOp) []byte {
@@ -55,16 +54,28 @@ func encodeBatch(firstSeq uint64, ops []batchOp) []byte {
 	return b.Bytes()
 }
 
+// append buffers one record; commit makes the buffered records as durable as
+// the options ask.
 func (w *wal) append(payload []byte) error {
 	var hdr [8]byte
 	binary.LittleEndian.PutUint32(hdr[0:], uint32(len(payload)))
 	binary.LittleEndian.PutUint32(hdr[4:], crc32.ChecksumIEEE(payload))
 	w.w.Write(hdr[:])
-	w.w.Write(payload)
+	_, err := w.w.Write(payload)
+	return err
+}
+
+func (w *wal) commit(o Options) error {
+	if o.Buffered {
+		return nil
+	}
 	if err := w.w.Flush(); err != nil {
 		return err
 	}
-	if w.sync {
+	switch o.Sync {
+	case SyncData:
+		return dataSync(w.f)
+	case SyncFull:
 		return w.f.Sync()
 	}
 	return nil

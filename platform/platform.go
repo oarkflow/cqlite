@@ -3,9 +3,9 @@
 // timeout and dead-lettering, an in-RAM TTL LRU cache, versioned AES-GCM
 // secrets, and an HTTP JSON API that also hosts static websites from buckets.
 //
-// Persistence: KV, queue and secrets live in <dir>/platform.cq (a cqlite
-// database). Values are capped (maxValueBytes) so large bytes never land in
-// SQL rows; large data belongs in objectstore. The cache is in-RAM only.
+// Persistence: KV lives in <dir>/kv and secrets in <dir>/secrets (see package
+// kv); the queue lives in <dir>/platform.cq (a cqlite database). Values are capped (maxValueBytes)
+// so large bytes never land in SQL rows; large data belongs in objectstore. The cache is in-RAM only.
 //
 // The secret encryption key is stored in <dir>/.platform-key (0600, created
 // on first Open). Losing it makes existing secrets unreadable by design.
@@ -13,6 +13,7 @@ package platform
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	cqlite "github.com/oarkflow/cqlite"
+	"github.com/oarkflow/cqlite/kv"
 	"github.com/oarkflow/cqlite/objectstore"
 )
 
@@ -45,13 +47,17 @@ type Platform struct {
 	dir   string
 	store *objectstore.Store // may be nil; website hosting then returns 503
 	db    *cqlite.DB
+	kv    *kv.DB
 
-	// mu serializes read-modify-write operations (KV incr, queue dequeue,
+	// mu serializes read-modify-write operations (queue dequeue,
 	// secret version allocation) so they are atomic within this process.
 	mu sync.Mutex
 
-	cache *ttlCache
-	key   []byte // 32-byte AES-256 secret key
+	cache   *ttlCache
+	secrets *kv.DB
+	aead    cipher.AEAD
+
+	secretEvent func(SecretEvent)
 }
 
 // Open creates (or reopens) the platform services rooted at dir. store is
@@ -68,13 +74,14 @@ func Open(dir string, store *objectstore.Store) (*Platform, error) {
 	if err != nil {
 		return nil, fmt.Errorf("platform: open db: %w", err)
 	}
-	p := &Platform{dir: dir, store: store, db: db, cache: newTTLCache(defaultCacheBytes), key: key}
+	aead, err := newAEAD(key)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	p := &Platform{dir: dir, store: store, db: db, cache: newTTLCache(defaultCacheBytes), aead: aead}
 	ctx := context.Background()
 	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS platform_kv (
-			ns TEXT NOT NULL, k TEXT NOT NULL, v BLOB NOT NULL,
-			expires_at INTEGER NOT NULL DEFAULT 0,
-			PRIMARY KEY (ns, k))`,
 		`CREATE TABLE IF NOT EXISTS platform_queue (
 			id TEXT PRIMARY KEY, queue TEXT NOT NULL, body BLOB NOT NULL,
 			attempts INTEGER NOT NULL DEFAULT 0,
@@ -82,16 +89,29 @@ func Open(dir string, store *objectstore.Store) (*Platform, error) {
 			state TEXT NOT NULL DEFAULT 'ready')`,
 		`CREATE INDEX IF NOT EXISTS platform_queue_idx
 			ON platform_queue (queue, state, visible_at, created_at)`,
-		`CREATE TABLE IF NOT EXISTS platform_secrets (
-			name TEXT NOT NULL, version INTEGER NOT NULL, cipher BLOB NOT NULL,
-			created_at INTEGER NOT NULL,
-			PRIMARY KEY (name, version))`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(ctx, s); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("platform: schema: %w", err)
 		}
+	}
+	// Every write is synced, as the SQL store it replaces did.
+	if p.kv, err = kv.Open(filepath.Join(dir, "kv"), kv.Options{Sync: kv.SyncData}); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("platform: open kv: %w", err)
+	}
+	if p.secrets, err = kv.Open(filepath.Join(dir, "secrets"), kv.Options{Sync: kv.SyncData}); err != nil {
+		p.Close()
+		return nil, fmt.Errorf("platform: open secrets: %w", err)
+	}
+	if err := p.migrateKV(ctx); err != nil {
+		p.Close()
+		return nil, fmt.Errorf("platform: migrate kv: %w", err)
+	}
+	if err := p.migrateSecrets(ctx); err != nil {
+		p.Close()
+		return nil, fmt.Errorf("platform: migrate secrets: %w", err)
 	}
 	return p, nil
 }
@@ -100,7 +120,11 @@ func (p *Platform) Close() error {
 	if p.db == nil {
 		return nil
 	}
-	err := p.db.Close()
+	var err error
+	if p.secrets != nil { // nil when Open failed on it
+		err = p.secrets.Close()
+	}
+	err = errors.Join(err, p.kv.Close(), p.db.Close())
 	p.db = nil
 	return err
 }
@@ -171,86 +195,6 @@ func asInt64(v any) int64 {
 	default:
 		return 0
 	}
-}
-
-// --- KV --------------------------------------------------------------------
-
-// KVSet stores val under ns/key. ttl <= 0 means no expiry.
-func (p *Platform) KVSet(ctx context.Context, ns, key string, val []byte, ttl time.Duration) error {
-	if err := checkName("namespace", ns); err != nil {
-		return err
-	}
-	if err := checkName("key", key); err != nil {
-		return err
-	}
-	if err := checkSize(val); err != nil {
-		return err
-	}
-	_, err := p.db.Exec(ctx,
-		`INSERT OR REPLACE INTO platform_kv (ns, k, v, expires_at) VALUES (?, ?, ?, ?)`,
-		ns, key, val, expiry(ttl))
-	return err
-}
-
-// KVGet returns the value for ns/key, or ErrNotFound if absent or expired.
-func (p *Platform) KVGet(ctx context.Context, ns, key string) ([]byte, error) {
-	row, err := p.queryOne(ctx,
-		`SELECT v, expires_at FROM platform_kv WHERE ns = ? AND k = ?`, ns, key)
-	if err != nil {
-		return nil, err
-	}
-	if row == nil {
-		return nil, ErrNotFound
-	}
-	if exp := asInt64(row[1]); exp != 0 && time.Now().UnixNano() >= exp {
-		_, _ = p.db.Exec(ctx, `DELETE FROM platform_kv WHERE ns = ? AND k = ?`, ns, key)
-		return nil, ErrNotFound
-	}
-	return asBytes(row[0]), nil
-}
-
-func (p *Platform) KVDelete(ctx context.Context, ns, key string) error {
-	_, err := p.db.Exec(ctx, `DELETE FROM platform_kv WHERE ns = ? AND k = ?`, ns, key)
-	return err
-}
-
-// KVIncr atomically adds delta to the integer at ns/key (absent/expired
-// counts as 0) and returns the new value. An existing TTL is preserved.
-// A non-integer existing value is an error.
-func (p *Platform) KVIncr(ctx context.Context, ns, key string, delta int64) (int64, error) {
-	if err := checkName("namespace", ns); err != nil {
-		return 0, err
-	}
-	if err := checkName("key", key); err != nil {
-		return 0, err
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	row, err := p.queryOne(ctx,
-		`SELECT v, expires_at FROM platform_kv WHERE ns = ? AND k = ?`, ns, key)
-	if err != nil {
-		return 0, err
-	}
-	var cur, exp int64
-	if row != nil {
-		exp = asInt64(row[1])
-		if exp != 0 && time.Now().UnixNano() >= exp {
-			exp = 0 // expired: treat as absent, drop the TTL
-		} else {
-			cur, err = strconv.ParseInt(string(asBytes(row[0])), 10, 64)
-			if err != nil {
-				return 0, fmt.Errorf("platform: value at %s/%s is not an integer", ns, key)
-			}
-		}
-	}
-	next := cur + delta
-	_, err = p.db.Exec(ctx,
-		`INSERT OR REPLACE INTO platform_kv (ns, k, v, expires_at) VALUES (?, ?, ?, ?)`,
-		ns, key, []byte(strconv.FormatInt(next, 10)), exp)
-	if err != nil {
-		return 0, err
-	}
-	return next, nil
 }
 
 // --- Queue -----------------------------------------------------------------

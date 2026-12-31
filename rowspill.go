@@ -3,9 +3,11 @@ package cqlite
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"weak"
@@ -31,6 +33,12 @@ import (
 type chunkMgr struct {
 	limit    int64
 	resident atomic.Int64
+
+	// stallUntil: after a full sweep that evicted nothing, enforcement is
+	// skipped until resident reaches this value (or something becomes
+	// evictable and resetStall runs). Without it every load rescans the whole
+	// ring, which is quadratic while the trees being built are still live.
+	stallUntil atomic.Int64
 
 	mu   sync.Mutex // ring and hand
 	ring []func() spill.Evictable
@@ -114,6 +122,28 @@ func (m *chunkMgr) read(loc spill.Extent) ([]byte, error) {
 	return buf, err
 }
 
+// importFrom appends exactly n bytes read from r to the spill file and
+// returns the offset they start at. Leaf images of a persisted index are
+// brought in this way, so that leaves can be read back through the ordinary
+// extent path. The space is reserved first and copied outside the lock; if
+// the copy fails the reserved region is simply never referenced.
+func (m *chunkMgr) importFrom(r io.Reader, n int64) (int64, error) {
+	m.fmu.Lock()
+	if m.f == nil {
+		m.fmu.Unlock()
+		return 0, errors.New("spill file closed")
+	}
+	f, off := m.f, m.end
+	m.end += n
+	m.fmu.Unlock()
+	buf := make([]byte, 256<<10)
+	w := io.NewOffsetWriter(f, off)
+	if _, err := io.CopyBuffer(w, io.LimitReader(r, n), buf); err != nil {
+		return 0, err
+	}
+	return off, nil
+}
+
 func (m *chunkMgr) register(c *rowChunk) { m.Track(c) }
 
 // The spill.Manager surface, for B+tree leaves and other clients.
@@ -125,7 +155,15 @@ func (m *chunkMgr) Account(cell *atomic.Int64, bytes int64) {
 }
 func (m *chunkMgr) Over() bool       { return m.over() }
 func (m *chunkMgr) Claim(id uint64)  { m.live.Store(id, struct{}{}) }
-func (m *chunkMgr) Retire(id uint64) { m.live.Delete(id) }
+func (m *chunkMgr) Retire(id uint64) { m.live.Delete(id); m.resetStall() }
+
+// resetStall re-enables enforcement after objects became evictable.
+func (m *chunkMgr) resetStall() { m.stallUntil.Store(0) }
+
+// maxScanPerEnforce bounds the ring entries examined by one enforce call; the
+// clock hand persists, so a larger deficit is worked off across calls.
+const maxScanPerEnforce = 512
+
 func (m *chunkMgr) Live(id uint64) bool {
 	_, ok := m.live.Load(id)
 	return ok
@@ -163,9 +201,17 @@ func (m *chunkMgr) enforceItem(skip spill.Evictable) {
 	if !m.over() {
 		return
 	}
+	if m.resident.Load() < m.stallUntil.Load() {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	budget := 2 * len(m.ring)
+	full := budget <= maxScanPerEnforce
+	if !full {
+		budget = maxScanPerEnforce
+	}
+	evicted := false
 	for ; budget > 0 && m.resident.Load() > m.limit && len(m.ring) > 0; budget-- {
 		if m.hand >= len(m.ring) {
 			m.hand = 0
@@ -186,7 +232,16 @@ func (m *chunkMgr) enforceItem(skip spill.Evictable) {
 		if e.Referenced() {
 			continue
 		}
-		e.Evict()
+		if e.Evict() {
+			evicted = true
+		}
+	}
+	if evicted {
+		m.stallUntil.Store(0)
+	} else if budget <= 0 || full {
+		// A whole sweep found nothing to evict: wait for growth before
+		// scanning again.
+		m.stallUntil.Store(m.resident.Load() + max(m.limit/64, 1<<20))
 	}
 }
 
@@ -464,4 +519,48 @@ func decodeChunk(b []byte, n int) ([]rowVersion, error) {
 		}
 	}
 	return rows, nil
+}
+
+// gcTightPercent is the GC target while the runtime is rebuilt under a
+// memory limit. Rebuilding decodes every chunk and allocates index leaves, so
+// at the default GOGC=100 the heap peaks near twice its live size; a tighter
+// target trades some CPU for a much lower peak RSS.
+const gcTightPercent = 25
+
+var gcTight struct {
+	mu   sync.Mutex
+	n    int
+	prev int
+}
+
+// tightenGC lowers the process GC target until the returned function runs.
+// It is reference counted so overlapping rebuilds (several databases) restore
+// the original value once, and it never loosens a target the application
+// already set below gcTightPercent or turned off. It does nothing without a
+// memory limit, so applications that did not ask for a bounded footprint keep
+// their GC settings.
+func (m *chunkMgr) tightenGC() func() {
+	if m == nil {
+		return func() {}
+	}
+	gcTight.mu.Lock()
+	if gcTight.n == 0 {
+		prev := debug.SetGCPercent(gcTightPercent)
+		if prev < 0 || prev <= gcTightPercent {
+			debug.SetGCPercent(prev)
+			gcTight.prev = -2 // leave alone
+		} else {
+			gcTight.prev = prev
+		}
+	}
+	gcTight.n++
+	gcTight.mu.Unlock()
+	return func() {
+		gcTight.mu.Lock()
+		gcTight.n--
+		if gcTight.n == 0 && gcTight.prev >= 0 {
+			debug.SetGCPercent(gcTight.prev)
+		}
+		gcTight.mu.Unlock()
+	}
 }

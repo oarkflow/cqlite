@@ -3,6 +3,7 @@ package cqlite
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -15,7 +16,7 @@ import (
 // usesFTSFeatures reports whether a select needs the virtual-table path: a
 // MATCH constraint or a relevance column.
 func usesFTSFeatures(st *ast.SelectStmt) bool {
-	if _, ok := extractMatch(st.Where); ok {
+	if len(extractMatches(st.Where, nil)) > 0 {
 		return true
 	}
 	for _, col := range st.Columns {
@@ -163,37 +164,147 @@ func isVTabTableRef(name string, vt *VirtualTable, simple *ast.SimpleTable) bool
 	return true
 }
 
-// matchPredicate is a `x MATCH 'query'` constraint pulled out of a WHERE
+// matchPredicate is a `x MATCH query` constraint pulled out of a WHERE
 // clause. It drives which virtual-table rows are visited.
 type matchPredicate struct {
 	// column names the left-hand side, empty for the table-wide form.
 	column string
-	query  string
+	// expr is the right-hand side: a literal, a bound parameter or any other
+	// constant expression, evaluated when the statement runs.
+	expr ast.Expr
 }
 
-// extractMatch finds a MATCH constraint in a WHERE expression.
-func extractMatch(where ast.Expr) (matchPredicate, bool) {
-	if where == nil {
-		return matchPredicate{}, false
-	}
-	switch e := where.(type) {
-	case *ast.BinaryExpr:
-		if e.Op.String() == "MATCH" || isMatchOp(e.Op) {
-			return matchPredicate{
-				column: exprColumnName(e.Left),
-				query:  exprLiteralString(e.Right),
-			}, true
+// extractMatches returns every MATCH constraint joined to a WHERE expression
+// by AND.
+func extractMatches(where ast.Expr, out []matchPredicate) []matchPredicate {
+	if e, ok := where.(*ast.BinaryExpr); ok {
+		if isMatchOp(e.Op) {
+			return append(out, matchPredicate{column: exprColumnName(e.Left), expr: e.Right})
 		}
 		// A MATCH can be combined with other predicates by AND; the other side
 		// is evaluated after the row set is built.
 		if isAndOp(e.Op) {
-			if mp, ok := extractMatch(e.Left); ok {
-				return mp, true
-			}
-			return extractMatch(e.Right)
+			return extractMatches(e.Right, extractMatches(e.Left, out))
 		}
 	}
-	return matchPredicate{}, false
+	return out
+}
+
+// matchQuery evaluates the constraints into one MATCH expression per
+// predicate. A NULL query matches no row, which null reports.
+func matchQuery(s *persistedState, preds []matchPredicate, vt *VirtualTable, simple *ast.SimpleTable, args []any) (queries []string, null bool, err error) {
+	for _, p := range preds {
+		v, err := evalExprState(s, p.expr, nil, &binder{args: args})
+		if err != nil {
+			return nil, false, err
+		}
+		if v == nil {
+			return nil, true, nil
+		}
+		q := stringifySQL(v)
+		if p.column != "" && !isVTabTableRef(p.column, vt, simple) {
+			// `col MATCH 'q'` is equivalent to `ft MATCH 'col:q'`. When the
+			// left-hand side is the table itself the query is table-wide.
+			q = p.column + ":" + q
+		}
+		queries = append(queries, q)
+	}
+	return queries, false, nil
+}
+
+// searchVTab returns the rows satisfying every query, with summed relevance
+// scores aligned to them when ranked is set. The slices are read-only.
+func searchVTab(inst vtabInstance, queries []string, ranked bool) ([]int64, []float64, error) {
+	var ids []int64
+	var scores []float64
+	for n, q := range queries {
+		var res ftsResult
+		var err error
+		if fts, ok := inst.(*fts5Instance); ok {
+			res, err = fts.search(q, ranked)
+		} else {
+			res.ids, res.scores, err = inst.Query(q, nil)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if n == 0 {
+			ids, scores = res.ids, res.scores
+			continue
+		}
+		other := make(map[int64]float64, len(res.ids))
+		for i, id := range res.ids {
+			other[id] = 0
+			if res.scores != nil {
+				other[id] = res.scores[i]
+			}
+		}
+		var kept []int64
+		var sums []float64
+		for i, id := range ids {
+			if s, ok := other[id]; ok {
+				kept = append(kept, id)
+				if scores != nil {
+					sums = append(sums, scores[i]+s)
+				}
+			}
+		}
+		ids, scores = kept, sums
+	}
+	return ids, scores, nil
+}
+
+// limitedByRank reports whether a ranked search already yields the rows in the
+// statement's order, so only the first offset+limit of them are needed.
+func limitedByRank(st *ast.SelectStmt, args []any) (int, bool) {
+	if st.Limit == nil || st.Distinct || len(st.GroupBy) > 0 || hasAggregateSelect(st.Columns) || len(st.OrderBy) > 1 {
+		return 0, false
+	}
+	if len(st.OrderBy) == 1 {
+		item := st.OrderBy[0]
+		if item.Desc || item.NullsFirst != nil || !exprUsesRank(item.Expr) {
+			return 0, false
+		}
+	}
+	// The same parameter positions applyLimit uses for this clause.
+	count, offset := int64(-1), int64(0)
+	for _, part := range []struct {
+		expr ast.Expr
+		into *int64
+	}{{st.Limit.Count, &count}, {st.Limit.Offset, &offset}} {
+		if part.expr == nil {
+			continue
+		}
+		v, err := evalExpr(part.expr, nil, &binder{args: args})
+		if err != nil {
+			return 0, false
+		}
+		n, ok := asInt(v)
+		if !ok {
+			return 0, false
+		}
+		*part.into = n
+	}
+	offset = max(offset, 0)
+	if count < 0 || count > math.MaxInt32 || offset > math.MaxInt32 {
+		return 0, false
+	}
+	return int(count + offset), true
+}
+
+// vtabCandidates returns the rows a statement's WHERE clause can select:
+// those satisfying its MATCH constraints, or every row when it has none.
+func vtabCandidates(s *persistedState, inst vtabInstance, vt *VirtualTable, simple *ast.SimpleTable, where ast.Expr, args []any) ([]int64, error) {
+	preds := extractMatches(where, nil)
+	if len(preds) == 0 {
+		return inst.RowIDs(), nil
+	}
+	queries, null, err := matchQuery(s, preds, vt, simple, args)
+	if err != nil || null {
+		return nil, err
+	}
+	ids, _, err := searchVTab(inst, queries, false)
+	return ids, err
 }
 
 // stripMatchPredicate returns the part of a WHERE clause that is not a MATCH
@@ -247,48 +358,51 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 	if err != nil {
 		return nil, err
 	}
-	match, hasMatch := extractMatch(st.Where)
+	preds := extractMatches(st.Where, nil)
+	hasMatch := len(preds) > 0
 	residual := stripMatchPredicate(st.Where)
-	if hasMatch && match.column != "" && !isVTabTableRef(match.column, vt, simple) {
-		// `col MATCH 'q'` is equivalent to `ft MATCH 'col:q'`. When the
-		// left-hand side is the table itself the query is table-wide.
-		match.query = match.column + ":" + match.query
-	}
 	var ids []int64
-	var scores map[int64]float64 // nil when unranked: lookups read as 0
+	var scores []float64 // nil when unranked
+	var queries []string
 	if hasMatch {
-		var idList []int64
-		var scoreList []float64
-		unranked := false
-		if fts, ok := inst.(*fts5Instance); ok && !selectNeedsFTSScores(st) {
-			idList, scoreList, err = fts.QueryUnranked(match.query, nil)
-			unranked = true
-		} else {
-			idList, scoreList, err = inst.Query(match.query, nil)
-		}
+		var null bool
+		queries, null, err = matchQuery(s, preds, vt, simple, args)
 		if err != nil {
 			return nil, err
 		}
-		ids = idList
-		if !unranked {
-			scores = make(map[int64]float64, len(idList))
-			for i, id := range idList {
-				scores[id] = scoreList[i]
+		if !null {
+			ids, scores, err = searchVTab(inst, queries, selectNeedsFTSScores(st))
+			if err != nil {
+				return nil, err
 			}
 		}
 	} else {
 		ids = inst.RowIDs()
 	}
 
+	// Ranked results arrive best first: with a LIMIT and nothing to filter or
+	// reorder, later rows are never needed.
+	ordered := false
+	if hasMatch && residual == nil && len(preds) == 1 {
+		if n, ok := limitedByRank(st, args); ok {
+			ids = ids[:min(n, len(ids))]
+			ordered = true
+		}
+	}
 	table := vtabTableSchema(vt, qname(simple.Name))
 	cols, exprs, err := selectList([]*catalog.Table{table}, st.Columns)
 	if err != nil {
 		return nil, err
 	}
+	if residual == nil && (ordered || len(st.OrderBy) == 0) && !st.Distinct {
+		if picks, ok := vtabColumnPicks(vt, exprs); ok {
+			return projectVTabColumns(inst, st, cols, picks, ids, scores, args)
+		}
+	}
 	// Contexts are retained only for ORDER BY evaluation; otherwise one
 	// map is refilled per row (residual WHERE and projection read it
 	// synchronously).
-	retainCtx := len(st.OrderBy) > 0
+	retainCtx := len(st.OrderBy) > 0 && !ordered
 	var contexts []rowContext
 	if retainCtx {
 		contexts = make([]rowContext, 0, len(ids))
@@ -302,7 +416,7 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 		values []any
 	}
 	entries := make([]entry, 0, len(ids))
-	for _, id := range ids {
+	for i, id := range ids {
 		values, ok := inst.Row(id)
 		if !ok {
 			continue
@@ -323,7 +437,11 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 				continue
 			}
 		}
-		entries = append(entries, entry{ctx: ctx, rowid: id, score: scores[id], values: values})
+		score := 0.0
+		if scores != nil {
+			score = scores[i]
+		}
+		entries = append(entries, entry{ctx: ctx, rowid: id, score: score, values: values})
 		if retainCtx {
 			contexts = append(contexts, ctx)
 		}
@@ -332,8 +450,8 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 	// Project, substituting the rank and bm25() columns. Auxiliary functions
 	// that need to know which terms matched get the query's term set.
 	matched := map[string]bool{}
-	if hasMatch {
-		node, err := parseFTSQuery(match.query, vt.Columns)
+	for _, q := range queries {
+		node, err := parseFTSQuery(q, vt.Columns)
 		if err == nil && node != nil {
 			for _, t := range collectFTSTerms(node) {
 				matched[inst.Tokenizer().QueryToken(t.term)] = true
@@ -353,13 +471,89 @@ func execVTabSelect(s *persistedState, st *ast.SelectStmt, vt *VirtualTable, sim
 		}
 		out = append(out, row)
 	}
-	if len(st.OrderBy) > 0 && len(out) > 1 {
+	if len(st.OrderBy) > 0 && len(out) > 1 && !ordered {
 		sortProjectedRows(s, st, []*catalog.Table{table}, cols, out, contexts, nil, args)
 	}
 	if st.Distinct {
 		out = distinctRowsKeepFirst(len(cols), out)
 	}
 	out, err = applyLimit(out, st.Limit, args)
+	if err != nil {
+		return nil, err
+	}
+	return isql.NewRows(cols, out), nil
+}
+
+// Projection sources that are not a column of the virtual table.
+const (
+	vtabPickRowID = -1
+	vtabPickScore = -2
+)
+
+// vtabColumnPicks maps a select list of plain columns, rowid and rank to their
+// sources, so rows can be copied without building a name map for each.
+func vtabColumnPicks(vt *VirtualTable, exprs []ast.Expr) ([]int, bool) {
+	picks := make([]int, len(exprs))
+	for i, expr := range exprs {
+		ident, ok := expr.(*ast.Ident)
+		if !ok {
+			return nil, false
+		}
+		switch name := catalog.Normalize(ident.Unquoted); name {
+		case "rowid":
+			picks[i] = vtabPickRowID
+		case "rank", "score":
+			picks[i] = vtabPickScore
+		default:
+			found := false
+			for c, col := range vt.Columns {
+				if catalog.Normalize(col) == name {
+					picks[i], found = c, true
+					break
+				}
+			}
+			if !found {
+				return nil, false
+			}
+		}
+	}
+	return picks, true
+}
+
+func projectVTabColumns(inst vtabInstance, st *ast.SelectStmt, cols []string, picks []int, ids []int64, scores []float64, args []any) (*Rows, error) {
+	needRow := false
+	for _, p := range picks {
+		needRow = needRow || p >= 0
+	}
+	out := make([][]any, 0, len(ids))
+	cells := make([]any, len(ids)*len(picks))
+	for i, id := range ids {
+		var values []any
+		if needRow {
+			v, ok := inst.Row(id)
+			if !ok {
+				continue
+			}
+			values = v
+		}
+		row := cells[:len(picks):len(picks)]
+		cells = cells[len(picks):]
+		for j, p := range picks {
+			switch {
+			case p == vtabPickRowID:
+				row[j] = id
+			case p == vtabPickScore:
+				row[j] = 0.0
+				if scores != nil {
+					row[j] = scores[i]
+				}
+			case p < len(values):
+				row[j] = values[p]
+			}
+		}
+		out = append(out, row)
+	}
+	out, err := applyLimit(out, st.Limit, args)
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +884,7 @@ func execVTabInsert(s *persistedState, st *ast.InsertStmt, vt *VirtualTable, arg
 }
 
 // execVTabDelete removes virtual table rows selected by a WHERE clause.
-func execVTabDelete(s *persistedState, st *ast.DeleteStmt, vt *VirtualTable) (Result, error) {
+func execVTabDelete(s *persistedState, st *ast.DeleteStmt, vt *VirtualTable, args []any) (Result, error) {
 	inst, err := openVTab(s, vt)
 	if err != nil {
 		return Result{}, err
@@ -698,16 +892,25 @@ func execVTabDelete(s *persistedState, st *ast.DeleteStmt, vt *VirtualTable) (Re
 	if _, ok := inst.(*columnarInstance); ok {
 		return Result{}, inst.Delete(0)
 	}
-	ids := inst.RowIDs()
+	simple := &ast.SimpleTable{}
+	if len(st.From) == 1 {
+		if ref, ok := st.From[0].(*ast.SimpleTable); ok {
+			simple = ref
+		}
+	}
+	ids, err := vtabCandidates(s, inst, vt, simple, st.Where, args)
+	if err != nil {
+		return Result{}, err
+	}
 	var affected int64
 	for _, id := range ids {
 		values, ok := inst.Row(id)
 		if !ok {
 			continue
 		}
-		ctx := vtabRowContext(vt, &ast.SimpleTable{}, id, values)
+		ctx := vtabRowContext(vt, simple, id, values)
 		if residual := stripMatchPredicate(st.Where); residual != nil {
-			b := binder{}
+			b := binder{args: args}
 			keep, err := matchWhereState(s, residual, ctx.Values, &b)
 			if err != nil {
 				return Result{}, err
@@ -776,7 +979,7 @@ func buildVirtualRows(s *persistedState, vt *VirtualTable, r *ast.SimpleTable, k
 
 // execVTabUpdate applies an UPDATE to a virtual table by rewriting the
 // affected rows through the module.
-func execVTabUpdate(s *persistedState, st *ast.UpdateStmt, vt *VirtualTable) (Result, error) {
+func execVTabUpdate(s *persistedState, st *ast.UpdateStmt, vt *VirtualTable, args []any) (Result, error) {
 	inst, err := openVTab(s, vt)
 	if err != nil {
 		return Result{}, err
@@ -785,16 +988,25 @@ func execVTabUpdate(s *persistedState, st *ast.UpdateStmt, vt *VirtualTable) (Re
 		return Result{}, inst.Update(0, nil)
 	}
 	residual := stripMatchPredicate(st.Where)
-	ids := inst.RowIDs()
+	simple := &ast.SimpleTable{}
+	if len(st.Tables) == 1 {
+		if ref, ok := st.Tables[0].(*ast.SimpleTable); ok {
+			simple = ref
+		}
+	}
+	ids, err := vtabCandidates(s, inst, vt, simple, st.Where, args)
+	if err != nil {
+		return Result{}, err
+	}
 	var affected int64
 	for _, id := range ids {
 		values, ok := inst.Row(id)
 		if !ok {
 			continue
 		}
-		ctx := vtabRowContext(vt, &ast.SimpleTable{}, id, values)
+		ctx := vtabRowContext(vt, simple, id, values)
 		if residual != nil {
-			b := binder{}
+			b := binder{args: args}
 			keep, err := matchWhereState(s, residual, ctx.Values, &b)
 			if err != nil {
 				return Result{}, err
@@ -805,7 +1017,7 @@ func execVTabUpdate(s *persistedState, st *ast.UpdateStmt, vt *VirtualTable) (Re
 		}
 		next := make([]any, len(vt.Columns))
 		copy(next, values)
-		setBind := binder{}
+		setBind := binder{args: args}
 		for _, asn := range st.Set {
 			idx := ftsColumnIndex(&ast.Ident{Unquoted: asn.Column.Unquoted}, vt)
 			if idx < 0 || idx >= len(vt.Columns) {

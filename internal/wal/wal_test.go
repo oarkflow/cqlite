@@ -252,6 +252,12 @@ func FuzzAppendReplay(f *testing.F) {
 			t.Fatal(err)
 		}
 		want := Record{Type: RecordType(typ), TxID: txid, Data: data}
+		if typ&^typeMask != 0 {
+			if err := log.Append(want, false); err != ErrInvalidRecordType {
+				t.Fatalf("Append(type %#x) = %v, want ErrInvalidRecordType", typ, err)
+			}
+			return
+		}
 		if err := log.Append(want, false); err != nil {
 			t.Fatal(err)
 		}

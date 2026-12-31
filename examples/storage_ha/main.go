@@ -1,18 +1,23 @@
-// Example: metadata HA — leader/follower object stores.
+// Command storage_ha shows metadata high availability with a leader and a
+// follower object store.
 //
 // The leader takes writes; metadata changes are exported as a sequenced log
-// (ExportMetaChanges) and applied to a read-only follower
-// (ApplyMetaChanges), which then serves reads and SQL over metadata.
-// Chunk bytes live in a shared erasure-coded chunk cluster, so the follower
-// reads real object data, not just metadata. Finally the follower is
-// promoted: reopened writable, it accepts writes as the new leader.
+// (ExportMetaChanges) and applied to a read-only follower (ApplyMetaChanges),
+// which then serves reads and SQL over metadata. Chunk bytes live in a shared
+// erasure-coded chunk cluster, so the follower reads real object data, not
+// just metadata. Finally the follower is promoted: reopened writable, it
+// accepts writes as the new leader.
 //
 // In production the same flow runs over HTTP: the leader gateway serves
 // GET /admin/meta/changes?since=<seq> and a follower gateway
 // (-meta-role follower -meta-leader <url>) pulls and applies it on an
 // interval. See cmd/cqlite-storage.
 //
-//	go run ./examples/storage_ha
+// Expect: eight changes applied, identical reads on the follower, a direct
+// write refused with ErrReadOnly, an incremental sync, a promotion that
+// accepts writes, and "OK" at the end.
+//
+// Run: go run ./examples/storage_ha
 package main
 
 import (

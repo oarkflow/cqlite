@@ -1,8 +1,14 @@
-// Example: platform services on the same store — KV with TTL, durable queue,
-// cache, versioned encrypted secrets, and website hosting, via both the Go
-// API and the HTTP JSON API.
+// Command storage_platform shows the platform services that sit on the same
+// store as the objects: a key-value store with TTL, a durable queue, a cache,
+// versioned encrypted secrets, and website hosting. They are used both through
+// the Go API and through the HTTP JSON API, and anonymous access to the
+// services is refused.
 //
-//	go run ./examples/storage_platform
+// Expect: a cache hit, both versions of a secret readable, a key-value read and
+// a queue push over HTTP, an index page served with a missing key mapped to
+// error.html (404), a 401 for anonymous callers, and "OK" at the end.
+//
+// Run: go run ./examples/storage_platform
 package main
 
 import (

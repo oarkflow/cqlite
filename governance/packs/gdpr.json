@@ -1,0 +1,4 @@
+[
+  {"name": "gdpr-export-reason", "min_level": "confidential", "tags": ["pii"], "actions": ["kv:list", "sql:export", "s3:ListBucket"], "require_reason": true},
+  {"name": "gdpr-special-category", "min_level": "restricted", "tags": ["health", "biometric", "special"], "actions": ["*"], "require_roles": ["privacy", "clinician"]}
+]

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -145,6 +146,10 @@ func (p *Platform) handleKV(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/kv/")
 	ns, key, ok := split2(rest)
 	if !ok {
+		if q := r.URL.Query(); r.Method == http.MethodGet && q.Has("watch") && rest != "" && !strings.Contains(rest, "/") {
+			p.watchKV(w, r, rest, q.Get("watch"))
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "want /kv/<ns>/<key>")
 		return
 	}
@@ -193,6 +198,53 @@ func (p *Platform) handleKV(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+// watchKV streams changes to the namespace's keys that match the glob pattern
+// as server-sent events: GET /kv/<ns>?watch=<pattern>.
+func (p *Platform) watchKV(w http.ResponseWriter, r *http.Request, ns, pattern string) {
+	if pattern == "" {
+		pattern = "*"
+	}
+	sub := p.kv.Watch(globQuote(ns) + "\x00" + pattern)
+	defer sub.Close()
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{}) // the stream outlives the server's timeout
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	if err := rc.Flush(); err != nil {
+		return
+	}
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case e, ok := <-sub.C:
+			if !ok {
+				return
+			}
+			data, err := json.Marshal(map[string]string{"op": e.Op, "key": strings.TrimPrefix(e.Key, ns+"\x00")})
+			if err != nil {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil || rc.Flush() != nil {
+				return
+			}
+		}
+	}
+}
+
+// globQuote makes s match itself literally in a key pattern.
+func globQuote(s string) string {
+	var b strings.Builder
+	for _, c := range []byte(s) {
+		if strings.IndexByte(`*?[]\`, c) >= 0 {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func (p *Platform) handleQueue(w http.ResponseWriter, r *http.Request) {

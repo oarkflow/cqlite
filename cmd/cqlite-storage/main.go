@@ -38,6 +38,19 @@
 // Promotion: restart the follower as leader/standalone on the same -data.
 // No automatic election/fencing: never run two leaders on one lineage.
 //
+// Redis protocol: -redis-addr serves the platform KV store to redis-cli and
+// Redis clients. Keys set through the HTTP API appear as "namespace\x00key".
+//
+// Users: -users-dir DIR turns on accounts, policies and an audit log. Redis
+// clients then sign in with a user's password, signed S3 requests must also be
+// allowed by a policy of the access key's name (admin credentials included),
+// and /login, /metrics and /readyz appear. WebDAV, FTP, SFTP, share links and
+// /platform keep their own credentials and are not covered. Administer with the
+// server stopped:
+//
+//	echo "$PASSWORD" | cqlite-storage -users-dir ./id -user-add ann -roles editor
+//	cqlite-storage -users-dir ./id -policy-file app.json -attach role:editor=app
+//
 // Filesystem protocols: WebDAV (/dav/<bucket>/), FTP (-ftp-addr),
 // SFTP (-sftp-addr, password = secret key), FUSE (-fuse-mount, Linux).
 //
@@ -52,6 +65,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -67,12 +81,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/oarkflow/cqlite/auditlog"
+	"github.com/oarkflow/cqlite/auth"
 	"github.com/oarkflow/cqlite/chunkcluster"
 	"github.com/oarkflow/cqlite/edgecache"
 	"github.com/oarkflow/cqlite/objectstore"
+	"github.com/oarkflow/cqlite/observe"
 	"github.com/oarkflow/cqlite/platform"
 	"github.com/oarkflow/cqlite/server/fsapi"
 	"github.com/oarkflow/cqlite/server/fusefs"
+	"github.com/oarkflow/cqlite/server/redisapi"
 	"github.com/oarkflow/cqlite/server/s3api"
 	"github.com/oarkflow/cqlite/server/sftpapi"
 )
@@ -91,6 +109,13 @@ func main() {
 		ftpBucket    = flag.String("ftp-bucket", "files", "bucket served over FTP")
 		compress     = flag.Bool("compression", true, "compress chunks when it shrinks them")
 		syncWrites   = flag.Bool("sync", true, "fsync chunk and metadata writes")
+		redisAddr    = flag.String("redis-addr", "", "Redis protocol listen address for the KV store, e.g. 127.0.0.1:6380 (empty disables)")
+		redisPass    = flag.String("redis-password", os.Getenv("CQLITE_REDIS_PASSWORD"), "Redis AUTH password, required beyond loopback (env CQLITE_REDIS_PASSWORD)")
+		usersDir     = flag.String("users-dir", "", "directory of users, policies and the audit log (empty disables); keys in env CQLITE_JWT_SECRET, CQLITE_AUDIT_KEY")
+		userAdd      = flag.String("user-add", "", "one-shot: add this user, reading the password from standard input, then exit")
+		userRoles    = flag.String("roles", "", "comma-separated roles for -user-add")
+		policyFile   = flag.String("policy-file", "", "one-shot: add or replace the policy in this JSON file, then exit")
+		attach       = flag.String("attach", "", "one-shot: user:NAME=POLICY or role:NAME=POLICY, then exit")
 		version      = flag.Bool("version", false, "print version and exit")
 		mode         = flag.String("mode", "gateway", "gateway|node|all: gateway = S3/filesystem/platform, node = chunk node only, all = both")
 		nodeAddr     = flag.String("node-addr", "127.0.0.1:9100", "chunk node listen address (mode node/all); shards in <data>/chunks-node")
@@ -171,6 +196,28 @@ func main() {
 		log.Fatalf("refusing non-loopback bind %s without TLS (-tls-cert/-tls-key); bind loopback behind a TLS proxy instead", *addr)
 	}
 
+	var identity *auth.Service
+	admin := adminCommand{*userAdd, *userRoles, *policyFile, *attach}
+	if admin.given() && *usersDir == "" {
+		log.Fatalf("-user-add, -policy-file and -attach need -users-dir")
+	}
+	if *usersDir != "" {
+		var err error
+		identity, err = auth.OpenService(*usersDir, auth.ServiceOptions{
+			TokenSecret: []byte(os.Getenv("CQLITE_JWT_SECRET")), AuditKey: []byte(os.Getenv("CQLITE_AUDIT_KEY"))})
+		if err != nil {
+			log.Fatalf("users: %v", err)
+		}
+		defer identity.Close()
+		if admin.given() {
+			if err := admin.run(identity, os.Stdin); err != nil {
+				identity.Close()
+				log.Fatalf("users: %v", err)
+			}
+			return
+		}
+	}
+
 	store, err := objectstore.Open(*data, objectstore.Options{
 		Compression:  *compress,
 		Sync:         *syncWrites,
@@ -216,17 +263,56 @@ func main() {
 	}
 	defer plat.Close()
 
+	if *redisAddr != "" {
+		opts := redisapi.Options{Password: *redisPass}
+		if identity != nil {
+			opts.Authenticate = func(user, password string) (auth.Principal, error) {
+				return identity.Users.Authenticate(user, password, "")
+			}
+			opts.Authorizer = identity.Users
+			opts.Audit = func(e auditlog.Event) {
+				if _, err := identity.Log.Append(e); err != nil {
+					log.Printf("audit: %v", err)
+				}
+			}
+		}
+		if *tlsCert != "" {
+			cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+			if err != nil {
+				log.Fatalf("redis tls: %v", err)
+			}
+			opts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		}
+		l, err := net.Listen("tcp", *redisAddr)
+		if err != nil {
+			log.Fatalf("redis listen: %v", err)
+		}
+		redis := redisapi.New(plat.KV(), opts)
+		defer redis.Close() // runs before plat.Close
+		go func() {
+			if err := redis.Serve(l); err != nil {
+				log.Fatalf("redis: %v", err)
+			}
+		}()
+		log.Printf("redis protocol listening on %s auth=%v tls=%v", *redisAddr, *redisPass != "" || identity != nil, opts.TLS != nil)
+	}
+
 	var creds []s3api.Credentials
 	if *accessKey != "" {
 		creds = append(creds, s3api.Credentials{AccessKey: *accessKey, SecretKey: *secretKey})
 	}
-	s3, err := s3api.NewWithAdmin(s3api.Config{Store: store, Credentials: creds, Region: *region})
+	s3Config := s3api.Config{Store: store, Credentials: creds, Region: *region}
+	if identity != nil {
+		s3Config.Authorizer, s3Config.Audit = storageAuthorizer{identity}, s3Audit(identity)
+	}
+	s3, err := s3api.NewWithAdmin(s3Config)
 	if err != nil {
 		log.Fatalf("s3 api: %v", err)
 	}
 	defer s3.Close()
 	var objectReads http.Handler = s3
-	if *cacheBytes > 0 {
+	// A cache hit would skip the policy check and the audit record.
+	if *cacheBytes > 0 && identity == nil {
 		objectReads = edgecache.New(edgecache.Config{Origin: s3, MaxBytes: *cacheBytes, TTL: 5 * time.Minute})
 	}
 
@@ -258,9 +344,32 @@ func main() {
 	mux.Handle("/s/", share)
 	mux.Handle("/", objectReads)
 
+	var handler http.Handler = mux
+	if identity != nil {
+		metrics := observe.NewRegistry()
+		mux.Handle("/login", observe.NewLimiter(1, 10, 0).Middleware(identity.LoginHandler(), nil))
+		mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+			p, err := identity.Request(r)
+			if err != nil {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			} else if identity.Users.Authorize(r.Context(), p, "ops:metrics", "ops/metrics") != nil {
+				http.Error(w, "forbidden", http.StatusForbidden)
+			} else {
+				metrics.Handler().ServeHTTP(w, r)
+			}
+		})
+		var health observe.Health
+		health.Check("objects", func(ctx context.Context) error {
+			_, err := store.ListBuckets(ctx)
+			return err
+		})
+		mux.Handle("/readyz", &health)
+		handler = metrics.Middleware(mux, nil)
+	}
+
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

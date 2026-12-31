@@ -64,6 +64,7 @@ type Graph struct {
 	// Compiled count/filter fast-path plans by query text (see
 	// fastcount.go); a nil plan means the general SQL path handles it.
 	fastCache map[string]*fastPlan
+	walkCache map[string]*walkPlan
 }
 
 type argSlot struct {
@@ -261,6 +262,12 @@ func (g *Graph) Match(ctx context.Context, query string, params map[string]any) 
 	// through to the compiled SQL below.
 	if plan := g.fastPlanFor(query); plan != nil {
 		if rows, ok := g.execFastCount(ctx, plan, params); ok {
+			return rows, nil
+		}
+	}
+	// Likewise "distinct nodes within n hops" (see fastwalk.go).
+	if plan := g.walkPlanFor(query); plan != nil {
+		if rows, ok := g.execWalk(ctx, plan, params); ok {
 			return rows, nil
 		}
 	}

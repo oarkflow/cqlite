@@ -1,10 +1,11 @@
 package vector
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/rand"
-	"sort"
+	"slices"
 	"sync"
 )
 
@@ -29,12 +30,16 @@ type Options struct {
 	Seed int64
 }
 
+// Nodes are numbered densely in insertion order; their vectors sit in one slice
+// and their links are node numbers, so a search does no map lookups.
 type node struct {
 	id        int64
-	vec       []float32 // normalized when metric is cosine
-	neighbors [][]int64 // per layer
+	neighbors [][]int32 // per layer
 	deleted   bool
 }
+
+// DefaultEf is the search width used when none is given.
+const DefaultEf = 128
 
 // HNSW is a concurrency-safe approximate nearest-neighbor index
 // (Malkov & Yashunin, 2016). Insert and Delete take a write lock; Search
@@ -55,11 +60,19 @@ type HNSW struct {
 	levelMult float64
 	rng       *rand.Rand
 
-	nodes    map[int64]*node
+	seed     int64
+	nodes    []node
+	vecs     []float32 // dim values per node, normalized when metric is cosine
+	byID     map[int64]int32
 	live     int
-	entryID  int64
+	entry    int32
 	maxLevel int
-	hasEntry bool
+	visits   sync.Pool // *visitSet
+}
+
+func (h *HNSW) vec(n int32) []float32 {
+	i := int(n) * h.dim
+	return h.vecs[i : i+h.dim : i+h.dim]
 }
 
 // NewHNSW creates an index for vectors of the given dimension.
@@ -96,7 +109,8 @@ func NewHNSW(dim int, opts Options) (*HNSW, error) {
 		efConstr:  ef,
 		levelMult: 1 / math.Log(float64(m)),
 		rng:       rand.New(rand.NewSource(seed)),
-		nodes:     make(map[int64]*node),
+		seed:      seed,
+		byID:      make(map[int64]int32),
 	}, nil
 }
 
@@ -153,22 +167,6 @@ func (h *HNSW) dist(a, b []float32) float32 {
 	}
 }
 
-func dot32(a, b []float32) float32 {
-	var s0, s1, s2, s3 float32
-	i := 0
-	for ; i+4 <= len(a); i += 4 {
-		s0 += a[i] * b[i]
-		s1 += a[i+1] * b[i+1]
-		s2 += a[i+2] * b[i+2]
-		s3 += a[i+3] * b[i+3]
-	}
-	s := (s0 + s1) + (s2 + s3)
-	for ; i < len(a); i++ {
-		s += a[i] * b[i]
-	}
-	return s
-}
-
 func (h *HNSW) randomLevel() int {
 	// -ln(U) * mL, U in (0,1]
 	u := 1 - h.rng.Float64()
@@ -188,70 +186,61 @@ func (h *HNSW) Insert(id int64, vec []float32) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if existing, ok := h.nodes[id]; ok {
-		existing.vec = prepared
-		if existing.deleted {
-			existing.deleted = false
+	if n, ok := h.byID[id]; ok {
+		copy(h.vec(n), prepared)
+		if h.nodes[n].deleted {
+			h.nodes[n].deleted = false
 			h.live++
 		}
 		return nil
 	}
 
 	level := h.randomLevel()
-	nd := &node{id: id, vec: prepared, neighbors: make([][]int64, level+1)}
-	h.nodes[id] = nd
+	n := int32(len(h.nodes))
+	h.nodes = append(h.nodes, node{id: id, neighbors: make([][]int32, level+1)})
+	h.vecs = append(h.vecs, prepared...)
+	h.byID[id] = n
 	h.live++
 
-	if !h.hasEntry {
-		h.entryID, h.maxLevel, h.hasEntry = id, level, true
+	if n == 0 {
+		h.entry, h.maxLevel = n, level
 		return nil
 	}
 
 	// Greedy descent from the top layer to level+1.
-	cur := h.entryID
-	curDist := h.dist(prepared, h.nodes[cur].vec)
+	cur := candidate{n: h.entry, dist: h.dist(prepared, h.vec(h.entry))}
 	for lvl := h.maxLevel; lvl > level; lvl-- {
-		cur, curDist = h.greedyClosest(prepared, cur, curDist, lvl)
+		cur = h.greedyClosest(prepared, cur, lvl)
 	}
 
 	// Connect on every layer the new node participates in.
 	for lvl := min(level, h.maxLevel); lvl >= 0; lvl-- {
-		candidates := h.searchLayer(prepared, []candidate{{id: cur, dist: curDist}}, h.efConstr, lvl)
+		candidates := h.searchLayer(prepared, cur, h.efConstr, lvl)
 		maxConn := h.m
 		if lvl == 0 {
 			maxConn = h.mMax0
 		}
-		selected := h.selectNeighbors(prepared, candidates, maxConn, id)
-		nd.neighbors[lvl] = selected
-		for _, nbID := range selected {
-			nb := h.nodes[nbID]
-			nb.neighbors[lvl] = append(nb.neighbors[lvl], id)
-			if len(nb.neighbors[lvl]) > maxConn {
-				// Prune the neighbor's list to its closest maxConn.
-				// (Full heuristic here is the build-time hot spot and
-				// buys little recall over closest-M for pruning.)
-				cands := make([]candidate, 0, len(nb.neighbors[lvl]))
-				for _, other := range nb.neighbors[lvl] {
-					if other == nbID {
-						continue
-					}
-					cands = append(cands, candidate{id: other, dist: h.dist(nb.vec, h.nodes[other].vec)})
+		cur = candidates[0]
+		selected := h.selectNeighbors(candidates, h.m)
+		h.nodes[n].neighbors[lvl] = selected
+		for _, nb := range selected {
+			links := append(h.nodes[nb].neighbors[lvl], n)
+			if len(links) > maxConn {
+				// Prune with the same diversity rule: keeping only the
+				// closest would cut the links that join clusters.
+				cands := make([]candidate, len(links))
+				for i, other := range links {
+					cands[i] = candidate{n: other, dist: h.dist(h.vec(nb), h.vec(other))}
 				}
-				sort.Slice(cands, func(i, j int) bool { return cands[i].dist < cands[j].dist })
-				pruned := nb.neighbors[lvl][:0]
-				for _, c := range cands[:maxConn] {
-					pruned = append(pruned, c.id)
-				}
-				nb.neighbors[lvl] = pruned
+				slices.SortFunc(cands, nearer)
+				links = append(links[:0], h.selectNeighbors(cands, maxConn)...)
 			}
-		}
-		if len(candidates) > 0 {
-			cur, curDist = candidates[0].id, candidates[0].dist
+			h.nodes[nb].neighbors[lvl] = links
 		}
 	}
 
 	if level > h.maxLevel {
-		h.entryID, h.maxLevel = id, level
+		h.entry, h.maxLevel = n, level
 	}
 	return nil
 }
@@ -260,18 +249,18 @@ func (h *HNSW) Insert(id int64, vec []float32) error {
 func (h *HNSW) Delete(id int64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	nd, ok := h.nodes[id]
-	if !ok || nd.deleted {
+	n, ok := h.byID[id]
+	if !ok || h.nodes[n].deleted {
 		return false
 	}
-	nd.deleted = true
+	h.nodes[n].deleted = true
 	h.live--
 	return true
 }
 
 // Search returns up to k nearest live neighbors of query, nearest first.
 // ef is the search candidate-list size; values below k are raised to k and
-// ef <= 0 uses a default of max(k, 64). Larger ef improves recall.
+// ef <= 0 uses a default of max(k, DefaultEf). Larger ef improves recall.
 func (h *HNSW) Search(query []float32, k, ef int) ([]Result, error) {
 	if k <= 0 {
 		return nil, nil
@@ -281,7 +270,7 @@ func (h *HNSW) Search(query []float32, k, ef int) ([]Result, error) {
 		return nil, err
 	}
 	if ef <= 0 {
-		ef = max(k, 64)
+		ef = DefaultEf
 	}
 	if ef < k {
 		ef = k
@@ -289,23 +278,22 @@ func (h *HNSW) Search(query []float32, k, ef int) ([]Result, error) {
 
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if !h.hasEntry || h.live == 0 {
+	if h.live == 0 {
 		return nil, nil
 	}
 
-	cur := h.entryID
-	curDist := h.dist(prepared, h.nodes[cur].vec)
+	cur := candidate{n: h.entry, dist: h.dist(prepared, h.vec(h.entry))}
 	for lvl := h.maxLevel; lvl >= 1; lvl-- {
-		cur, curDist = h.greedyClosest(prepared, cur, curDist, lvl)
+		cur = h.greedyClosest(prepared, cur, lvl)
 	}
-	candidates := h.searchLayer(prepared, []candidate{{id: cur, dist: curDist}}, ef, 0)
+	candidates := h.searchLayer(prepared, cur, ef, 0)
 
 	out := make([]Result, 0, min(k, len(candidates)))
 	for _, c := range candidates {
-		if h.nodes[c.id].deleted {
+		if h.nodes[c.n].deleted {
 			continue
 		}
-		out = append(out, Result{ID: c.id, Distance: c.dist})
+		out = append(out, Result{ID: h.nodes[c.n].id, Distance: c.dist})
 		if len(out) == k {
 			break
 		}
@@ -314,27 +302,57 @@ func (h *HNSW) Search(query []float32, k, ef int) ([]Result, error) {
 }
 
 // greedyClosest walks layer lvl from cur while a neighbor is strictly closer.
-func (h *HNSW) greedyClosest(query []float32, cur int64, curDist float32, lvl int) (int64, float32) {
+func (h *HNSW) greedyClosest(query []float32, cur candidate, lvl int) candidate {
 	for {
 		improved := false
-		nd := h.nodes[cur]
-		if lvl < len(nd.neighbors) {
-			for _, nbID := range nd.neighbors[lvl] {
-				d := h.dist(query, h.nodes[nbID].vec)
-				if d < curDist {
-					cur, curDist, improved = nbID, d, true
+		if nd := &h.nodes[cur.n]; lvl < len(nd.neighbors) {
+			for _, nb := range nd.neighbors[lvl] {
+				if d := h.dist(query, h.vec(nb)); d < cur.dist {
+					cur, improved = candidate{n: nb, dist: d}, true
 				}
 			}
 		}
 		if !improved {
-			return cur, curDist
+			return cur
 		}
 	}
 }
 
 type candidate struct {
-	id   int64
+	n    int32
 	dist float32
+}
+
+func nearer(a, b candidate) int {
+	if c := cmp.Compare(a.dist, b.dist); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.n, b.n)
+}
+
+// visitSet marks nodes seen by one search; bumping the epoch clears it.
+type visitSet struct {
+	mark  []uint32
+	epoch uint32
+	front []candidate
+}
+
+func (h *HNSW) visitSet() *visitSet {
+	v, _ := h.visits.Get().(*visitSet)
+	if v == nil {
+		v = &visitSet{}
+	}
+	if len(v.mark) < len(h.nodes) {
+		v.mark = make([]uint32, len(h.nodes)+len(h.nodes)/4+16)
+		v.epoch = 0
+	}
+	v.epoch++
+	if v.epoch == 0 {
+		clear(v.mark)
+		v.epoch = 1
+	}
+	v.front = v.front[:0]
+	return v
 }
 
 // Manual binary-heap operations on candidate slices (min-heap for the
@@ -413,98 +431,64 @@ func popMax(h *[]candidate) candidate {
 // searchLayer is the standard HNSW beam search on one layer. It returns up
 // to ef candidates sorted nearest-first. Tombstoned nodes are traversed and
 // may appear in the result; callers filter them for final output.
-func (h *HNSW) searchLayer(query []float32, entry []candidate, ef, lvl int) []candidate {
-	visited := make(map[int64]struct{}, ef*2)
-	var frontier, best []candidate
-	for _, e := range entry {
-		if _, seen := visited[e.id]; seen {
-			continue
-		}
-		visited[e.id] = struct{}{}
-		pushMin(&frontier, e)
-		pushMax(&best, e)
-	}
-	for len(frontier) > 0 {
-		cur := popMin(&frontier)
+func (h *HNSW) searchLayer(query []float32, entry candidate, ef, lvl int) []candidate {
+	v := h.visitSet()
+	defer h.visits.Put(v)
+	v.mark[entry.n] = v.epoch
+	pushMin(&v.front, entry)
+	best := make([]candidate, 1, ef+1)
+	best[0] = entry
+	for len(v.front) > 0 {
+		cur := popMin(&v.front)
 		if len(best) >= ef && cur.dist > best[0].dist {
 			break
 		}
-		nd := h.nodes[cur.id]
+		nd := &h.nodes[cur.n]
 		if lvl >= len(nd.neighbors) {
 			continue
 		}
-		for _, nbID := range nd.neighbors[lvl] {
-			if _, seen := visited[nbID]; seen {
+		for _, nb := range nd.neighbors[lvl] {
+			if v.mark[nb] == v.epoch {
 				continue
 			}
-			visited[nbID] = struct{}{}
-			d := h.dist(query, h.nodes[nbID].vec)
+			v.mark[nb] = v.epoch
+			d := h.dist(query, h.vec(nb))
 			if len(best) < ef || d < best[0].dist {
-				pushMin(&frontier, candidate{id: nbID, dist: d})
-				pushMax(&best, candidate{id: nbID, dist: d})
+				pushMin(&v.front, candidate{n: nb, dist: d})
+				pushMax(&best, candidate{n: nb, dist: d})
 				if len(best) > ef {
 					popMax(&best)
 				}
 			}
 		}
 	}
-	out := best
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].dist != out[j].dist {
-			return out[i].dist < out[j].dist
-		}
-		return out[i].id < out[j].id
-	})
-	return out
+	slices.SortFunc(best, nearer)
+	return best
 }
 
-// selectNeighbors applies the HNSW neighbor-selection heuristic
-// (Algorithm 4): a candidate is kept only if it is closer to the query
-// than to every already-selected neighbor, which preserves graph diversity
-// and recall versus plain closest-M. Remaining slots are backfilled with
-// the closest leftover candidates.
-func (h *HNSW) selectNeighbors(query []float32, candidates []candidate, maxConn int, selfID int64) []int64 {
-	sorted := make([]candidate, 0, len(candidates))
+// selectNeighbors applies the HNSW neighbor-selection heuristic (Algorithm 4)
+// to candidates sorted nearest-first: one is kept only if it is closer to the
+// base node than to every neighbor already kept, which preserves the links
+// between clusters. Remaining slots take the closest leftovers.
+func (h *HNSW) selectNeighbors(candidates []candidate, maxConn int) []int32 {
+	selected := make([]int32, 0, maxConn+1)
+	var leftover []int32
 	for _, c := range candidates {
-		if c.id != selfID {
-			sorted = append(sorted, c)
-		}
-	}
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].dist != sorted[j].dist {
-			return sorted[i].dist < sorted[j].dist
-		}
-		return sorted[i].id < sorted[j].id
-	})
-	// Only the nearest few multiples of maxConn can plausibly be selected;
-	// capping keeps the O(candidates x selected) heuristic cheap.
-	if cap := max(maxConn*4, 64); len(sorted) > cap {
-		sorted = sorted[:cap]
-	}
-	selected := make([]int64, 0, maxConn)
-	var leftover []candidate
-	for _, c := range sorted {
 		if len(selected) >= maxConn {
 			break
 		}
 		keep := true
-		for _, selID := range selected {
-			if h.dist(h.nodes[c.id].vec, h.nodes[selID].vec) < c.dist {
+		for _, sel := range selected {
+			if h.dist(h.vec(c.n), h.vec(sel)) < c.dist {
 				keep = false
 				break
 			}
 		}
 		if keep {
-			selected = append(selected, c.id)
+			selected = append(selected, c.n)
 		} else {
-			leftover = append(leftover, c)
+			leftover = append(leftover, c.n)
 		}
 	}
-	for _, c := range leftover {
-		if len(selected) >= maxConn {
-			break
-		}
-		selected = append(selected, c.id)
-	}
-	return selected
+	return append(selected, leftover[:min(len(leftover), maxConn-len(selected))]...)
 }

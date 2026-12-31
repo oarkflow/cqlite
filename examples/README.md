@@ -31,6 +31,10 @@ time (set `CQLITE_EXAMPLES_NETWORK=1` to include it in the test).
 | query JSON documents and search blobs in SQL | `json_documents` |
 | know what is safe under concurrency | `concurrency`, `inventory` |
 | react to changes (events, queues, feeds) | `events`, `cdc`, `job_queue`, `live` |
+| sign users in with a second factor and apply one allow/deny policy to files, keys and records, with a verifiable audit log | `saas_identity` |
+| sessions, leaderboards, rate limits and locks on the embedded key-value store | `session_and_leaderboard` |
+| run a large database in a small container (memory limit, persisted indexes) | `bounded_memory` |
+| run an S3-style object store with metadata SQL, clustering, HA, an edge cache, WebDAV/FTP and platform services | `storage`, `storage_metadata`, `storage_cluster`, `storage_ha`, `storage_edge`, `storage_filesystem`, `storage_s3`, `storage_platform` |
 | keep rules in the database | `ledger`, `rls`, `sql_features` |
 | load data safely and repeatedly | `upsert_import` |
 | work with time (history, metrics, retention) | `temporal`, `metrics_retention`, `views_jobs` |
@@ -273,6 +277,48 @@ go test ./examples -run 'TestExamplesRun/sambandha_|TestExamplesAreDocumented' -
   accidental `DELETE`, dump and load, vacuum and integrity check.
 - **modern** (`go run ./examples/modern`): a one-screen tour: encryption and
   compression, change feed, audit log, vectors, geo and backup.
+
+### Identity and key-value
+
+- **saas_identity** (`go run ./examples/saas_identity`): one account signs in
+  with a password and a one-time code; the same allow/deny policy governs its
+  files, sessions and records; refusals and logins are verified in the audit
+  chain.
+- **session_and_leaderboard** (`go run ./examples/session_and_leaderboard`):
+  expiring sessions, a live leaderboard, a request limit and a fenced lock on
+  the embedded key-value store.
+
+- **bounded_memory** (`go run ./examples/bounded_memory`): a 120,000-ticket
+  support archive opened with and without `Options.MemoryLimit`. Identical
+  answers, a smaller heap, indexes persisted by the first query and attached on
+  the next open, a damaged index file ignored and repaired,
+  `CQLITE_DISABLE_INDEX_SIDECAR=1`, and the GC target restored by `Close`. For
+  numbers at millions of rows see `docs/P9_DESIGN.md` and `benchmark/openscale`.
+
+### Storage platform
+
+- **storage** (`go run ./examples/storage`): Storage platform end to end: dedup and compression, SQL over metadata, ranges, multipart, versioning, key-value and queue.
+- **storage_cluster** (`go run ./examples/storage_cluster`): Erasure-coded chunk cluster (6 nodes, 4+2): reads survive two dead nodes, repair restores redundancy, and an object store runs on it.
+- **storage_edge** (`go run ./examples/storage_edge`): Edge cache in front of an S3 bucket: MISS then HIT, ranges, ETag revalidation, and stale-until-max-age by design.
+- **storage_filesystem** (`go run ./examples/storage_filesystem`): One bucket as a filesystem: WebDAV, signed share links and FTP over the same data.
+- **storage_ha** (`go run ./examples/storage_ha`): Metadata high availability: a leader ships a sequenced change log to a read-only follower, which is then promoted.
+- **storage_metadata** (`go run ./examples/storage_metadata`): The metadata service: SQL over objects, tags, versioning and delete markers, lifecycle expiry, GC, scrub and events.
+- **storage_s3** (`go run ./examples/storage_s3`): S3-compatible API over raw HTTP with SigV4: buckets, objects, ranges, multipart, presigned URLs and refused unsigned requests.
+- **storage_platform** (`go run ./examples/storage_platform`): Platform services: key-value with TTL, queue, cache, encrypted secrets and website hosting, over Go and HTTP.
+
+### Governance and custody
+
+- **records_retention** (`go run ./examples/records_retention`): contracts
+  locked for seven years and on legal hold; a clean-up schedule that respects
+  holds.
+- **patient_privacy** (`go run ./examples/patient_privacy`): classification,
+  role and residency rules, consent, and erasure by destroying a subject's key.
+- **evidence_custody** (`go run ./examples/evidence_custody`): a sealed item,
+  a signed export, a custody ledger and a split master key.
+
+- **case_file_search** (`go run ./examples/case_file_search`): a folder of
+  documents imported into a searchable graph of passages and the people,
+  organizations and references they mention.
 
 ### Migration
 

@@ -1657,6 +1657,9 @@ func simpleSelectCandidatePositions(s *persistedState, plan simpleSelectPlan, da
 	if data.runtimeDeferred() {
 		return nil
 	}
+	if p := simplePlanCompositePositions(s, plan, data, args); p != nil {
+		return p
+	}
 	for _, cond := range plan.conds {
 		if cond.op != "=" {
 			continue
@@ -1679,6 +1682,14 @@ func simpleSelectCandidatePositions(s *persistedState, plan simpleSelectPlan, da
 func simpleSelectEachCandidatePosition(s *persistedState, plan simpleSelectPlan, data *tableData, args []any, fn func(int) bool) bool {
 	if data.runtimeDeferred() {
 		return false
+	}
+	if p := simplePlanCompositePositions(s, plan, data, args); p != nil {
+		for _, pos := range p {
+			if !fn(pos) {
+				break
+			}
+		}
+		return true
 	}
 	for _, cond := range plan.conds {
 		if cond.op != "=" {
@@ -3698,7 +3709,7 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		return Result{}, err
 	}
 	if vt, ok := hasVirtualTables(s, name); ok {
-		return execVTabUpdate(s, st, vt)
+		return execVTabUpdate(s, st, vt, args)
 	}
 	insteadOf := insteadOfTrigger(s, name, "update")
 	t, data, err := tableForWrite(s, name)
@@ -4012,7 +4023,7 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 		return Result{}, err
 	}
 	if vt, ok := hasVirtualTables(s, name); ok {
-		return execVTabDelete(s, st, vt)
+		return execVTabDelete(s, st, vt, args)
 	}
 	insteadOf := insteadOfTrigger(s, name, "delete")
 	if insteadOf {
@@ -5877,13 +5888,28 @@ func candidatePositions(s *persistedState, table string, data *tableData, where 
 	if data.runtimeDeferred() {
 		return nil
 	}
+	// Two or more bound columns of one index beat any single-column probe; a
+	// lone leading column is the fallback when nothing else narrows the scan.
+	if p := compositeCandidatePositions(s, table, data, where, args, 2); p != nil {
+		return p
+	}
+	if p := singleColumnCandidatePositions(s, table, data, where, args); p != nil {
+		return p
+	}
+	return compositeCandidatePositions(s, table, data, where, args, 1)
+}
+
+func singleColumnCandidatePositions(s *persistedState, table string, data *tableData, where ast.Expr, args []any) []int {
+	if data.runtimeDeferred() {
+		return nil
+	}
 	// For `a AND b AND c` any one equality conjunct narrows the candidates; the
 	// caller still evaluates the whole WHERE on them.
 	if be, ok := where.(*ast.BinaryExpr); ok && be.Op == lexer.AND {
-		if p := candidatePositions(s, table, data, be.Left, args); p != nil {
+		if p := singleColumnCandidatePositions(s, table, data, be.Left, args); p != nil {
 			return p
 		}
-		return candidatePositions(s, table, data, be.Right, args)
+		return singleColumnCandidatePositions(s, table, data, be.Right, args)
 	}
 	col, val, ok, err := indexedEqualityPredicate(where, args)
 	if err != nil {

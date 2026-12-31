@@ -1,10 +1,14 @@
-// Example: erasure-coded chunk cluster — 6 in-process nodes, k=4 data +
-// m=2 parity shards. Put a blob, kill 2 nodes, still read it, lose their
-// shard files, restart them, repair, check health, delete. Then the same
-// nodes back an objectstore: put a 2MiB object (chunks erasure-coded across
-// the nodes, no local chunk files), kill 2 nodes, read it back, repair.
+// Command storage_cluster shows an erasure-coded chunk cluster: six in-process
+// nodes, k=4 data plus m=2 parity shards. A blob is stored, two nodes are
+// killed and it still reads, their shard files are lost, the nodes restart and
+// repair restores them, health is checked, and the blob is deleted. Then the
+// same nodes back an object store: a 2 MiB object is erasure-coded across the
+// nodes with no local chunk files, read back with two nodes down, and repaired.
 //
-//	go run ./examples/storage_cluster
+// Expect: byte-identical reads with two nodes down, "RepairChunks rewrote 6
+// shards", full redundancy restored, and "OK" at the end.
+//
+// Run: go run ./examples/storage_cluster
 package main
 
 import (

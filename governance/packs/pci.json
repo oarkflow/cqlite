@@ -1,0 +1,4 @@
+[
+  {"name": "pci-cardholder-roles", "min_level": "restricted", "tags": ["pii:card"], "actions": ["*"], "require_roles": ["payments"]},
+  {"name": "pci-no-public-read", "min_level": "restricted", "tags": ["pii:card"], "actions": ["s3:PutBucketPolicy", "s3:PutObjectAcl"], "deny": true}
+]

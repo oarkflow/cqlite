@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/oarkflow/cqlite/internal/geo"
@@ -40,14 +42,30 @@ func extSetFor(d *DB) *extIndexSet {
 	return v.(*extIndexSet)
 }
 
+// VectorOptions tunes a vector index. Zero values are defaults.
+type VectorOptions struct {
+	Metric         string // cosine (default), l2 or inner_product
+	M              int    // links per node; default 16
+	EfConstruction int    // build width; default 200
+}
+
 // BuildVectorIndex builds an in-memory HNSW index over a TEXT column that
-// stores vectors as JSON arrays ("[0.1,0.2,...]"). The index is rebuilt
-// from current rows; call again after bulk changes. For ad-hoc queries
+// stores vectors as JSON arrays ("[0.1,0.2,...]"). It reflects the rows at the
+// time of the build: keep it current with UpsertVector and DeleteVector, or
+// build again. SaveVectorIndex keeps it across restarts. For ad-hoc queries
 // without an index use vector_distance_cosine() in SQL.
 func (d *DB) BuildVectorIndex(ctx context.Context, name, table, column, metric string) error {
-	m, err := vector.ParseMetric(metric)
-	if err != nil {
-		return err
+	return d.BuildVectorIndexWith(ctx, name, table, column, VectorOptions{Metric: metric})
+}
+
+// BuildVectorIndexWith is BuildVectorIndex with tuning options.
+func (d *DB) BuildVectorIndexWith(ctx context.Context, name, table, column string, opts VectorOptions) error {
+	var m vector.Metric
+	if opts.Metric != "" {
+		var err error
+		if m, err = vector.ParseMetric(opts.Metric); err != nil {
+			return err
+		}
 	}
 	rows, err := d.Query(ctx, fmt.Sprintf("SELECT rowid, %s FROM %s", quoteIdent(column), quoteIdent(table)))
 	if err != nil {
@@ -68,7 +86,7 @@ func (d *DB) BuildVectorIndex(ctx context.Context, name, table, column, metric s
 			return fmt.Errorf("row %d: %w", rowid, err)
 		}
 		if idx == nil {
-			idx, err = vector.NewHNSW(len(v), vector.Options{Metric: m})
+			idx, err = vector.NewHNSW(len(v), vector.Options{Metric: m, M: opts.M, EfConstruction: opts.EfConstruction})
 			if err != nil {
 				return err
 			}
@@ -80,23 +98,40 @@ func (d *DB) BuildVectorIndex(ctx context.Context, name, table, column, metric s
 	if idx == nil {
 		return errors.New("BuildVectorIndex: no vectors found")
 	}
+	d.setVectorIndex(name, idx)
+	return nil
+}
+
+func (d *DB) setVectorIndex(name string, idx *vector.HNSW) {
 	set := extSetFor(d)
 	set.mu.Lock()
 	set.vectors[name] = idx
 	set.mu.Unlock()
-	return nil
+}
+
+func (d *DB) vectorIndex(name string) (*vector.HNSW, error) {
+	set := extSetFor(d)
+	set.mu.RLock()
+	defer set.mu.RUnlock()
+	if idx := set.vectors[name]; idx != nil {
+		return idx, nil
+	}
+	return nil, fmt.Errorf("vector index %q not built", name)
 }
 
 // SearchVector returns the k nearest rowids from a built vector index.
 func (d *DB) SearchVector(name string, query []float32, k int) ([]VectorHit, error) {
-	set := extSetFor(d)
-	set.mu.RLock()
-	idx := set.vectors[name]
-	set.mu.RUnlock()
-	if idx == nil {
-		return nil, fmt.Errorf("vector index %q not built", name)
+	return d.SearchVectorEf(name, query, k, 0)
+}
+
+// SearchVectorEf is SearchVector with the search width: a larger ef finds more
+// of the true neighbours and takes longer. Zero selects the default, 128.
+func (d *DB) SearchVectorEf(name string, query []float32, k, ef int) ([]VectorHit, error) {
+	idx, err := d.vectorIndex(name)
+	if err != nil {
+		return nil, err
 	}
-	results, err := idx.Search(query, k, 0)
+	results, err := idx.Search(query, k, ef)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +140,70 @@ func (d *DB) SearchVector(name string, query []float32, k int) ([]VectorHit, err
 		hits[i] = VectorHit{RowID: r.ID, Distance: r.Distance}
 	}
 	return hits, nil
+}
+
+// UpsertVector adds or replaces one row's vector in a built index.
+func (d *DB) UpsertVector(name string, rowID int64, vec []float32) error {
+	idx, err := d.vectorIndex(name)
+	if err != nil {
+		return err
+	}
+	return idx.Insert(rowID, vec)
+}
+
+// DeleteVector removes a row from a built index.
+func (d *DB) DeleteVector(name string, rowID int64) error {
+	idx, err := d.vectorIndex(name)
+	if err != nil {
+		return err
+	}
+	idx.Delete(rowID)
+	return nil
+}
+
+// SaveVectorIndex writes a built index to a file, replacing it atomically.
+// The file holds the vectors in the clear, even for an encrypted database.
+func (d *DB) SaveVectorIndex(name, path string) (err error) {
+	idx, err := d.vectorIndex(name)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".vector-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
+	if err = idx.Save(f); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// LoadVectorIndex reads an index saved by SaveVectorIndex, without reading the
+// table or rebuilding the graph.
+func (d *DB) LoadVectorIndex(name, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	idx, err := vector.Load(f)
+	if err != nil {
+		return err
+	}
+	d.setVectorIndex(name, idx)
+	return nil
 }
 
 // BuildGeoIndex builds an in-memory R-tree over latitude/longitude columns.

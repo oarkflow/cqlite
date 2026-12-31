@@ -353,8 +353,11 @@ Architecture and honest v1 limits: `SAMBANDHA.md`, `sambandha/README.md`.
 ## Honest limits
 
 - Storage is directory-of-page-files (or a `.cq` archive of the same), not
-  yet a single random-access B+tree file; runtime indexes are rebuilt in
-  memory on open. Large databases therefore use more RAM than SQLite.
+  yet a single random-access B+tree file. By default everything is held in
+  memory, so large databases use more RAM than SQLite. Set
+  `Options.MemoryLimit` to spill row chunks and index leaves to disk: at 2M
+  rows peak RSS fell from about 1.2 GiB to about 200 MiB with a 64 MiB limit
+  (the bound is soft; open takes longer; see `docs/P9_DESIGN.md`).
 - Transactions are snapshot-clone based with schema-conflict detection,
   not full MVCC version chains; writers serialize on a lock.
 - `QueryEach` streams to your callback but results are materialized

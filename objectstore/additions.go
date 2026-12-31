@@ -161,6 +161,9 @@ func (s *Store) loadConfigQuotas(ctx context.Context) error {
 // persistence layer for higher-level configuration (S3 CORS/policy/tags/
 // website config, users, metering). Values are copied in and out.
 func (s *Store) SetConfig(ctx context.Context, ns, key string, val []byte) error {
+	if reservedNamespace(ns) {
+		return fmt.Errorf("objectstore: namespace %q is reserved", ns)
+	}
 	if err := s.checkWritable(); err != nil {
 		return err
 	}
@@ -190,6 +193,9 @@ func (s *Store) GetConfig(ctx context.Context, ns, key string) ([]byte, error) {
 
 // DeleteConfig removes a config value. Deleting an absent key is a no-op.
 func (s *Store) DeleteConfig(ctx context.Context, ns, key string) error {
+	if reservedNamespace(ns) {
+		return fmt.Errorf("objectstore: namespace %q is reserved", ns)
+	}
 	if err := s.checkWritable(); err != nil {
 		return err
 	}

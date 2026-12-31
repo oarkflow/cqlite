@@ -96,6 +96,9 @@ func crc32IEEE(data []byte) uint32 {
 	return ^crc
 }
 
+// ErrInvalidRecordType is returned for a record type above 0x3F.
+var ErrInvalidRecordType = errors.New("wal: record type exceeds 6 bits")
+
 func (l *Log) Append(rec Record, sync bool) error {
 	_, err := l.AppendSized(rec, sync)
 	return err
@@ -104,6 +107,11 @@ func (l *Log) Append(rec Record, sync bool) error {
 // AppendSized appends a record and returns its encoded on-disk size, which
 // differs from len(rec.Data) when compression/encryption transforms apply.
 func (l *Log) AppendSized(rec Record, sync bool) (int64, error) {
+	if byte(rec.Type)&^typeMask != 0 {
+		// The top two header bits carry the compress/encrypt flags; a larger
+		// type would be silently stored as a different record type.
+		return 0, ErrInvalidRecordType
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	payload, flags, err := l.opts.seal(rec.Data)

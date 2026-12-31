@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -572,52 +572,69 @@ func (f *fts5Instance) QueryUnranked(q string, cols []int) ([]int64, []float64, 
 }
 
 func (f *fts5Instance) query(q string, cols []int, ranked bool) ([]int64, []float64, error) {
-	node, err := parseFTSQuery(q, f.vt.Columns)
+	res, err := f.search(q, ranked)
 	if err != nil {
 		return nil, nil, err
 	}
-	if node == nil {
-		ids := f.RowIDs()
-		scores := make([]float64, len(ids))
-		return ids, scores, nil
+	// The cached slices are shared: callers get their own.
+	scores := slices.Clone(res.scores)
+	if scores == nil {
+		scores = make([]float64, len(res.ids))
 	}
-	postings := f.loadPostings(node)
+	return slices.Clone(res.ids), scores, nil
+}
+
+// search evaluates a MATCH expression. The result is shared and read-only.
+func (f *fts5Instance) search(q string, ranked bool) (ftsResult, error) {
+	cache := f.cache()
+	key := ftsResultKey{q, ranked}
+	if cache != nil {
+		cache.mu.Lock()
+		res, ok := cache.results[key]
+		cache.mu.Unlock()
+		if ok {
+			return res, nil
+		}
+	}
+	node, err := parseFTSQuery(q, f.vt.Columns)
+	if err != nil {
+		return ftsResult{}, err
+	}
+	if node == nil {
+		return ftsResult{ids: f.RowIDs()}, nil
+	}
+	postings := f.loadPostings(node, cache)
 	var all []int64
-	if ranked || ftsNodeHasNot(node) {
+	if ftsNodeHasNot(node) || ranked && cache == nil {
 		all = f.RowIDs()
 	}
 	eval := ftsEval{f: f, postings: postings, all: all}
 	matches := eval.eval(node)
-	if !ranked {
-		ids := make([]int64, 0, len(matches))
+
+	var res ftsResult
+	if ranked {
+		nDocs := len(all)
+		if cache != nil {
+			lengths, _ := f.docStats(cache)
+			nDocs = len(lengths)
+		}
+		res.ids, res.scores = f.rank(node, matches, postings, nDocs, cache)
+	} else {
+		res.ids = make([]int64, 0, len(matches))
 		for id := range matches {
-			ids = append(ids, id)
+			res.ids = append(res.ids, id)
 		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		return ids, make([]float64, len(ids)), nil
+		slices.Sort(res.ids)
 	}
-	type scored struct {
-		id    int64
-		score float64
-	}
-	out := make([]scored, 0, len(matches))
-	for id := range matches {
-		out = append(out, scored{id: id, score: f.bm25For(node, id, postings, all)})
-	}
-	sort.Slice(out, func(a, b int) bool {
-		if out[a].score == out[b].score {
-			return out[a].id < out[b].id
+	if cache != nil {
+		cache.mu.Lock()
+		if len(cache.results) >= ftsCacheLimit {
+			clear(cache.results)
 		}
-		return out[a].score < out[b].score // bm25 is negative; lower is better
-	})
-	ids := make([]int64, len(out))
-	scores := make([]float64, len(out))
-	for i, s := range out {
-		ids[i] = s.id
-		scores[i] = s.score
+		cache.results[key] = res
+		cache.mu.Unlock()
 	}
-	_ = cols
-	return ids, scores, nil
+	return res, nil
 }
 
 func ftsNodeHasNot(node ftsNode) bool {
@@ -666,7 +683,7 @@ func shadowValue(row *rowVersion, tbl *catalog.Table, pos int, name string) any 
 	return row.value(tbl, name)
 }
 
-func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
+func (f *fts5Instance) loadPostings(node ftsNode, cache *ftsCache) ftsPostings {
 	out := ftsPostings{}
 	data := f.s.Tables[catalog.Normalize(f.termsTable())]
 	if data == nil {
@@ -698,42 +715,66 @@ func (f *fts5Instance) loadPostings(node ftsNode) ftsPostings {
 		}
 		terms = expanded
 	}
-	seenRows := make(map[int]struct{}) // a size hint cost 36 KB on every one-row MATCH
 	cpos := shadowColPos(tbl, "term", "col", "docid", "poss")
 	for _, term := range terms {
-		termValue := f.tok.QueryToken(term.term)
-		var positions []int
-		if term.prefix {
-			start := []byte(runtimeValueKey(termValue))
-			end := append(append([]byte(nil), start...), 0xff)
-			positions = data.rangeIndexPositions(termIndex.Name, start, end)
-		} else {
-			positions = data.lookupIndexPositions(termIndex.Name, runtimeIndexLookupKey(*termIndex, termValue))
+		key := ftsTermKey{f.tok.QueryToken(term.term), term.prefix}
+		var one ftsPostings
+		if cache != nil {
+			cache.mu.Lock()
+			one = cache.postings[key]
+			cache.mu.Unlock()
 		}
-		for _, pos := range positions {
-			if pos < 0 || pos >= data.Rows.Len() {
-				continue
+		if one == nil {
+			one = f.termPostings(data, tbl, termIndex, cpos, key)
+			if cache != nil {
+				cache.mu.Lock()
+				if len(cache.postings) >= ftsCacheLimit {
+					clear(cache.postings)
+				}
+				cache.postings[key] = one
+				cache.mu.Unlock()
 			}
-			if _, seen := seenRows[pos]; seen {
-				continue
-			}
-			seenRows[pos] = struct{}{}
-			row := data.Rows.Ref(pos)
-			if row.Deleted != 0 {
-				continue
-			}
-			indexedTerm, _ := shadowValue(row, tbl, cpos[0], "term").(string)
-			col, _ := asInt(shadowValue(row, tbl, cpos[1], "col"))
-			docid, _ := asInt(shadowValue(row, tbl, cpos[2], "docid"))
-			poss, _ := shadowValue(row, tbl, cpos[3], "poss").(string)
-			key := ftsPostingKey{term: indexedTerm, col: int(col)}
-			docs := out[key]
-			if docs == nil {
-				docs = map[int64][]int{}
-				out[key] = docs
-			}
-			docs[docid] = decodePositionsInto(docs[docid], poss)
 		}
+		// The inner maps are shared with the cache; evaluation only reads
+		// them. A term and a prefix covering it load the same lists.
+		for k, docs := range one {
+			out[k] = docs
+		}
+	}
+	return out
+}
+
+// termPostings decodes the postings of one term, or of every term with it as a
+// prefix.
+func (f *fts5Instance) termPostings(data *tableData, tbl *catalog.Table, termIndex *catalog.Index, cpos []int, want ftsTermKey) ftsPostings {
+	out := ftsPostings{}
+	var positions []int
+	if want.prefix {
+		start := []byte(runtimeValueKey(want.term))
+		end := append(append([]byte(nil), start...), 0xff)
+		positions = data.rangeIndexPositions(termIndex.Name, start, end)
+	} else {
+		positions = data.lookupIndexPositions(termIndex.Name, runtimeIndexLookupKey(*termIndex, want.term))
+	}
+	for _, pos := range positions {
+		if pos < 0 || pos >= data.Rows.Len() {
+			continue
+		}
+		row := data.Rows.Ref(pos)
+		if row.Deleted != 0 {
+			continue
+		}
+		indexedTerm, _ := shadowValue(row, tbl, cpos[0], "term").(string)
+		col, _ := asInt(shadowValue(row, tbl, cpos[1], "col"))
+		docid, _ := asInt(shadowValue(row, tbl, cpos[2], "docid"))
+		poss, _ := shadowValue(row, tbl, cpos[3], "poss").(string)
+		key := ftsPostingKey{term: indexedTerm, col: int(col)}
+		docs := out[key]
+		if docs == nil {
+			docs = map[int64][]int{}
+			out[key] = docs
+		}
+		docs[docid] = decodePositionsInto(docs[docid], poss)
 	}
 	return out
 }
@@ -1124,113 +1165,6 @@ func (e ftsEval) matchNear(n ftsNear) map[int64]struct{} {
 		out[id] = struct{}{}
 	}
 	return out
-}
-
-// bm25For scores one document for the terms a query actually references.
-func (f *fts5Instance) bm25For(node ftsNode, docid int64, postings ftsPostings, all []int64) float64 {
-	terms := collectFTSTerms(node)
-	if len(terms) == 0 {
-		return 0
-	}
-	nDocs := float64(len(all))
-	if nDocs == 0 {
-		return 0
-	}
-	avgLen := f.averageDocLength()
-	const k1 = 1.2
-	const b = 0.75
-	score := 0.0
-	for _, t := range terms {
-		term := f.tok.QueryToken(t.term)
-		// Count across all columns when the term is unrestricted.
-		n := 0
-		freq := 0
-		docLen := 0
-		for key, m := range postings {
-			if key.term != term {
-				continue
-			}
-			if len(m) > 0 {
-				n += len(m)
-			}
-			if poss, ok := m[docid]; ok {
-				freq += len(poss)
-			}
-		}
-		if freq == 0 {
-			continue
-		}
-		docLen = f.docLength(docid)
-		if docLen == 0 {
-			docLen = 1
-		}
-		idf := math.Log(1 + (nDocs-float64(n)+0.5)/(float64(n)+0.5))
-		score += idf * (float64(freq) * (k1 + 1)) / (float64(freq) + k1*(1-b+b*float64(docLen)/avgLen))
-	}
-	return -score
-}
-
-// averageDocLength is the mean token count per document across all columns.
-func (f *fts5Instance) averageDocLength() float64 {
-	data := f.s.Tables[catalog.Normalize(f.docsizeTable())]
-	if data == nil || data.Rows.Len() == 0 {
-		return 1
-	}
-	tbl := f.shadowSchema(f.docsizeTable())
-	lpos := make([]int, len(f.vt.Columns))
-	for j := range f.vt.Columns {
-		lpos[j] = -1
-		if tbl != nil {
-			if _, idx, ok := tbl.Column("l" + strconv.Itoa(j)); ok {
-				lpos[j] = idx
-			}
-		}
-	}
-	total := 0.0
-	n := 0
-	for i := range data.Rows.Len() {
-		row := data.Rows.Ref(i)
-		if row.Deleted != 0 {
-			continue
-		}
-		for j := range f.vt.Columns {
-			v, _ := asInt(shadowValue(row, tbl, lpos[j], "l"+strconv.Itoa(j)))
-			total += float64(v)
-		}
-		n++
-	}
-	if n == 0 {
-		return 1
-	}
-	return total / float64(n)
-}
-
-// docLength is the token count of one document across all columns.
-func (f *fts5Instance) docLength(docid int64) int {
-	data := f.s.Tables[catalog.Normalize(f.docsizeTable())]
-	if data == nil {
-		return 0
-	}
-	tbl := f.shadowSchema(f.docsizeTable())
-	for i := range data.Rows.Len() {
-		row := data.Rows.Ref(i)
-		if row.Deleted != 0 || row.RowID != docid {
-			continue
-		}
-		total := 0
-		for j := range f.vt.Columns {
-			pos := -1
-			if tbl != nil {
-				if _, idx, ok := tbl.Column("l" + strconv.Itoa(j)); ok {
-					pos = idx
-				}
-			}
-			v, _ := asInt(shadowValue(row, tbl, pos, "l"+strconv.Itoa(j)))
-			total += int(v)
-		}
-		return total
-	}
-	return 0
 }
 
 // collectFTSTerms gathers every term a query references, for scoring.

@@ -394,3 +394,51 @@ test in the parity suites.
       triggers, ATTACH, FTS5) against local `/usr/bin/sqlite3`.
 - [x] Crash/recovery suites.
 - [x] Fuzz suites (`FuzzRowCodecDecode` clean over 527k execs).
+
+## P9: Competitive Performance And Scale Roadmap (2026-12-31)
+
+Goal: match or beat SQLite, Redis, DynamoDB, Postgres and Aurora on each one's
+home workload at single-node scale. Not all of this is built; every item below
+is `[ ]` until its gate passes. Corrections to earlier audits: the RESP server
+already has lists, sets, hashes, sorted sets, pub/sub, transactions and RESP3; CI already builds on
+Windows.
+
+### P9.0 Measure first
+- [~] Harness running identical workloads (YCSB A-F, TPC-B, TPC-C-lite, TPC-H subset) against SQLite, Redis, Postgres, DynamoDB Local. Done: `benchmark/ycsb` (A/B/C/F vs SQLite and Redis), `benchmark/openscale`. Missing: Postgres/DynamoDB adapters, TPC suites, RSS sampling.
+- [ ] Record p50/p99/p99.9, throughput, RSS and recovery time at 1M/10M/100M rows.
+- [ ] CI gate failing on >10% regression.
+
+### P9.1 Disk-resident storage (largest item)
+- [x] Fixed quadratic spill enforcement (limited first query 20 s -> 2 s at 2M rows) and GC headroom under `MemoryLimit` (peak RSS -30% to -53%, Linux-measured; see docs/P9_DESIGN.md). Regression tests in `spill_enforce_test.go`.
+- [x] Persisted index trees ("sidecar") loaded on demand: 2M rows at `MemoryLimit` 64 MiB peak RSS 441 -> 203 MiB; open-time merge tree sealed; legacy index verification streamed. Differential/corruption/mutation tests in `index_sidecar_test.go`.
+- [ ] Lazy row loading (first query still decodes every row); read leaves directly from the sidecar file; include the rowid tree.
+- [ ] On-disk copy-on-write B+tree or LSM with a bounded buffer pool; O(1) open.
+- [ ] Persisted secondary indexes (no rebuild at open); persisted object-metadata index.
+- [ ] Spill-to-disk sort, hash join and aggregate.
+- [ ] Gate: 50 GB database opens in <1 s within a fixed RSS cap; crash suites pass.
+
+### P9.2 MVCC and write concurrency
+- [ ] Version chains and GC replacing snapshot-clone transactions.
+- [ ] Concurrent writers on disjoint rows with conflict detection.
+
+### P9.3 Planner
+- [~] `ANALYZE` exists but its stats are not read by the planner and `EXPLAIN QUERY PLAN` is unsupported. Remaining: `EXPLAIN QUERY PLAN`, scalable distinct counts, cost model, join reordering, index-only scans, parallel scan/aggregate.
+- [ ] Incremental FTS maintenance and top-k ranking (closes the 27-36x post-write search gap).
+
+### P9.4 Protocol surfaces
+- [ ] Postgres extended protocol (prepare/bind/execute) and `COPY`.
+- [x] Redis `MULTI`/`EXEC`/`DISCARD`/`WATCH` and RESP3 `HELLO 3` (already present, covered by `redisapi_test.go`).
+- [ ] Redis eviction policies (`maxmemory`, LRU/LFU).
+- [ ] DynamoDB-compatible API (PutItem/GetItem/Query/Scan/TransactWriteItems, GSIs, streams, TTL).
+
+### P9.5 HA and distribution
+- [ ] Automatic metadata failover with election and fencing.
+- [ ] Cluster PITR and continuous backup to object storage.
+- [ ] Cross-shard snapshot reads and global unique indexes.
+
+### P9.6 Hardening
+- [x] Scheduled fuzz workflow; Windows test job.
+- [ ] fsync fault injection and power-loss simulation.
+- [ ] Jepsen-style linearizability tests for Raft, replicas and shards.
+- [ ] Prometheus `/metrics`, tracing, rate limits, unified auth.
+- [ ] File-format versioning/upgrade policy; SLO and capacity guide.

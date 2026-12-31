@@ -878,6 +878,12 @@ func (s *Store) publishLocked(ctx context.Context, bs *bucketState, key string, 
 // publishInlineLocked is publishLocked plus optional inline bytes
 // (isInline true: data is the plaintext, stored in the log row, chunks nil).
 func (s *Store) publishInlineLocked(ctx context.Context, bs *bucketState, key string, chunks []chunkRef, stored []int64, inline []byte, isInline bool, etag string, size int64, o PutOptions, deleteMarker bool) (Object, error) {
+	// An unversioned write destroys what was there.
+	if !deleteMarker && !bs.bucket.Versioning {
+		if err := s.allDestroyable(bs, key, false); err != nil {
+			return Object{}, err
+		}
+	}
 	if err := s.persistNewChunks(ctx, chunks, stored); err != nil {
 		return Object{}, err
 	}
@@ -930,6 +936,9 @@ func (s *Store) publishInlineLocked(ctx context.Context, bs *bucketState, key st
 	}
 	if err := s.appendMetaLocked(ctx, "object", payload); err != nil {
 		return Object{}, err
+	}
+	if err := s.applyDefaultRetention(ctx, obj); err != nil {
+		return Object{}, fmt.Errorf("objectstore: version %s was written but not retained: %w", obj.VersionID, err)
 	}
 	return cloneObject(obj), nil
 }
@@ -1223,6 +1232,79 @@ func (s *Store) GetObject(ctx context.Context, bucket, key, versionID string, of
 	return obj, r, nil
 }
 
+// readParallel bounds the chunks GetObjectBytes loads at once.
+const readParallel = 8
+
+// GetObjectBytes returns a whole object. It is faster than reading GetObject's
+// stream for objects of several chunks, which it loads and verifies in
+// parallel into one buffer.
+func (s *Store) GetObjectBytes(ctx context.Context, bucket, key, versionID string) (Object, []byte, error) {
+	obj, rc, err := s.GetObject(ctx, bucket, key, versionID, 0, -1)
+	if err != nil {
+		return obj, nil, err
+	}
+	defer rc.Close() // holds off chunk collection until the chunks are read
+	r, chunked := rc.(*objectReader)
+	if chunked && len(r.chunks) == 1 && s.cache.budget <= 0 {
+		// No cache keeps the chunk, so the caller can have it as read.
+		data, err := s.readChunkCtx(ctx, r.chunks[0].Hash)
+		if err == nil && int64(len(data)) != obj.Size {
+			err = fmt.Errorf("objectstore: corrupt chunk %s (size mismatch)", r.chunks[0].Hash)
+		}
+		if err != nil {
+			return obj, nil, err
+		}
+		return obj, data, nil
+	}
+	out := make([]byte, obj.Size)
+	if !chunked || len(r.chunks) < 2 {
+		_, err := io.ReadFull(rc, out)
+		if err != nil {
+			return obj, nil, err
+		}
+		return obj, out, nil
+	}
+	var (
+		next   atomic.Int64
+		failed atomic.Pointer[error]
+		wg     sync.WaitGroup
+	)
+	offsets := make([]int64, len(r.chunks)+1)
+	for i, c := range r.chunks {
+		offsets[i+1] = offsets[i] + c.Size
+	}
+	if offsets[len(r.chunks)] != obj.Size {
+		return obj, nil, fmt.Errorf("objectstore: %s/%s: chunks do not add up to the object", bucket, key)
+	}
+	load := func() {
+		for failed.Load() == nil {
+			i := int(next.Add(1)) - 1
+			if i >= len(r.chunks) {
+				return
+			}
+			data, err := s.readChunkCtx(ctx, r.chunks[i].Hash)
+			if err == nil && int64(len(data)) != r.chunks[i].Size {
+				err = fmt.Errorf("objectstore: corrupt chunk %s (size mismatch)", r.chunks[i].Hash)
+			}
+			if err != nil {
+				failed.CompareAndSwap(nil, &err)
+				return
+			}
+			copy(out[offsets[i]:offsets[i+1]], data)
+		}
+	}
+	for range min(readParallel, len(r.chunks)) - 1 {
+		wg.Add(1)
+		go func() { defer wg.Done(); load() }()
+	}
+	load()
+	wg.Wait()
+	if err := failed.Load(); err != nil {
+		return obj, nil, *err
+	}
+	return obj, out, nil
+}
+
 type objectReader struct {
 	store    *Store
 	ctx      context.Context
@@ -1299,6 +1381,16 @@ func (r *inlineReader) Close() error {
 }
 
 func (s *Store) DeleteObject(ctx context.Context, bucket, key, versionID string) error {
+	return s.deleteObject(ctx, bucket, key, versionID, false)
+}
+
+// DeleteObjectBypass also removes a version under governance retention. The
+// caller decides who may do that. Compliance retention and holds still apply.
+func (s *Store) DeleteObjectBypass(ctx context.Context, bucket, key, versionID string) error {
+	return s.deleteObject(ctx, bucket, key, versionID, true)
+}
+
+func (s *Store) deleteObject(ctx context.Context, bucket, key, versionID string, bypass bool) error {
 	if err := s.checkWritable(); err != nil {
 		return err
 	}
@@ -1326,6 +1418,10 @@ func (s *Store) DeleteObject(ctx context.Context, bucket, key, versionID string)
 			return ErrNoSuchKey
 		}
 		ve := vs[idx]
+		if err := s.destroyable(bucket, key, versionID, bypass); err != nil {
+			s.mu.Unlock()
+			return err
+		}
 		vid, seq := s.newVersionID()
 		logObj := Object{Bucket: bucket, Key: key, VersionID: vid, CreatedAt: now, ModifiedAt: now}
 		payload := objectPayload{Obj: logObj, Kind: "retract", Target: versionID, Seq: seq}
@@ -1356,6 +1452,10 @@ func (s *Store) DeleteObject(ctx context.Context, bucket, key, versionID string)
 		if len(vs) == 0 {
 			s.mu.Unlock()
 			return nil // idempotent
+		}
+		if err := s.allDestroyable(bs, key, bypass); err != nil {
+			s.mu.Unlock()
+			return err
 		}
 		vid, seq := s.newVersionID()
 		logObj := Object{Bucket: bucket, Key: key, VersionID: vid, CreatedAt: now, ModifiedAt: now}
@@ -1891,7 +1991,8 @@ func (s *Store) RunLifecyclePrefix(ctx context.Context, bucket, prefix string, e
 				continue
 			}
 			for _, ve := range bs.objects[key] {
-				if !ve.obj.DeleteMarker && ve.obj.ModifiedAt.Before(cutoff) {
+				if !ve.obj.DeleteMarker && ve.obj.ModifiedAt.Before(cutoff) &&
+					s.destroyable(bucket, key, ve.obj.VersionID, false) == nil {
 					victims = append(victims, victim{key, ve})
 				}
 			}

@@ -264,11 +264,11 @@ func TestSecretsVersions(t *testing.T) {
 		t.Fatalf("key file perm %o, want 600", st.Mode().Perm())
 	}
 	// Plaintext must not be in the DB rows.
-	row, err := p.queryOne(ctx, `SELECT cipher FROM platform_secrets WHERE name='api-key' AND version=2`)
+	rec, err := p.secrets.Get(versionKey("api-key", 2))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(asBytes(row[0]), []byte("second")) {
+	if bytes.Contains(rec, []byte("second")) {
 		t.Fatal("plaintext found in stored ciphertext")
 	}
 }
@@ -284,13 +284,12 @@ func TestSecretWrongKeyAndTamper(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Tamper with the stored ciphertext.
-	row, err := p.queryOne(ctx, `SELECT cipher FROM platform_secrets WHERE name='s'`)
+	rec, err := p.secrets.Get(latestKey("s"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cipher := asBytes(row[0])
-	cipher[len(cipher)-1] ^= 0xff
-	if _, err := p.db.Exec(ctx, `UPDATE platform_secrets SET cipher=? WHERE name='s'`, cipher); err != nil {
+	rec[len(rec)-1] ^= 0xff
+	if err := p.secrets.Set(latestKey("s"), rec); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.SecretGet(ctx, "s", 0); err == nil {

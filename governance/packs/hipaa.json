@@ -1,0 +1,4 @@
+[
+  {"name": "hipaa-phi-roles", "min_level": "confidential", "tags": ["phi", "health"], "actions": ["*"], "require_roles": ["clinician", "billing", "privacy"]},
+  {"name": "hipaa-phi-reason", "min_level": "restricted", "tags": ["phi", "health"], "actions": ["sql:*", "s3:Get*", "kv:read"], "require_reason": true}
+]

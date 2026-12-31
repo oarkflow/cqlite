@@ -15,3 +15,5 @@ sqlited
 *.cq
 *.vsix
 /cqlite-vscode-bridge
+sdk/python/__pycache__/cqlite_storage.cpython-315.pyc
+internal/wal/testdata/fuzz/FuzzAppendReplay/0f9a489bd87c67ff

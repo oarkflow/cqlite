@@ -1,8 +1,14 @@
-// Example: S3-compatible object storage over raw HTTP with real SigV4
-// signing — create bucket, put/get/list, multipart upload, presigned URL.
-// This is the same wire protocol aws-cli / boto3 / rclone speak.
+// Command storage_s3 talks to the object store over raw HTTP with real SigV4
+// signing, the same wire protocol aws-cli, boto3 and rclone speak. A course
+// site creates a bucket, uploads an object with metadata, reads it back and a
+// byte range of it, lists a prefix, completes a multipart upload, and uses a
+// presigned URL.
 //
-//	go run ./examples/storage_s3
+// Expect: the object and its x-amz-meta header read back, a range read, a
+// listing, a 150000-byte multipart object, a presigned GET that works, an
+// unsigned GET refused with 403, and "OK" at the end.
+//
+// Run: go run ./examples/storage_s3
 package main
 
 import (

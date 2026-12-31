@@ -25,6 +25,8 @@ import (
 //	Mut, Set       write (copy the chunk first when it is shared)
 //	Append         add a row at the end
 //	All            iterate (index, row)
+var rowStoreGen atomic.Uint64
+
 type rowStore struct {
 	chunks []*rowChunk
 	n      int
@@ -39,6 +41,9 @@ type rowStore struct {
 	// modified is set by any write since the store was created or forked, so a
 	// forked store with modified == false still equals the state it came from.
 	modified bool
+	// gen is unique to each content of the store: every write takes a new
+	// value and forks inherit it, so caches can tell versions apart.
+	gen uint64
 	// sharedUpTo is the largest length at which this store's chunks were
 	// shared with another store (Fork). Rows below it may be visible to a
 	// snapshot; appends at or past it write slots no snapshot can see.
@@ -92,6 +97,7 @@ func (s *rowStore) Mut(i int) *rowVersion {
 		panic("rowStore: index out of range")
 	}
 	s.modified = true
+	s.gen = rowStoreGen.Add(1)
 	c := s.ownChunkForWrite(i)
 	c.markDirty()
 	r := &c.get()[i&rowChunkMask]
@@ -152,6 +158,7 @@ func (s *rowStore) Set(i int, r rowVersion) {
 		panic("rowStore: index out of range")
 	}
 	s.modified = true
+	s.gen = rowStoreGen.Add(1)
 	c := s.ownChunkForWrite(i)
 	c.markDirty()
 	if slot := i & rowChunkMask; c.vshared != nil && slot < len(c.vshared) {
@@ -288,6 +295,7 @@ func raiseMark(mark *atomic.Int32, n int32) {
 // Append adds a row. The row's Pos belongs to the store from here on.
 func (s *rowStore) Append(r rowVersion) {
 	s.modified = true
+	s.gen = rowStoreGen.Add(1)
 	ci := s.n >> rowChunkShift
 	if ci == len(s.chunks) {
 		s.chunks = append(s.chunks, newChunk(s.ensureID(), make([]rowVersion, 0, rowChunkSize), s.mgr))
@@ -342,6 +350,7 @@ func (s *rowStore) Truncate(n int) {
 		return
 	}
 	s.modified = true
+	s.gen = rowStoreGen.Add(1)
 	s.n = n
 	keep := (n + rowChunkSize - 1) >> rowChunkShift
 	for i := keep; i < len(s.chunks); i++ {

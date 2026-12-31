@@ -23,6 +23,29 @@ func (s *sliceSource) cur() *entry  { return &s.es[s.pos] }
 func (s *sliceSource) next()        { s.pos++ }
 func (s *sliceSource) error() error { return nil }
 
+// memSource walks a live memtable without copying it. Entries are never
+// changed or removed once inserted, only linked in, so the lock is needed just
+// to follow a link; entries newer than a reader's snapshot are its to skip.
+type memSource struct {
+	m *memtable
+	n *node
+}
+
+func newMemSource(m *memtable, lo []byte) *memSource {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return &memSource{m: m, n: m.sl.seek(lo)}
+}
+
+func (s *memSource) valid() bool { return s.n != nil }
+func (s *memSource) cur() *entry { return &s.n.e }
+func (s *memSource) next() {
+	s.m.mu.RLock()
+	s.n = s.n.next[0]
+	s.m.mu.RUnlock()
+}
+func (s *memSource) error() error { return nil }
+
 type tableSource struct{ it *tableIter }
 
 func (s tableSource) valid() bool  { return s.it.valid }

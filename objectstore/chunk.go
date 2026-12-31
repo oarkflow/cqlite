@@ -155,7 +155,7 @@ func (s *Store) writeChunkFile(hashHex string, data []byte) (int64, error) {
 		return 0, err
 	}
 	if s.opts.Sync {
-		if err := tmp.Sync(); err != nil {
+		if err := syncBeforeRename(tmp); err != nil {
 			tmp.Close()
 			return 0, err
 		}

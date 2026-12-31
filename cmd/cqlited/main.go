@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/oarkflow/cqlite/auth"
 	"io"
 	"net"
 	"net/http"
@@ -66,6 +67,7 @@ func main() {
 	replicaTables := flag.String("replica-tables", "", "comma-separated tables to replicate (required with -replica-id)")
 	replicaToken := flag.String("replica-token", "", "bearer token for replica-set push/status RPCs (or CQLITE_REPLICA_TOKEN)")
 	version := flag.Bool("version", false, "print version and exit")
+	usersDir := flag.String("users-dir", "", "directory of users, policies and the audit log; enables password/TOTP login on the http protocol (POST /login), policy checks and /metrics")
 	flag.Parse()
 	if *version {
 		fmt.Println("cqlited", db.Version)
@@ -114,7 +116,7 @@ func main() {
 		{"binary", *binaryAddr}, {"postgres", *pgAddr}, {"http", *httpAddr},
 	} {
 		if protocolEnabled(*protocols, item.proto) {
-			authConfigured := *token != "" || (item.proto == "http" && (*adminToken != "" || len(sessions) > 0))
+			authConfigured := *token != "" || (item.proto == "http" && (*adminToken != "" || len(sessions) > 0 || *usersDir != ""))
 			if err := validateListenerSecurity(item.addr, authConfigured, tlsConfig != nil); err != nil {
 				fmt.Fprintln(os.Stderr, item.proto+":", err)
 				os.Exit(2)
@@ -149,6 +151,22 @@ func main() {
 		samb.AttachSource(database)
 	}
 
+	var identity *auth.Service
+	if *usersDir != "" {
+		if len(sessions) > 0 || *token != "" || protocolEnabled(*protocols, "binary") || protocolEnabled(*protocols, "postgres") || protocolEnabled(*protocols, "pg") {
+			fmt.Fprintln(os.Stderr, "-users-dir serves the http protocol only and replaces -token and -sessions-file (use -protocols http)")
+			os.Exit(2)
+		}
+		identity, err = auth.OpenService(*usersDir, auth.ServiceOptions{
+			TokenSecret: []byte(os.Getenv("CQLITE_JWT_SECRET")), AuditKey: []byte(os.Getenv("CQLITE_AUDIT_KEY"))})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "users:", err)
+			os.Exit(1)
+		}
+		defer identity.Close()
+		database.SetAuditLogger(sqlAudit{identity})
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -176,6 +194,10 @@ func main() {
 			srv := &httpapi.Server{DB: database, Addr: *httpAddr, Token: *token, SessionTokens: sessionTokens(sessions), AdminToken: *adminToken, TLSConfig: tlsConfig, MaxBodyBytes: *httpMaxBody, QueryTimeout: *queryTimeout, MaxConcurrentRequests: *httpMaxConcurrent, Sambandha: samb}
 			if len(sessions) > 0 {
 				srv.SessionResolver = sessionResolver(sessions)
+			}
+			if identity != nil {
+				serve("http "+*httpAddr, serveWithUsers(srv, identity))
+				continue
 			}
 			serve("http "+*httpAddr, srv.ListenAndServe)
 		case "":

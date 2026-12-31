@@ -11,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // SSTable layout:
@@ -204,15 +205,18 @@ type table struct {
 	smallest []byte
 	largest  []byte
 
-	// Bounded cache of raw (CRC-verified) block bytes. Blocks are immutable,
-	// so cached bytes are shared read-only; entry key/val slices point into
-	// them. When full the whole cache is dropped (simple, bounded memory:
-	// at most blockCacheMax blocks per table).
+	// Cache of raw (CRC-verified) block bytes. Blocks are immutable, so
+	// cached bytes are shared read-only; entry key/val slices point into
+	// them. budget bounds the bytes held by all of a DB's tables.
 	cacheMu sync.Mutex
 	cache   map[int][]byte
+	budget  *cacheBudget
 }
 
-const blockCacheMax = 512
+type cacheBudget struct {
+	limit int64
+	used  atomic.Int64
+}
 
 var errCorrupt = errors.New("lsm: corrupt table")
 
@@ -260,7 +264,15 @@ func openTable(path string, num uint64, smallest, largest []byte) (*table, error
 	return t, nil
 }
 
-func (t *table) close() error { return t.f.Close() }
+func (t *table) close() error {
+	t.cacheMu.Lock()
+	for _, b := range t.cache {
+		t.budget.used.Add(-int64(cap(b)))
+	}
+	t.cache = nil
+	t.cacheMu.Unlock()
+	return t.f.Close()
+}
 
 // blockBytes returns the CRC-verified raw bytes of block i, from the cache
 // when present. The returned slice is shared and must not be mutated.
@@ -281,12 +293,24 @@ func (t *table) blockBytes(i int) ([]byte, error) {
 	}
 	buf = buf[:ie.sz]
 	t.cacheMu.Lock()
-	if t.cache == nil {
-		t.cache = make(map[int][]byte, 64)
-	} else if len(t.cache) >= blockCacheMax {
-		clear(t.cache)
+	if _, raced := t.cache[i]; !raced && t.budget != nil {
+		// Make room by dropping this table's blocks, in map (random) order.
+		need := int64(cap(buf))
+		for j, old := range t.cache {
+			if t.budget.used.Load()+need <= t.budget.limit {
+				break
+			}
+			delete(t.cache, j)
+			t.budget.used.Add(-int64(cap(old)))
+		}
+		if t.budget.used.Load()+need <= t.budget.limit {
+			if t.cache == nil {
+				t.cache = make(map[int][]byte, 64)
+			}
+			t.cache[i] = buf
+			t.budget.used.Add(need)
+		}
 	}
-	t.cache[i] = buf
 	t.cacheMu.Unlock()
 	return buf, nil
 }
@@ -353,8 +377,9 @@ func (t *table) get(key []byte, snap uint64) (entry, bool, error) {
 	if !t.bloom.mayContain(key) {
 		return entry{}, false, nil
 	}
-	// The last block whose first key is <= key (a key's versions may begin in the block before).
-	i := sort.Search(len(t.index), func(i int) bool { return bytes.Compare(t.index[i].first, key) > 0 }) - 1
+	// A key's versions are newest first and may span blocks, so start in the
+	// last block that opens before the key, not one that opens on it.
+	i := sort.Search(len(t.index), func(i int) bool { return bytes.Compare(t.index[i].first, key) >= 0 }) - 1
 	if i < 0 {
 		i = 0
 	}
@@ -410,7 +435,7 @@ func (t *table) iter(start []byte) *tableIter {
 	it := &tableIter{t: t}
 	i := 0
 	if start != nil {
-		i = sort.Search(len(t.index), func(i int) bool { return bytes.Compare(t.index[i].first, start) > 0 }) - 1
+		i = sort.Search(len(t.index), func(i int) bool { return bytes.Compare(t.index[i].first, start) >= 0 }) - 1
 		if i < 0 {
 			i = 0
 		}

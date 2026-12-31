@@ -1,3 +1,24 @@
+## Unreleased — least-RSS work (2026-12-31)
+
+- `Options.MemoryLimit` now actually bounds memory far better: at 2M rows peak
+  RSS is ~200 MiB with a 64 MiB limit (was ~1.2 GiB unlimited, ~440 MiB with the
+  old limit). Linux-measured; see `docs/P9_DESIGN.md`.
+  - Fixed a quadratic eviction scan: a limited database's first query took
+    20 s at 2M rows, now ~2 s.
+  - A database opened with a limit holds the GC target at 25% while open
+    (restored by `Close`; never loosens a lower or disabled GOGC).
+  - Index trees are persisted beside the checkpoint segments
+    (`itree_*.cqx`, written after the first build, verified by CRC and a
+    schema/segment fingerprint, ignored and rebuilt on any mismatch) and loaded
+    without reinserting keys; `CQLITE_DISABLE_INDEX_SIDECAR=1` disables them.
+  - The delta-segment merge tree is sealed incrementally and legacy index page
+    verification streams, which removed most of the open-time memory peak.
+- `internal/wal`: `Append` rejects record types above 0x3F instead of silently
+  storing them as a different type (found by fuzzing).
+- New tools: `benchmark/ycsb` (cross-engine KV workloads) and
+  `benchmark/openscale` (open time and RSS against row count);
+  `scripts/fuzz-all.sh` and a nightly fuzz workflow.
+
 ## 2.12.0 — HA, rebalance, SFTP, FUSE, tenancy, console, SDKs (2026-12-25)
 
 - Metadata HA: log shipping leader->follower (Export/ApplyMetaChanges,

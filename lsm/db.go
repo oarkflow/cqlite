@@ -33,8 +33,25 @@ type Options struct {
 	L0Trigger     int   // L0 files that trigger compaction (default 4)
 	LevelBase     int64 // target size of level 1 (default 10 MiB); each level is 10x
 	TableBytes    int64 // target size of compaction output files (default 2 MiB)
-	SyncWrites    bool  // fsync the WAL on every write
+	SyncWrites    bool  // shorthand for Sync: SyncFull
+	// Sync is how far a write must get before it returns. Concurrent writers
+	// share one sync.
+	Sync SyncMode
+	// Buffered keeps unsynced writes in process memory until a buffer fills or
+	// Flush/Close: faster, and lost if the process dies. Ignored when syncing.
+	Buffered bool
+	// BlockCacheBytes bounds the table blocks kept in memory (default 8 MiB).
+	BlockCacheBytes int64
 }
+
+// SyncMode is the durability a write waits for.
+type SyncMode int
+
+const (
+	SyncOff  SyncMode = iota // handed to the OS: survives a process crash
+	SyncData                 // fsync/fdatasync
+	SyncFull                 // survives power loss (F_FULLFSYNC on macOS)
+)
 
 func (o *Options) fill() {
 	if o.MemtableBytes <= 0 {
@@ -46,12 +63,24 @@ func (o *Options) fill() {
 	if o.LevelBase <= 0 {
 		o.LevelBase = 10 << 20
 	}
+	if o.SyncWrites && o.Sync == SyncOff {
+		o.Sync = SyncFull
+	}
+	if o.Sync != SyncOff {
+		o.Buffered = false
+	}
+	if o.BlockCacheBytes <= 0 {
+		o.BlockCacheBytes = 8 << 20
+	}
 	if o.TableBytes <= 0 {
 		o.TableBytes = 2 << 20
 	}
 }
 
 var ErrClosed = errors.New("lsm: database is closed")
+
+// ErrLocked reports a directory another DB, here or in another process, has open.
+var ErrLocked = errors.New("lsm: directory is in use")
 
 type batchOp struct {
 	kind     kind
@@ -140,6 +169,15 @@ type DB struct {
 	done chan struct{}
 	wg   sync.WaitGroup
 
+	// commitMu serialises the log: it is taken before mu, and held across the
+	// disk sync so that readers, who only take mu, never wait for the disk.
+	commitMu sync.Mutex
+	groupMu  sync.Mutex
+	group    *commitGroup // writers waiting for the next sync
+
+	cache cacheBudget
+	lock  *os.File // holds the directory
+
 	stats struct{ flushes, compactions, bloomSkips atomic.Int64 }
 }
 
@@ -151,8 +189,25 @@ func Open(dir string, opts Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	lock, err := lockDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	d, err := openLocked(dir, opts)
+	if err != nil {
+		if lock != nil {
+			lock.Close()
+		}
+		return nil, err
+	}
+	d.lock = lock
+	return d, nil
+}
+
+func openLocked(dir string, opts Options) (*DB, error) {
 	d := &DB{dir: dir, opts: opts, levels: make([][]*tableRef, maxLevels), snaps: map[uint64]int{}, kick: make(chan struct{}, 1), done: make(chan struct{})}
 	d.cond = sync.NewCond(&d.mu)
+	d.cache.limit = opts.BlockCacheBytes
 	d.mem = &memtable{sl: newSkiplist()}
 	d.nextNum = 1
 	if raw, err := os.ReadFile(filepath.Join(dir, "MANIFEST")); err == nil {
@@ -168,6 +223,7 @@ func Open(dir string, opts Options) (*DB, error) {
 				if err != nil {
 					return nil, fmt.Errorf("lsm: table %d: %w", f.Num, err)
 				}
+				t.budget = &d.cache
 				tr := &tableRef{table: t, path: path}
 				tr.refs.Store(1)
 				d.levels[lvl] = append(d.levels[lvl], tr)
@@ -233,7 +289,7 @@ func (d *DB) newWALLocked() error {
 	}
 	num := d.nextNum
 	d.nextNum++
-	w, err := openWAL(filepath.Join(d.dir, fmt.Sprintf("%06d.log", num)), d.opts.SyncWrites)
+	w, err := openWAL(filepath.Join(d.dir, fmt.Sprintf("%06d.log", num)))
 	if err != nil {
 		return err
 	}
@@ -280,33 +336,87 @@ func (d *DB) Delete(key []byte) error {
 	return d.Write(&b)
 }
 
+// commitGroup is a set of batches made durable by one sync.
+type commitGroup struct {
+	batches []*Batch
+	done    chan struct{}
+	err     error
+}
+
 // Write applies a batch atomically.
 func (d *DB) Write(b *Batch) error {
 	if len(b.ops) == 0 {
 		return nil
 	}
+	if d.opts.Sync == SyncOff {
+		d.commitMu.Lock()
+		defer d.commitMu.Unlock()
+		return d.commit([]*Batch{b})
+	}
+	// The first writer to arrive leads: while it waits for the previous sync,
+	// later writers join its group and are carried by its sync.
+	d.groupMu.Lock()
+	g, leader := d.group, false
+	if g == nil {
+		g, leader = &commitGroup{done: make(chan struct{})}, true
+		d.group = g
+	}
+	g.batches = append(g.batches, b)
+	d.groupMu.Unlock()
+	if !leader {
+		<-g.done
+		return g.err
+	}
+	d.commitMu.Lock()
+	d.groupMu.Lock()
+	d.group = nil
+	d.groupMu.Unlock()
+	g.err = d.commit(g.batches)
+	d.commitMu.Unlock()
+	close(g.done)
+	return g.err
+}
+
+// commit logs, syncs and applies batches in order. The caller holds commitMu.
+func (d *DB) commit(batches []*Batch) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.closed {
+		d.mu.Unlock()
 		return ErrClosed
 	}
-	if d.bgErr != nil {
-		return d.bgErr
-	}
 	// Stall while the previous memtable is still being flushed.
-	for d.imm != nil && d.mem.sl.size >= d.opts.MemtableBytes && !d.closed {
+	for d.imm != nil && d.mem.sl.size >= d.opts.MemtableBytes && !d.closed && d.bgErr == nil {
 		d.cond.Wait()
 	}
-	first := d.seq + 1
-	if err := d.wal.append(encodeBatch(first, b.ops)); err != nil {
+	if d.bgErr != nil {
+		d.mu.Unlock()
+		return d.bgErr
+	}
+	log, seq := d.wal, d.seq
+	d.mu.Unlock()
+
+	next := seq + 1
+	for _, b := range batches {
+		if err := log.append(encodeBatch(next, b.ops)); err != nil {
+			return err
+		}
+		next += uint64(len(b.ops))
+	}
+	if err := log.commit(d.opts); err != nil {
 		return err
 	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.mem.mu.Lock()
-	for i, o := range b.ops {
-		d.mem.sl.put(entry{key: o.key, seq: first + uint64(i), kind: o.kind, val: o.val})
+	for _, b := range batches {
+		for _, o := range b.ops {
+			seq++
+			d.mem.sl.put(entry{key: o.key, seq: seq, kind: o.kind, val: o.val})
+		}
 	}
 	d.mem.mu.Unlock()
-	d.seq += uint64(len(b.ops))
+	d.seq = seq // the entries become visible here, all at once
 	if d.mem.sl.size >= d.opts.MemtableBytes && d.imm == nil {
 		d.rotateLocked()
 	}
@@ -366,22 +476,24 @@ func (m *memtable) get(key []byte, snap uint64) (entry, bool) {
 	return entry{}, false
 }
 
-func (d *DB) getAt(v *readView, key []byte, snap uint64) ([]byte, bool, error) {
+// getAt takes the parts of a view rather than the view itself, so that a
+// caller's view can live on its stack.
+func (d *DB) getAt(mem, imm *memtable, levels [][]*tableRef, key []byte, snap uint64) ([]byte, bool, error) {
 	found := func(e entry) ([]byte, bool, error) {
 		if e.kind == kindDel {
 			return nil, false, nil
 		}
 		return append([]byte(nil), e.val...), true, nil
 	}
-	if e, ok := v.mem.get(key, snap); ok {
+	if e, ok := mem.get(key, snap); ok {
 		return found(e)
 	}
-	if v.imm != nil {
-		if e, ok := v.imm.get(key, snap); ok {
+	if imm != nil {
+		if e, ok := imm.get(key, snap); ok {
 			return found(e)
 		}
 	}
-	for lvl, files := range v.levels {
+	for lvl, files := range levels {
 		if lvl == 0 {
 			for _, t := range files { // newest first
 				if bytes.Compare(key, t.smallest) < 0 || bytes.Compare(key, t.largest) > 0 {
@@ -420,18 +532,26 @@ func (d *DB) Get(key []byte) ([]byte, bool, error) {
 	// Stack view: copy only the level slice headers (compaction/flush replace
 	// level slices wholesale, never mutate elements in place) and refcount
 	// the tables, instead of allocating a readView and per-level copies.
+	// Separate locals, not a readView: escape analysis does not tell a
+	// struct's fields apart, and would move the array to the heap.
 	var arr [maxLevels][]*tableRef
 	d.mu.Lock()
-	v := readView{mem: d.mem, imm: d.imm, snap: d.seq, levels: arr[:len(d.levels)]}
+	mem, imm, snap, levels := d.mem, d.imm, d.seq, arr[:len(d.levels)]
 	for i, l := range d.levels {
-		v.levels[i] = l
+		levels[i] = l
 		for _, t := range l {
 			t.ref()
 		}
 	}
 	d.mu.Unlock()
-	defer v.release()
-	return d.getAt(&v, key, v.snap)
+	defer func() {
+		for _, l := range levels {
+			for _, t := range l {
+				t.unref()
+			}
+		}
+	}()
+	return d.getAt(mem, imm, levels, key, snap)
 }
 
 // Snapshot is a stable view of the database.
@@ -450,7 +570,9 @@ func (d *DB) Snapshot() *Snapshot {
 	return &Snapshot{d: d, v: v}
 }
 
-func (s *Snapshot) Get(key []byte) ([]byte, bool, error) { return s.d.getAt(s.v, key, s.v.snap) }
+func (s *Snapshot) Get(key []byte) ([]byte, bool, error) {
+	return s.d.getAt(s.v.mem, s.v.imm, s.v.levels, key, s.v.snap)
+}
 
 func (s *Snapshot) NewIterator(lo, hi []byte) *Iterator {
 	return s.d.iterAt(s.v, lo, hi, false)
@@ -474,21 +596,9 @@ func (d *DB) NewIterator(lo, hi []byte) *Iterator {
 
 func (d *DB) iterAt(v *readView, lo, hi []byte, ownView bool) *Iterator {
 	var srcs []source
-	collect := func(m *memtable) {
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-		var es []entry
-		for n := m.sl.seek(lo); n != nil; n = n.next[0] {
-			if hi != nil && bytes.Compare(n.e.key, hi) >= 0 {
-				break
-			}
-			es = append(es, n.e)
-		}
-		srcs = append(srcs, &sliceSource{es: es})
-	}
-	collect(v.mem)
+	srcs = append(srcs, newMemSource(v.mem, lo))
 	if v.imm != nil {
-		collect(v.imm)
+		srcs = append(srcs, newMemSource(v.imm, lo))
 	}
 	for _, files := range v.levels {
 		for _, t := range files {
@@ -579,6 +689,7 @@ func (d *DB) flushImm() error {
 	if err != nil {
 		return err
 	}
+	t.budget = &d.cache
 	tr := &tableRef{table: t, path: path}
 	tr.refs.Store(1)
 	_ = size
@@ -711,6 +822,7 @@ func (d *DB) compactOnce() (bool, error) {
 		if err != nil {
 			return err
 		}
+		t.budget = &d.cache
 		tr := &tableRef{table: t, path: wpath}
 		tr.refs.Store(1)
 		outs = append(outs, tr)
@@ -811,6 +923,8 @@ func (d *DB) compactOnce() (bool, error) {
 
 // Flush writes the memtable to disk and waits for background work to settle.
 func (d *DB) Flush() error {
+	d.commitMu.Lock()
+	defer d.commitMu.Unlock()
 	d.mu.Lock()
 	for d.imm != nil && d.bgErr == nil {
 		d.cond.Wait()
@@ -902,6 +1016,8 @@ func (d *DB) Close() error {
 }
 
 func (d *DB) shutdown() error {
+	d.commitMu.Lock()
+	defer d.commitMu.Unlock()
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -922,6 +1038,9 @@ func (d *DB) shutdown() error {
 		for _, t := range l {
 			t.unref()
 		}
+	}
+	if d.lock != nil {
+		return d.lock.Close()
 	}
 	return nil
 }

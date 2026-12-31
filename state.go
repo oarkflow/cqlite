@@ -88,6 +88,15 @@ type tableData struct {
 	lazyOpts     pager.Options               `json:"-"`
 	lazyCount    int                         `json:"-"`
 	pendIdx      map[string]*pendingKeyIndex `json:"-"`
+
+	// sidecar names a persisted index file for the base segment this table was
+	// loaded from; prepareIndexSidecar consumes it. loadedIdx holds the trees
+	// it produced until rebuildRuntime installs them (loadedIdxRows is the live
+	// row count they describe).
+	sidecar       *indexSidecarRef       `json:"-"`
+	sidecarWrite  *indexSidecarRef       `json:"-"` // write behind once the trees are built
+	loadedIdx     map[string]*btree.Tree `json:"-"`
+	loadedIdxRows int                    `json:"-"`
 }
 
 type persistedState struct {
@@ -589,6 +598,7 @@ func (s *persistedState) rebuildRuntime() {
 	s.materializePending()
 	for name, data := range s.Tables {
 		if tbl := s.Catalog.Tables[name]; tbl != nil {
+			data.prepareIndexSidecar(tbl) // before the rows are materialised
 			data.materializeLazy(tbl)
 			data.rebuildRuntime(tbl)
 		}
@@ -781,6 +791,13 @@ func (t *tableData) pendingRowIDConflict(rowid int64) bool {
 
 func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 	t.materializeLazy(schema)
+	// Persisted index trees are only valid for the exact rows they were
+	// written for: re-check, then take them or rebuild as usual.
+	loaded := t.loadedIdx
+	t.loadedIdx = nil
+	if loaded != nil && (t.Rows.Len() != t.loadedIdxRows || len(t.Pending) != 0) {
+		loaded = nil
+	}
 	t.treesValid = false
 	t.rowids = t.newTree()
 	t.rowidsDense, t.rowidBase = denseRowIDs(&t.Rows)
@@ -793,9 +810,29 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 	// the source state and made delta-WAL diffs miss changes.
 	forEachRuntimeIndex(schema, func(idx catalog.Index) {
 		if len(idx.Columns) > 0 {
-			t.indexes[idx.Name] = t.newTree()
+			if tr := loaded[idx.Name]; tr != nil {
+				t.indexes[idx.Name] = tr
+			} else {
+				t.indexes[idx.Name] = t.newTree()
+			}
 		}
 	})
+	if loaded != nil {
+		for _, name := range sidecarIndexNames(schema) {
+			if loaded[name] == nil {
+				loaded = nil // not every index came from the file: rebuild all
+				break
+			}
+		}
+		if loaded == nil {
+			forEachRuntimeIndex(schema, func(idx catalog.Index) {
+				if len(idx.Columns) > 0 {
+					t.indexes[idx.Name] = t.newTree()
+				}
+			})
+		}
+	}
+	anyDeleted := false
 	for i, row := range t.Rows.All() {
 		t.Rows.Ref(i).ensurePositioned(schema)
 		row = t.Rows.At(i)
@@ -803,6 +840,10 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 			t.addRowIDPosition(row.RowID, i)
 		}
 		if row.Deleted != 0 {
+			anyDeleted = true
+			continue
+		}
+		if loaded != nil {
 			continue
 		}
 		forEachRuntimeIndex(schema, func(idx catalog.Index) {
@@ -810,6 +851,12 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 				t.addIndexPosition(schema, idx, i)
 			}
 		})
+	}
+	if w := t.sidecarWrite; w != nil {
+		t.sidecarWrite = nil
+		if loaded == nil && !anyDeleted && t.Rows.Len() == w.rows && len(t.Pending) == 0 {
+			_ = t.writeIndexSidecar(w, schema) // optional: failure only costs a rebuild next time
+		}
 	}
 }
 
@@ -1149,6 +1196,9 @@ func (t *tableData) newTree() *btree.Tree {
 
 // sealTrees makes the table's index trees immutable so their leaves can spill.
 func (t *tableData) sealTrees() {
+	if t.Rows.mgr != nil {
+		defer t.Rows.mgr.resetStall()
+	}
 	if t.rowids != nil {
 		t.rowids.Seal()
 	}

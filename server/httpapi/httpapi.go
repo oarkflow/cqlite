@@ -50,9 +50,13 @@ type Server struct {
 	// SessionTokens are bearer tokens accepted alongside Token. They are
 	// authenticated here and mapped to policy sessions by SessionResolver.
 	SessionTokens []string
-	TLSConfig     *tls.Config
-	MaxBodyBytes  int64         // 0 = DefaultMaxBodyBytes
-	QueryTimeout  time.Duration // 0 = no timeout
+	// VerifyToken, when set, accepts further bearer tokens (signed login
+	// tokens, say). Like SessionTokens they need a SessionResolver, and are
+	// refused without one.
+	VerifyToken  func(token string) bool
+	TLSConfig    *tls.Config
+	MaxBodyBytes int64         // 0 = DefaultMaxBodyBytes
+	QueryTimeout time.Duration // 0 = no timeout
 	// MaxConcurrentRequests bounds requests executing through this handler.
 	// Zero leaves concurrency unbounded. Streaming subscriptions occupy one slot.
 	MaxConcurrentRequests int

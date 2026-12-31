@@ -1,7 +1,12 @@
-// Example: one bucket as a filesystem — WebDAV (PUT/PROPFIND/MOVE/DELETE),
-// signed share links, and FTP (STOR/RETR/LIST/RNFR/RNTO) over the same data.
+// Command storage_filesystem exposes one bucket as a filesystem. A team uploads,
+// lists, renames and removes files over WebDAV (PUT, PROPFIND, MOVE, DELETE),
+// hands out a signed share link that downloads without credentials, and uses
+// FTP (STOR, RETR, LIST, rename, mkdir, rmdir) against the same data.
 //
-//	go run ./examples/storage_filesystem
+// Expect: each WebDAV step confirmed with content intact, a share-link
+// download, an FTP round trip, and "OK" at the end.
+//
+// Run: go run ./examples/storage_filesystem
 package main
 
 import (

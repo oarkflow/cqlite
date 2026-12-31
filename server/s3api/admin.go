@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oarkflow/cqlite/auth"
 	"github.com/oarkflow/cqlite/objectstore"
 )
 
@@ -254,65 +255,22 @@ func parsePolicy(raw string) (*policyDoc, error) {
 	return doc, nil
 }
 
-// wildcardMatch matches * (any run) and ? (single char), IAM-style.
-func wildcardMatch(pattern, s string) bool {
-	px, sx := 0, 0
-	star, mark := -1, 0
-	for sx < len(s) {
-		switch {
-		case px < len(pattern) && (pattern[px] == '?' || pattern[px] == s[sx]):
-			px++
-			sx++
-		case px < len(pattern) && pattern[px] == '*':
-			star, mark = px, sx
-			px++
-		case star >= 0:
-			px = star + 1
-			mark++
-			sx = mark
-		default:
-			return false
-		}
-	}
-	for px < len(pattern) && pattern[px] == '*' {
-		px++
-	}
-	return px == len(pattern)
-}
-
-// allows evaluates the policy for one action/resource: explicit Deny wins,
-// otherwise a matching Allow is required.
+// allows evaluates the stored policy with the shared evaluator (deny wins,
+// default deny). S3 compares actions and effects without regard to case, and a
+// statement without a Resource covers every resource.
 func (d *policyDoc) allows(action, resource string) bool {
-	allowed := false
+	p := auth.Policy{Statements: make([]auth.Statement, 0, len(d.Statements))}
 	for _, st := range d.Statements {
-		actionOK := false
+		out := auth.Statement{Effect: auth.Effect(strings.ToLower(st.Effect)), Resources: st.Resources}
+		if len(out.Resources) == 0 {
+			out.Resources = []string{"*"}
+		}
 		for _, a := range st.Actions {
-			if wildcardMatch(strings.ToLower(a), strings.ToLower(action)) {
-				actionOK = true
-				break
-			}
+			out.Actions = append(out.Actions, strings.ToLower(a))
 		}
-		if !actionOK {
-			continue
-		}
-		resourceOK := len(st.Resources) == 0
-		for _, res := range st.Resources {
-			if wildcardMatch(res, resource) {
-				resourceOK = true
-				break
-			}
-		}
-		if !resourceOK {
-			continue
-		}
-		if strings.EqualFold(st.Effect, "Deny") {
-			return false
-		}
-		if strings.EqualFold(st.Effect, "Allow") {
-			allowed = true
-		}
+		p.Statements = append(p.Statements, out)
 	}
-	return allowed
+	return auth.Evaluate([]auth.Policy{p}, strings.ToLower(action), resource)
 }
 
 func bucketARN(bucket string) string { return "arn:aws:s3:::" + bucket }
@@ -332,6 +290,12 @@ func actionResource(r *http.Request, bucket, key string) (action, resource strin
 	}
 	bucketRes, objectRes := bucketARN(bucket), objectARN(bucket, key)
 	switch {
+	case q.Has("retention"):
+		return "s3:" + verb(method, "Get", "Put", "Put") + "ObjectRetention", objectRes
+	case q.Has("legal-hold"):
+		return "s3:" + verb(method, "Get", "Put", "Put") + "ObjectLegalHold", objectRes
+	case q.Has("object-lock"):
+		return "s3:" + verb(method, "Get", "Put", "Put") + "BucketObjectLockConfiguration", bucketRes
 	case q.Has("tagging"):
 		if key == "" {
 			return "s3:" + verb(method, "Get", "Put", "Delete") + "BucketTagging", bucketRes
@@ -414,6 +378,21 @@ func verb(method, get, put, del string) string {
 	}
 }
 
+// copySource is the resource a CopyObject request reads, or "".
+func copySource(r *http.Request) string {
+	if r.Method != http.MethodPut {
+		return ""
+	}
+	src := strings.TrimPrefix(r.Header.Get("X-Amz-Copy-Source"), "/")
+	if i := strings.IndexByte(src, '?'); i >= 0 {
+		src = src[:i]
+	}
+	if bucket, key, ok := strings.Cut(src, "/"); ok {
+		return objectARN(bucket, key)
+	}
+	return ""
+}
+
 // checkPolicy enforces a User's IAM policy for this request. CopyObject
 // additionally requires GetObject on the source.
 func (h *handler) checkPolicy(u *User, r *http.Request, bucket, key string) error {
@@ -425,15 +404,9 @@ func (h *handler) checkPolicy(u *User, r *http.Request, bucket, key string) erro
 	if !doc.allows(action, resource) {
 		return errAccessDenied
 	}
-	if r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "" {
-		src := strings.TrimPrefix(r.Header.Get("X-Amz-Copy-Source"), "/")
-		if i := strings.IndexByte(src, '?'); i >= 0 {
-			src = src[:i]
-		}
-		if i := strings.IndexByte(src, '/'); i >= 0 {
-			if !doc.allows("s3:GetObject", objectARN(src[:i], src[i+1:])) {
-				return errAccessDenied
-			}
+	for _, need := range extraPermissions(r, bucket, key) {
+		if !doc.allows(need[0], need[1]) {
+			return errAccessDenied
 		}
 	}
 	return nil

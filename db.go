@@ -104,6 +104,7 @@ type DB struct {
 	stats           map[string]*TableStats
 	plans           planCache
 	mgr             *chunkMgr // spills row chunks when Options.MemoryLimit is set
+	releaseGC       func()    // undoes the GC tightening taken with mgr
 	commitLog       []commitWriteSet
 }
 
@@ -177,6 +178,13 @@ func isMemoryDatabaseName(path string) bool {
 }
 
 func openWithPath(path string, opts Options) (*DB, error) {
+	var undoGC func()
+	opened := false
+	defer func() {
+		if !opened && undoGC != nil {
+			undoGC() // Open failed, so Close will never run
+		}
+	}()
 	if err := validateOptions(&opts); err != nil {
 		return nil, err
 	}
@@ -286,6 +294,10 @@ func openWithPath(path string, opts Options) (*DB, error) {
 		}
 		d.mgr = mgr
 		d.state.mgr = mgr
+		// A bounded footprint also needs a tighter GC target: at the default
+		// the heap peaks near twice its live size. Restored by Close.
+		d.releaseGC = mgr.tightenGC()
+		undoGC = d.releaseGC
 	}
 	// A handle may open while another process is committing. Remember the WAL
 	// boundary before recovery so a commit that lands between the clean-marker
@@ -378,6 +390,7 @@ func openWithPath(path string, opts Options) (*DB, error) {
 	if _, seq, ok := d.cleanMarkerTxSeq(); ok {
 		d.markerSeqSeen, d.markerSeqKnown = seq, true
 	}
+	opened = true
 	return d, nil
 }
 
@@ -3111,7 +3124,12 @@ func (d *DB) Close() error {
 		return nil
 	}
 	defer d.unmapMarker()
-	defer d.mgr.Close()        // after the final checkpoint has read every chunk
+	defer d.mgr.Close() // after the final checkpoint has read every chunk
+	defer func() {
+		if d.releaseGC != nil {
+			d.releaseGC()
+		}
+	}()
 	defer extIndexes.Delete(d) // drop in-memory vector/geo/GeoJSON indexes with the handle
 	if err := d.acquireWriteGate(context.Background()); err != nil {
 		return err
@@ -4280,15 +4298,15 @@ func (d *DB) verifyIndexPages(name string, table *catalog.Table, generation uint
 		if err != nil {
 			return err
 		}
-		records, readErr := pg.ReadRecords()
+		// Stream: holding every record of a large index in memory just to
+		// validate it made open time and peak memory grow with table size.
+		readErr := pg.EachRecord(func(rec pager.Record) error {
+			_, err := decodeIndexRecord(rec.Values)
+			return err
+		})
 		closeErr := pg.Close()
 		if readErr != nil {
 			return readErr
-		}
-		for _, rec := range records {
-			if _, err := decodeIndexRecord(rec.Values); err != nil {
-				return err
-			}
 		}
 		if closeErr != nil {
 			return closeErr
@@ -4316,6 +4334,11 @@ func (d *DB) cleanupCheckpointGenerations(state persistedState, keep uint64) err
 		if err := removeUnkeptGenerationFiles(filepath.Join(d.path, "table_"+safeName(name)+"_*.pages"), keepFiles); err != nil {
 			return err
 		}
+		if segs := d.tableSegs[name]; len(segs) > 0 {
+			if err := removeOldGenerationFiles(filepath.Join(d.path, "itree_"+safeName(name)+"_*.cqx"), d.indexSidecarPath(name, segs)); err != nil {
+				return err
+			}
+		}
 		for _, idx := range table.Indexes {
 			idxGen := d.indexGens[name+"\x00"+idx.Name]
 			if idxGen == 0 {
@@ -4326,7 +4349,7 @@ func (d *DB) cleanupCheckpointGenerations(state persistedState, keep uint64) err
 			}
 		}
 	}
-	return nil
+	return d.sweepSidecars(state.Catalog.Tables)
 }
 
 func removeUnkeptGenerationFiles(pattern string, keep map[string]bool) error {

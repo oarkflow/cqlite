@@ -71,10 +71,18 @@ type Options struct {
 	Passphrase string
 	// Compression selects payload compression for WAL/pager records.
 	Compression Compression
-	// MemoryLimit bounds the bytes of table rows held in memory (an estimate).
-	// Beyond it, row chunks that cannot change are written to a spill file next
-	// to the database and read back on demand, so a table can be larger than
-	// RAM. Zero keeps every row in memory. Indexes are not bounded by it.
+	// MemoryLimit bounds the bytes of table rows and index leaves held in
+	// memory (an estimate). Beyond it, row chunks and index leaves that cannot
+	// change are written to a spill file next to the database and read back on
+	// demand, so a table can be larger than RAM. Zero keeps everything in
+	// memory.
+	//
+	// The bound is soft: index leaves stay resident while their index is being
+	// built (the first query after open, unless a persisted index file is
+	// used, see index_sidecar.go), and the Go runtime keeps headroom of its
+	// own. While a database opened with a limit is open the process GC target
+	// is lowered to 25% (restored by Close; it never loosens a lower or
+	// disabled GOGC), so close such databases rather than abandoning them.
 	MemoryLimit int64
 	// Resource limits. Zero means the documented default.
 	MaxSQLBytes   int           // default 1 MiB

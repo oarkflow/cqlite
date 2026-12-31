@@ -2,6 +2,7 @@ package cqlite
 
 import (
 	"fmt"
+	"os"
 	"sort"
 
 	"github.com/oarkflow/cqlite/internal/btree"
@@ -43,10 +44,18 @@ func (d *DB) loadTableSegments(name string, schema *catalog.Table, segs []uint64
 		return &tableData{}, nil
 	}
 	if len(segs) == 1 {
-		return d.loadTablePagesLazy(name, schema, segs[0])
+		td, err := d.loadTablePagesLazy(name, schema, segs[0])
+		if err == nil {
+			d.newSidecarRef(name, td, segs)
+		}
+		return td, err
 	}
 	if d.mgr != nil {
-		return d.loadTableSegmentsStreaming(name, schema, segs)
+		td, err := d.loadTableSegmentsStreaming(name, schema, segs)
+		if err == nil {
+			d.newSidecarRef(name, td, segs)
+		}
+		return td, err
 	}
 	merged := make(map[int64]pager.Record)
 	order := make([]int64, 0)
@@ -82,7 +91,9 @@ func (d *DB) loadTableSegments(name string, schema *catalog.Table, segs []uint64
 			records = append(records, rec)
 		}
 	}
-	return &tableData{lazyRecords: records, deferRuntime: true, baseRows: len(records)}, nil
+	td := &tableData{lazyRecords: records, deferRuntime: true, baseRows: len(records)}
+	d.newSidecarRef(name, td, segs)
+	return td, nil
 }
 
 // writeTableSegment writes only the changed rows (ids) as a new segment
@@ -208,6 +219,7 @@ func (d *DB) loadTableSegmentsStreaming(name string, schema *catalog.Table, segs
 		return pos, ok
 	}
 	tombstones := 0
+	inserted := 0
 	for _, gen := range segs {
 		pg, err := d.tablePagerFor(name, gen)
 		if err != nil {
@@ -232,6 +244,13 @@ func (d *DB) loadTableSegmentsStreaming(name string, schema *catalog.Table, segs
 			}
 			where.PutInt64(rec.Key, td.Rows.Len())
 			td.Rows.Append(row)
+			// This tree is private to the load, so its leaves would stay
+			// pinned until the load ends: ~125 B per row, the largest part of
+			// the open-time peak. Sealing hands the finished leaves to the
+			// spill manager; the next write copies only the path it touches.
+			if inserted++; inserted&(1<<10-1) == 0 {
+				where.Seal()
+			}
 			return nil
 		})
 		closeErr := pg.Close()
@@ -254,4 +273,9 @@ func (d *DB) loadTableSegmentsStreaming(name string, schema *catalog.Table, segs
 	td.deferRuntime = true
 	td.baseRows = td.Rows.Len()
 	return td, nil
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
 }

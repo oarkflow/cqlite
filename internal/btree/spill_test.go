@@ -46,6 +46,9 @@ func (m *fakeMgr) ReadBlob(loc spill.Extent) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("no blob at %d", loc.Off)
 	}
+	if loc.Len > len(b) {
+		return nil, fmt.Errorf("blob at %d: extent wants %d bytes, disk holds %d (cap %d); disk has %d blobs", loc.Off, loc.Len, len(b), cap(b), len(m.disk))
+	}
 	return b[:loc.Len], nil
 }
 func (m *fakeMgr) Account(cell *atomic.Int64, b int64) { m.resident.Add(b - cell.Swap(b)) }

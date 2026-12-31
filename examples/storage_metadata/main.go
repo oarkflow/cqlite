@@ -1,8 +1,13 @@
-// Example: the metadata service — typed user metadata, SQL over objects
-// (including json_extract), tags, versioning with delete markers, lifecycle
-// expiry, and object events. This is the part R2/S3 cannot do.
+// Command storage_metadata is a course library using the metadata service:
+// typed user metadata, SQL over objects (including json_extract), tags,
+// versioning with delete markers, lifecycle expiry, garbage collection, a
+// scrub, and object events. This is the part plain S3 or R2 cannot do.
 //
-//	go run ./examples/storage_metadata
+// Expect: a GROUP BY over object metadata, updated tags, two versions of one
+// object with the first still readable, a delete marker, lifecycle expiry,
+// a clean scrub, six object events, and "OK" at the end.
+//
+// Run: go run ./examples/storage_metadata
 package main
 
 import (

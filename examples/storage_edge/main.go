@@ -1,8 +1,13 @@
-// Example: edge cache in front of a public S3 bucket — first read is a
-// MISS (origin), repeats are HITs, ranges work through the edge
-// object, and a changed object revalidates by ETag.
+// Command storage_edge puts an edge cache in front of a public S3 bucket.
+// The first read is a MISS served from the origin, repeats are HITs, ranges
+// work through the edge, and a conditional request with If-None-Match returns
+// 304. After the origin object is overwritten the cache keeps serving the old
+// copy until max-age expires, by design, and the example says so.
 //
-//	go run ./examples/storage_edge
+// Expect: X-Cache MISS then HIT, a range read, status 304, a cached read after
+// the overwrite, and "OK" at the end.
+//
+// Run: go run ./examples/storage_edge
 package main
 
 import (

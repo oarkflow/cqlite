@@ -1,7 +1,13 @@
-// Example: the universal storage platform end to end — object storage with
-// dedup, SQL over metadata, multipart, versioning, and platform services.
+// Command storage is a course-materials site on the universal storage
+// platform: object storage with dedup and compression, SQL over object
+// metadata, ranged reads, multipart upload, folder listing, versioning, and the
+// platform services (key-value, queue) on the same store.
 //
-//	go run ./examples/storage
+// Expect: two 2 MB objects stored in about 5 KB (dedup + compression), a byte
+// range read, a SQL query over object metadata, a completed multipart upload,
+// a folder listing, and "OK" at the end.
+//
+// Run: go run ./examples/storage
 package main
 
 import (

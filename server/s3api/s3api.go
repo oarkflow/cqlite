@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/oarkflow/cqlite/auth"
 	"github.com/oarkflow/cqlite/objectstore"
 )
 
@@ -51,6 +52,15 @@ type Config struct {
 	// Buckets with a persisted website configuration (?website) behave
 	// the same way.
 	WebsiteBuckets map[string]bool
+
+	// Authorizer, when set, must also allow every signed request: the
+	// principal is the access key, the action and resource are the IAM
+	// ones ("s3:GetObject", "arn:aws:s3:::bucket/key"). It covers admin
+	// credentials too. Anonymous reads of public buckets are not asked.
+	Authorizer auth.Authorizer
+	// Audit, when set, receives every signed request's access key, action,
+	// resource and whether it was allowed.
+	Audit func(actor, action, resource string, allowed bool)
 }
 
 type handler struct {
@@ -195,6 +205,10 @@ func mapStoreErr(err error) error {
 		return errNoSuchBucket
 	case errors.Is(err, objectstore.ErrNoSuchKey):
 		return errNoSuchKey
+	case errors.Is(err, objectstore.ErrObjectLocked):
+		return errf(403, "AccessDenied", "%v", err)
+	case errors.Is(err, objectstore.ErrInvalidRetention):
+		return errf(400, "InvalidRequest", "%v", err)
 	case errors.Is(err, objectstore.ErrBucketExists):
 		return errf(409, "BucketAlreadyExists", "The requested bucket name is not available")
 	case errors.Is(err, objectstore.ErrBucketNotEmpty):
@@ -374,7 +388,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func hasSubresource(r *http.Request) bool {
 	q := r.URL.Query()
 	for _, k := range []string{
-		"tagging", "versioning", "policy", "cors", "website", "location",
+		"retention", "legal-hold", "object-lock", "tagging", "versioning", "policy", "cors", "website", "location",
 		"acl", "versions", "uploads", "delete", "lifecycle",
 	} {
 		if _, ok := q[k]; ok {
@@ -407,17 +421,32 @@ func (h *handler) devMode() bool {
 // It returns the identity for metering even when it returns an error.
 func (h *handler) authorize(r *http.Request, bucket, key string) (identity, error) {
 	anon := identity{access: "anonymous", anonymous: true}
-	if h.devMode() {
+	if h.devMode() && h.cfg.Authorizer == nil {
 		return identity{access: "anonymous", admin: true, anonymous: true}, nil
 	}
 	id, err := h.verifyIdentity(r)
 	if err == nil {
+		var denied error
 		if id.user != nil {
-			if err := h.checkPolicy(id.user, r, bucket, key); err != nil {
-				return id, err
+			denied = h.checkPolicy(id.user, r, bucket, key)
+		}
+		action, resource := actionResource(r, bucket, key)
+		if denied == nil && h.cfg.Authorizer != nil {
+			p := auth.Principal{ID: id.access}
+			if h.cfg.Authorizer.Authorize(r.Context(), p, action, resource) != nil {
+				denied = errAccessDenied
+			} else {
+				for _, need := range extraPermissions(r, bucket, key) {
+					if h.cfg.Authorizer.Authorize(r.Context(), p, need[0], need[1]) != nil {
+						denied = errAccessDenied
+					}
+				}
 			}
 		}
-		return id, nil
+		if h.cfg.Audit != nil {
+			h.cfg.Audit(id.access, action, resource, denied == nil)
+		}
+		return id, denied
 	}
 	if !errors.Is(err, errNoAuth) {
 		switch {
@@ -538,6 +567,12 @@ func (h *handler) bucketOp(w http.ResponseWriter, r *http.Request, bucket string
 func (h *handler) dispatch(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	q := r.URL.Query()
 	switch {
+	case q.Has("retention") && key != "":
+		return h.retentionOp(w, r, bucket, key)
+	case q.Has("legal-hold") && key != "":
+		return h.legalHoldOp(w, r, bucket, key)
+	case q.Has("object-lock") && key == "":
+		return h.lockConfigOp(w, r, bucket)
 	case q.Has("tagging"):
 		return h.tagging(w, r, bucket, key)
 	case q.Has("versioning"):
@@ -680,9 +715,16 @@ func bodyReader(r *http.Request) (io.Reader, int64) {
 }
 
 func (h *handler) putObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
+	lock, err := lockHeaders(r)
+	if err != nil {
+		return err
+	}
 	body, size := bodyReader(r)
 	obj, err := h.cfg.Store.PutObject(r.Context(), bucket, key, body, size, putOptionsFromRequest(r))
 	if err != nil {
+		return mapStoreErr(err)
+	}
+	if err := lock(h.cfg.Store, obj); err != nil {
 		return mapStoreErr(err)
 	}
 	w.Header().Set("ETag", quoteETag(obj.ETag))
@@ -999,7 +1041,11 @@ func (h *handler) serveWebsiteError(w http.ResponseWriter, r *http.Request, buck
 func (h *handler) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	ctx := r.Context()
 	versionID := r.URL.Query().Get("versionId")
-	if err := h.cfg.Store.DeleteObject(ctx, bucket, key, versionID); err != nil {
+	remove := h.cfg.Store.DeleteObject
+	if bypassRequested(r) { // authorize checked the permission
+		remove = h.cfg.Store.DeleteObjectBypass
+	}
+	if err := remove(ctx, bucket, key, versionID); err != nil {
 		return mapStoreErr(err)
 	}
 	if versionID == "" {
