@@ -189,8 +189,8 @@ func TestInListProbeMutations(t *testing.T) {
 		if err != nil {
 			t.Fatalf("disabled=%v txt delete: %v", disabled, err)
 		}
-		if res.RowsAffected != 1 { // 'a' only; both modes agree on the numeric probe
-			t.Errorf("disabled=%v txt delete affected %d, want 1", disabled, res.RowsAffected)
+		if res.RowsAffected != 2 { // 'a' and '1': TEXT affinity, as SQLite and SELECT do
+			t.Errorf("disabled=%v txt delete affected %d, want 2", disabled, res.RowsAffected)
 		}
 		inListProbeDisabled = false
 		got, err := queryAllString(t, d, ctx, `SELECT count(*) FROM t WHERE v = -1`)

@@ -99,6 +99,7 @@ type selectStream struct {
 	scratch    []any
 	keys       []any
 	top        bool // rows is a max-heap of the best keep rows
+	presorted  bool // rows arrive in ORDER BY order: the first keep are the answer
 	// flat is the current block result rows are carved from, so keeping
 	// a row costs no per-row slice allocation; a new block is allocated
 	// when the current one fills. Segments are cap-limited.
@@ -379,6 +380,17 @@ func (h *selectStream) add(vals map[string]any, _ bool) error {
 		}
 		return nil
 	}
+	if h.presorted {
+		if int64(len(h.rows)) < h.keep {
+			out := h.carve(len(h.scratch))
+			copy(out, h.scratch)
+			h.rows = append(h.rows, streamRow{out: out, seq: seq})
+		}
+		if int64(len(h.rows)) >= h.keep {
+			return errStopScan
+		}
+		return nil
+	}
 	for i, item := range h.st.OrderBy {
 		h.keys[i] = h.termValue(item, h.scratch, vals)
 	}
@@ -413,7 +425,7 @@ func (h *selectStream) add(vals map[string]any, _ bool) error {
 
 // finish returns the projected rows in ORDER BY order.
 func (h *selectStream) finish() [][]any {
-	if len(h.st.OrderBy) > 0 && len(h.rows) > 1 {
+	if !h.presorted && len(h.st.OrderBy) > 0 && len(h.rows) > 1 {
 		sort.Slice(h.rows, func(i, j int) bool { return h.compare(&h.rows[i], &h.rows[j]) < 0 })
 	}
 	out := make([][]any, len(h.rows))

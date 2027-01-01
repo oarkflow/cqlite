@@ -146,6 +146,7 @@ type persistedState struct {
 	// (on a reused map) instead of the scan materialising row contexts.
 	scanSink    func(vals map[string]any) error
 	scanSinkRef *ast.SimpleTable
+	scanOrder   *scanOrder
 	scanRef     *ast.SimpleTable
 	scanArgs    []any
 
@@ -988,6 +989,9 @@ func (t *tableData) addRuntime(schema *catalog.Table, pos int) {
 		if idx, ok := uniqueColumnIndex(schema, c); ok {
 			t.addIndexPosition(schema, idx, pos)
 		}
+		if idx, ok := orderedColumnIndex(schema, c); ok {
+			t.addIndexPosition(schema, idx, pos)
+		}
 	}
 	for _, idx := range schema.Indexes {
 		if sh, ok := uniqueIndexShadow(schema, idx); ok {
@@ -1143,6 +1147,9 @@ func forEachRuntimeIndex(t *catalog.Table, fn func(catalog.Index)) {
 		if ix, ok := uniqueColumnIndex(t, c); ok {
 			fn(ix)
 		}
+		if ix, ok := orderedColumnIndex(t, c); ok {
+			fn(ix)
+		}
 	}
 	for _, ix := range t.Indexes {
 		if sh, ok := uniqueIndexShadow(t, ix); ok {
@@ -1156,6 +1163,9 @@ func runtimeIndexes(t *catalog.Table) []catalog.Index {
 	var extra []catalog.Index
 	for _, c := range t.Columns {
 		if ix, ok := uniqueColumnIndex(t, c); ok {
+			extra = append(extra, ix)
+		}
+		if ix, ok := orderedColumnIndex(t, c); ok {
 			extra = append(extra, ix)
 		}
 	}

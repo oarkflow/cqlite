@@ -1,3 +1,18 @@
+## Unreleased — primary key lookups, range scans and deletes (2027-01-01)
+
+- A column-level `PRIMARY KEY` or `UNIQUE` column (binary collation) now has an
+  automatic ordered index, like SQLite's: lookups, ranges and joins no longer
+  scan the table. It costs memory for the extra tree.
+- `ORDER BY col LIMIT n` walks the index in order and stops after `n` rows.
+- `DELETE` moves only the deleted rows out of the indexes instead of rebuilding
+  them all.
+- Fixed: a range on a `BLOB` value panicked.
+- Fixed: prepared `UPDATE`/`DELETE ... WHERE col = ?` on an indexed column
+  changed rows where `col IS NULL` when given NULL, and missed REAL values,
+  affinity conversions and NOCASE matches.
+- Behaviour change: `UPDATE` and `DELETE` now apply column collation and type
+  affinity in `WHERE`, as `SELECT` and SQLite do (`k IN (1)` matches TEXT '1').
+
 ## Unreleased — least-RSS work (2026-12-31)
 
 - `Options.MemoryLimit` now actually bounds memory far better: at 2M rows peak

@@ -36,6 +36,10 @@ type Tree struct {
 	root     *node
 	intArena []byte
 	sp       spill.Manager
+	// pred and flagged record whether any key ever inserted satisfies pred
+	// (see Ever).
+	pred    func([]byte) bool
+	flagged bool
 }
 
 type node struct {
@@ -140,6 +144,7 @@ func (t *Tree) ForkInto(f *Tree) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f.order, f.root, f.id, f.sp = t.order, t.root, treeIDs.Add(1), t.sp
+	f.pred, f.flagged = t.pred, t.flagged
 	f.claim()
 	t.reid()
 }
@@ -464,6 +469,9 @@ func (t *Tree) insert(n *node, key, value []byte) *splitResult {
 			t.markDirty(n)
 			return nil
 		}
+		if t.pred != nil && !t.flagged {
+			t.flagged = t.pred(key)
+		}
 		if pos == len(ld.keys) {
 			// Monotonic inserts are common for rowids. Appending avoids copying
 			// the existing leaf on every insert while preserving the general
@@ -604,4 +612,66 @@ func clone(in []byte) []byte {
 	out := make([]byte, l)
 	copy(out, in)
 	return out
+}
+
+// ViewScanReverse is ViewScan in descending key order over the same half-open
+// interval [start, end).
+func (t *Tree) ViewScanReverse(start, end []byte, fn func(key, value []byte) bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	t.reverse(t.root, start, end, fn)
+}
+
+// reverse visits n right to left and reports whether to continue.
+func (t *Tree) reverse(n *node, start, end []byte, fn func(key, value []byte) bool) bool {
+	if n.leaf {
+		ld := t.leafOf(n)
+		i := len(ld.keys)
+		if len(end) > 0 {
+			i, _ = searchKeys(ld.keys, end)
+		}
+		for i--; i >= 0; i-- {
+			if len(start) > 0 && bytes.Compare(ld.keys[i], start) < 0 {
+				return false
+			}
+			if !fn(ld.keys[i], ld.values[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	first, last := 0, len(n.children)-1
+	if len(start) > 0 {
+		first = childPos(n.keys, start)
+	}
+	if len(end) > 0 {
+		last = childPos(n.keys, end)
+	}
+	for i := last; i >= first; i-- {
+		if !t.reverse(n.children[i], start, end, fn) {
+			return false
+		}
+	}
+	return true
+}
+
+// Ever reports whether the tree has held a key satisfying pred. The first call
+// scans the tree; later inserts keep the answer current. It stays true after
+// such a key is deleted, and a tree serves only one predicate.
+func (t *Tree) Ever(pred func(key []byte) bool) bool {
+	t.mu.RLock()
+	known, flagged := t.pred != nil, t.flagged
+	t.mu.RUnlock()
+	if known {
+		return flagged
+	}
+	found := false
+	t.ViewScan(nil, nil, func(key, _ []byte) bool {
+		found = pred(key)
+		return !found
+	})
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pred, t.flagged = pred, t.flagged || found
+	return t.flagged
 }

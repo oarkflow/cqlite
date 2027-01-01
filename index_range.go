@@ -3,6 +3,7 @@ package cqlite
 import (
 	"bytes"
 	"math"
+	"strings"
 
 	"github.com/oarkflow/cqlite/internal/catalog"
 )
@@ -122,7 +123,16 @@ func indexRangeSegments(start, end *rangeBound, collation string) ([]keySegment,
 				segs = append(segs, seg)
 			}
 		case 2:
-			segs = append(segs, classSegment('x'))
+			seg := classSegment('x')
+			if start != nil && startRank == 2 {
+				seg.lo = append([]byte("x:"), start.value.([]byte)...)
+			}
+			if end != nil && endRank == 2 {
+				seg.hi = append(append([]byte("x:"), end.value.([]byte)...), 0)
+			}
+			if bytes.Compare(seg.lo, seg.hi) < 0 {
+				segs = append(segs, seg)
+			}
 		}
 	}
 	return segs, true
@@ -146,7 +156,22 @@ func (t *tableData) classPresent(indexName string, class byte) bool {
 // REAL or BOOL keys.
 func (t *tableData) indexOrderTrusted(indexName string) bool {
 	return t != nil && t.indexes != nil && t.indexes[indexName] != nil &&
-		!t.classPresent(indexName, 'f') && !t.classPresent(indexName, 'b')
+		!t.classPresent(indexName, 'f') && !t.classPresent(indexName, 'b') &&
+		!t.indexes[indexName].Ever(numericTextKey)
+}
+
+// numericTextKey reports a TEXT key that reads as a number. ORDER BY compares
+// such text numerically (compareValues), which key order does not.
+func numericTextKey(key []byte) bool {
+	if len(key) < 3 || key[0] != 's' || key[1] != ':' {
+		return false
+	}
+	text := bytes.TrimSpace(key[2:])
+	if len(text) == 0 || !strings.ContainsRune("+-.0123456789iInN", rune(text[0])) {
+		return false
+	}
+	_, numeric := asFloat(string(text))
+	return numeric
 }
 
 // orderedIndexPositions lists every row position of the index in SQLite order
@@ -243,12 +268,21 @@ func coerceForColumn(t *catalog.Table, col string, v any) any {
 	return v
 }
 
+// coerced reports whether coerceForColumn changed from into to. Blobs are
+// never converted, and comparing two []byte held in interfaces would panic.
+func coerced(from, to any) bool {
+	if _, blob := from.([]byte); blob {
+		return false
+	}
+	return from != to
+}
+
 func coerceBound(t *catalog.Table, col string, b *rangeBound) *rangeBound {
 	if b == nil {
 		return nil
 	}
 	nv := coerceForColumn(t, col, b.value)
-	if nv == b.value {
+	if !coerced(b.value, nv) {
 		return b
 	}
 	return &rangeBound{value: nv, inclusive: b.inclusive}
@@ -264,7 +298,7 @@ func coerceSimplePlan(t *catalog.Table, plan simpleSelectPlan, args []any) simpl
 			continue
 		}
 		nv := coerceForColumn(t, c.col, v)
-		if nv == v {
+		if !coerced(v, nv) {
 			continue
 		}
 		if conds == nil {
@@ -324,12 +358,21 @@ func equalityKeys(c catalog.Column, found bool, val any) []string {
 	return keys
 }
 
+// probeKeys is equalityKeys for the index named: a uniqueness index keys its
+// column by valueEqualityKey under the column's collation.
+func probeKeys(c catalog.Column, found bool, indexName string, val any) []string {
+	if strings.HasPrefix(indexName, uniqueColumnPrefix) {
+		return []string{valueEqualityKey(c.Collation, val)}
+	}
+	return equalityKeys(c, found, val)
+}
+
 // lookupEqual returns the positions whose indexed value equals val; it never
 // returns nil when the index exists.
 func (t *tableData) lookupEqual(tbl *catalog.Table, col, indexName string, val any) []int {
 	c, _, found := tbl.Column(col)
 	out := []int{}
-	for _, k := range equalityKeys(c, found, val) {
+	for _, k := range probeKeys(c, found, indexName, val) {
 		out = append(out, t.lookupIndexPositions(indexName, k)...)
 	}
 	return out
@@ -338,7 +381,7 @@ func (t *tableData) lookupEqual(tbl *catalog.Table, col, indexName string, val a
 func (t *tableData) eachEqual(tbl *catalog.Table, col, indexName string, val any, fn func(int) bool) {
 	c, _, found := tbl.Column(col)
 	keep := true
-	for _, k := range equalityKeys(c, found, val) {
+	for _, k := range probeKeys(c, found, indexName, val) {
 		t.eachIndexPosition(indexName, k, func(pos int) bool {
 			keep = fn(pos)
 			return keep

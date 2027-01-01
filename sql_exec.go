@@ -550,7 +550,7 @@ func fastIncrementUpdate(s *persistedState, upd simpleIncrementUpdate, args []an
 		return Result{}, true, fmt.Errorf("table does not exist: %s", upd.table)
 	}
 	pk := integerPrimaryKeyColumn(t)
-	if pk != upd.where && usableIndexForColumn(s, upd.table, upd.where) == "" {
+	if pk != upd.where && equalityIndexForColumn(s, upd.table, upd.where) == "" {
 		return Result{}, false, nil
 	}
 	col, colIdx, ok := t.Column(upd.col)
@@ -627,12 +627,27 @@ func fastIncrementUpdate(s *persistedState, upd simpleIncrementUpdate, args []an
 		if !keepGoing {
 			return Result{}, false, nil
 		}
-	} else if idxName := usableIndexForColumn(s, upd.table, upd.where); idxName != "" {
-		idx := catalog.Index{Name: idxName, Columns: []string{upd.where}}
+	} else if idxName := equalityIndexForColumn(s, upd.table, upd.where); idxName != "" {
 		var fallback bool
 		var applyErr error
-		key := runtimeIndexLookupKeyBytes(idx, args[keyArg])
-		data.eachIndexPositionBytes(idxName, key, func(pos int) bool {
+		val := coerceForColumn(t, upd.where, args[keyArg])
+		if val == nil {
+			return Result{}, true, nil
+		}
+		// Collected first: apply moves rows between index entries.
+		var matches []int
+		data.eachEqual(t, upd.where, idxName, val, func(pos int) bool {
+			matches = append(matches, pos)
+			return true
+		})
+		each := func(fn func(int) bool) {
+			for _, pos := range matches {
+				if !fn(pos) {
+					return
+				}
+			}
+		}
+		each(func(pos int) bool {
 			var keepGoing bool
 			keepGoing, applyErr = apply(pos)
 			if applyErr != nil {
@@ -708,11 +723,13 @@ func fastDeleteWhere(s *persistedState, table, where string, args []any, record 
 		if _, err := apply(pos); err != nil {
 			return Result{}, true, err
 		}
-	} else if idxName := usableIndexForColumn(s, table, where); idxName != "" {
-		idx := catalog.Index{Name: idxName, Columns: []string{where}}
+	} else if idxName := equalityIndexForColumn(s, table, where); idxName != "" {
 		var applyErr error
-		key := runtimeIndexLookupKeyBytes(idx, args[0])
-		data.eachIndexPositionBytes(idxName, key, func(pos int) bool {
+		val := coerceForColumn(t, where, args[0])
+		if val == nil {
+			return Result{}, true, nil
+		}
+		data.eachEqual(t, where, idxName, val, func(pos int) bool {
 			_, applyErr = apply(pos)
 			return applyErr == nil
 		})
@@ -1172,6 +1189,9 @@ func execSimpleSelectPlan(s *persistedState, query string, args []any) (*Rows, b
 	if plan.order.col != "" && len(plan.conds) > 0 && !simpleSelectOrderCompatible(s, t, data, plan, args) {
 		return nil, false, nil
 	}
+	if plan.order.col != "" && plan.limit >= 0 && !simpleSelectHasUniqueEquality(t, plan) {
+		return nil, false, nil
+	}
 	width := len(projectors)
 	if row, used, err := simpleSelectLazyPointRow(t, data, plan, args); used || err != nil {
 		if err != nil {
@@ -1214,7 +1234,7 @@ func execSimpleSelectPlan(s *persistedState, query string, args []any) (*Rows, b
 				return true
 			}
 			emit(row)
-			return true
+			return plan.limit < 0 || len(out)/max(width, 1) < plan.limit+plan.offset
 		}); used {
 			if plan.limit >= 0 {
 				out = applySimpleFlatLimit(out, width, plan.limit, plan.offset)
@@ -1780,7 +1800,7 @@ func lookupSimpleSelectEquality(s *persistedState, table string, data *tableData
 		}
 		return []int{pos}, true
 	}
-	idxName := usableIndexForColumn(s, table, col)
+	idxName := equalityIndexForColumn(s, table, col)
 	if idxName == "" {
 		return nil, false
 	}
@@ -1802,7 +1822,7 @@ func eachSimpleSelectEquality(s *persistedState, table string, data *tableData, 
 		}
 		return true
 	}
-	idxName := usableIndexForColumn(s, table, col)
+	idxName := equalityIndexForColumn(s, table, col)
 	if idxName == "" {
 		return false
 	}
@@ -3752,6 +3772,10 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 	if len(st.From) > 0 {
 		pushWhere = nil
 	}
+	// WHERE needs the table for column collation and affinity, as in SELECT.
+	previousTables := s.currentTables
+	s.currentTables = []*catalog.Table{t}
+	defer func() { s.currentTables = previousTables }()
 	positions := mutationCandidatePositions(s, name, data, pushWhere, args, setParamCount)
 	where := st.Where
 	if len(st.From) == 0 && whereHasSubquery(where) {
@@ -4042,6 +4066,10 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 			return Result{}, err
 		}
 	}
+	// WHERE needs the table for column collation and affinity, as in SELECT.
+	previousTables := s.currentTables
+	s.currentTables = []*catalog.Table{t}
+	defer func() { s.currentTables = previousTables }()
 	bind := binder{args: args}
 	var affected int64
 	positions := mutationCandidatePositions(s, name, data, st.Where, args, 0)
@@ -4053,7 +4081,7 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 		}
 		where = nil // already decided against the unmodified table
 	}
-	changed := false
+	var changed []rowBefore
 	scopeScratch := newMutationScope(t, false)
 	for _, i := range positions {
 		// A copy: filling in Values must not write to a shared row.
@@ -4093,8 +4121,8 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 			}
 			data.copyRow(i)
 			row = data.Rows.Ref(i)
+			changed = append(changed, rowBefore{pos: i, row: *row})
 			row.Deleted = s.NextTx
-			changed = true
 			affected++
 			if err := afterRowChange(s, name, "delete", nil, oldValues, nil); err != nil {
 				return Result{}, err
@@ -4102,8 +4130,11 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 			collectReturning(s, t, st.Returning, oldValues, row.RowID)
 		}
 	}
-	if changed {
-		data.rebuildRuntime(s.Catalog.Tables[catalog.Normalize(name)])
+	if len(changed) > 0 {
+		schema := s.Catalog.Tables[catalog.Normalize(name)]
+		if !data.reindexRows(schema, changed) {
+			data.rebuildRuntime(schema)
+		}
 	}
 	return Result{RowsAffected: affected}, nil
 }
@@ -4716,9 +4747,10 @@ func execSelectGeneric(s *persistedState, st *ast.SelectStmt, args []any) (*Rows
 	} else if rowStream, streamRef = streamingSelect(s, st, args); rowStream != nil {
 		s.scanSink = func(vals map[string]any) error { return rowStream.add(vals, false) }
 		s.scanSinkRef = streamRef
+		s.scanOrder = rowStream.orderPushdown()
 	}
 	tables, contexts, err := buildRowSetForSelect(s, st, args)
-	s.scanSink, s.scanSinkRef = nil, nil
+	s.scanSink, s.scanSinkRef, s.scanOrder = nil, nil, nil
 	if err != nil {
 		return nil, err
 	}
@@ -5942,7 +5974,7 @@ func singleColumnCandidatePositions(s *persistedState, table string, data *table
 		}
 		return []int{pos}
 	}
-	idxName := usableIndexForColumn(s, table, col)
+	idxName := equalityIndexForColumn(s, table, col)
 	if idxName == "" {
 		return nil
 	}
@@ -6041,6 +6073,9 @@ func queryPlan(s *persistedState, query string) (*Rows, bool, error) {
 			name := qname(r.Name)
 			detail := "SCAN " + name
 			if idx, primary := usableAccessForWhere(s, name, sel.Where); idx != "" {
+				if strings.HasPrefix(idx, orderedColumnPrefix) {
+					idx = "sqlite_autoindex_" + name + "_1"
+				}
 				if primary {
 					detail = "SEARCH " + name + " USING INTEGER PRIMARY KEY"
 				} else if coveringIndexForSelect(s, name, idx, sel.Columns) {
@@ -6682,6 +6717,16 @@ func buildRowSetForSelect(s *persistedState, st *ast.SelectStmt, args []any) ([]
 						return []*catalog.Table{t}, rows, nil
 					}
 				}
+				// No condition narrows the scan: walk the ORDER BY index, so
+				// LIMIT can stop early.
+				if o := s.scanOrder; o != nil && s.scanSinkRef == simple {
+					if t, ok := s.Catalog.Table(name); ok {
+						if _, ok := orderedScan(s, t, s.Tables[catalog.Normalize(name)], o, nil, nil); ok {
+							rows, _, err := buildRangeRows(s, simple, o.col, nil, nil)
+							return []*catalog.Table{t}, rows, err
+						}
+					}
+				}
 			}
 		}
 	}
@@ -6889,9 +6934,25 @@ func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, star
 	if data == nil {
 		return nil, false, nil
 	}
-	positions := rangeCandidatePositions(s, name, data, col, start, end)
-	if positions == nil {
-		return nil, false, nil
+	var ordered func(func(int) bool)
+	if o := s.scanOrder; o != nil && s.scanSinkRef == simple && o.col == col {
+		if each, ok := orderedScan(s, t, data, o, start, end); ok {
+			ordered = each
+			o.apply()
+		}
+	}
+	var positions []int
+	if ordered == nil {
+		if positions = rangeCandidatePositions(s, name, data, col, start, end); positions == nil {
+			return nil, false, nil
+		}
+		ordered = func(fn func(int) bool) {
+			for _, pos := range positions {
+				if !fn(pos) {
+					return
+				}
+			}
+		}
 	}
 	if sink := scanSinkFor(s, simple); sink != nil {
 		scratch := make(map[string]any, len(t.Columns)*2+6)
@@ -6899,18 +6960,18 @@ func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, star
 		s.currentTables = []*catalog.Table{t}
 		defer func() { s.currentTables = prevTables }()
 		needed := s.leafColumns[simple]
-		for _, pos := range positions {
+		var sinkErr error
+		ordered(func(pos int) bool {
 			if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
-				continue
+				return true
 			}
 			clear(scratch)
 			fillRowContext(scratch, name, simple, t, data.Rows.At(pos), needed)
-			if err := sink(scratch); err != nil {
-				if errors.Is(err, errStopScan) {
-					break
-				}
-				return nil, true, err
-			}
+			sinkErr = sink(scratch)
+			return sinkErr == nil
+		})
+		if sinkErr != nil && !errors.Is(sinkErr, errStopScan) {
+			return nil, true, sinkErr
 		}
 		return nil, true, nil
 	}
@@ -6971,7 +7032,7 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 		row := rowToContext(name, simple, t, data.Rows.At(pos), s.leafColumns[simple])
 		return []rowContext{row}, true, nil
 	}
-	idxName := usableIndexForColumn(s, name, col)
+	idxName := equalityIndexForColumn(s, name, col)
 	leading := false
 	if idxName == "" {
 		if idxName = compositeLeadingIndex(s, name, col); idxName == "" {
@@ -7348,6 +7409,11 @@ func usableAccessForColumn(s *persistedState, table, col string) (string, bool) 
 		// index has a tuple key, so using it for only its first column can
 		// incorrectly return no rows. Fall back to a scan in that case.
 		if len(idx.Columns) == 1 && idx.Columns[0] == col {
+			return idx.Name, false
+		}
+	}
+	if c, _, ok := t.Column(col); ok {
+		if idx, ok := orderedColumnIndex(t, c); ok {
 			return idx.Name, false
 		}
 	}
