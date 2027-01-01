@@ -28,6 +28,16 @@ import (
 // whole.
 
 // forcePaged lets the tests run the whole suite over paged storage.
+// pagedCacheBytes bounds the rows and index leaves a paged database keeps in
+// memory when Options.MemoryLimit is zero.
+var pagedCacheBytes int64 = 128 << 20
+
+// hasDataFile reports whether the directory holds a paged database.
+func hasDataFile(dir string) bool {
+	names, _ := filepath.Glob(filepath.Join(dir, "data_*.cqs"))
+	return len(names) > 0
+}
+
 var forcePaged bool
 
 // dataCompactSlack is how far the data file may outgrow twice its size after
@@ -85,6 +95,7 @@ func (d *DB) useDataFile(name string, base int64) error {
 }
 
 func (d *DB) retireDataFile() {
+	d.dropCompaction()
 	if d.data != nil {
 		d.oldData = append(d.oldData, d.data)
 		d.data = nil
@@ -220,16 +231,38 @@ func (d *DB) openTable(schema *catalog.Table, at dataRef) (*tableData, error) {
 // returns what the checkpoint metadata must record. Unchanged chunks and index
 // nodes cost nothing, so no table needs to be known dirty.
 func (d *DB) persistTables(state persistedState, gen uint64) (name string, base int64, refs map[string]dataRef, err error) {
-	whole := d.data == nil || d.data.blobs.Size() > 2*d.data.base+dataCompactSlack
-	if whole {
-		f, err := d.openDataFile("data_" + strconv.FormatUint(gen, 10) + ".cqs")
+	newFile := func() (*dataFile, error) {
+		return d.openDataFile("data_" + strconv.FormatUint(gen, 10) + ".cqs")
+	}
+	whole := d.data == nil
+	grown := !whole && d.data.blobs.Size() > 2*d.data.base+dataCompactSlack
+	var moving *compaction
+	if grown {
+		// Close waits for the copier: no statement is held up by it, and a
+		// process that only ever runs briefly must still shrink its file.
+		if d.compact != nil && d.closed.Load() {
+			<-d.compact.ready
+		}
+		moving = d.takeCompaction()
+		whole = moving == nil && d.closed.Load()
+	}
+	switch {
+	case moving != nil:
+		moving.file.blobs.SetMoves(moving.from, moving.moved)
+		defer moving.file.blobs.SetMoves(nil, nil)
+		d.retireDataFile()
+		d.data, whole = moving.file, true
+	case whole:
+		f, err := newFile()
 		if err != nil {
 			return "", 0, nil, err
 		}
 		d.retireDataFile()
 		d.data = f
-	} else if err := d.data.blobs.Refresh(); err != nil {
-		return "", 0, nil, err
+	default:
+		if err := d.data.blobs.Refresh(); err != nil {
+			return "", 0, nil, err
+		}
 	}
 	refs = make(map[string]dataRef, len(state.Tables))
 	for table, data := range state.Tables {
@@ -249,9 +282,21 @@ func (d *DB) persistTables(state persistedState, gen uint64) (name string, base 
 	}
 	if whole {
 		d.data.base = d.data.blobs.Size()
+		if moving != nil {
+			d.data.base = moving.live
+		}
 		if err := syncDir(d.path); err != nil {
 			return "", 0, nil, err
 		}
+	}
+	if c := d.compact; c != nil {
+		c.note(refs)
+	} else if grown && !whole {
+		f, err := newFile()
+		if err != nil {
+			return "", 0, nil, err
+		}
+		d.compact = startCompaction(f, d.data.blobs, refs)
 	}
 	return d.data.name, d.data.base, refs, nil
 }
@@ -265,7 +310,7 @@ func (d *DB) removeStaleDataFiles() error {
 	}
 	for _, e := range entries {
 		n := e.Name()
-		if strings.HasPrefix(n, "data_") && strings.HasSuffix(n, ".cqs") && (d.data == nil || n != d.data.name) {
+		if strings.HasPrefix(n, "data_") && strings.HasSuffix(n, ".cqs") && (d.data == nil || n != d.data.name) && (d.compact == nil || n != d.compact.file.name) {
 			if err := os.Remove(filepath.Join(d.path, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}

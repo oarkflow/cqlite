@@ -84,22 +84,61 @@ func (s *rowStore) persist(store btree.NodeStore) ([]byte, error) {
 
 func (s *rowStore) persistChunk(store btree.NodeStore, ci int) (btree.Ref, error) {
 	c := s.at(ci)
-	if d := c.disk.Load(); d != nil && d.store == store {
-		return d.ref, nil
+	if d := c.disk.Load(); d != nil {
+		if d.store == store {
+			return d.ref, nil
+		}
+		// Moving to another file: copy the image, decoding nothing.
+		var ref btree.Ref
+		var copied bool
+		if m, ok := store.(btree.Mover); ok {
+			ref, copied = m.Moves(d.store)[d.ref.Off]
+		}
+		if !copied {
+			image, err := d.store.Read(d.ref)
+			if err != nil {
+				return btree.Ref{}, err
+			}
+			if ref, err = store.Append(image); err != nil {
+				return ref, err
+			}
+		}
+		c.disk.Store(&storedBlob{store, ref})
+		return ref, nil
 	}
 	rows := c.get()
 	if left := s.n - ci<<rowChunkShift; len(rows) > left {
 		// Rows past the end are not part of the store: store a chunk without them.
 		rows = rows[:left]
 	}
-	image, ok := encodeChunk(nil, rows)
+	ref, err := storeChunk(store, c, rows)
+	if err == nil {
+		s.mgr.release(c)
+	}
+	return ref, err
+}
+
+// release lets go of a chunk just stored, if memory is over the limit: a
+// checkpoint reads back what had been spilled, and must not end up holding it.
+func (m *chunkMgr) release(c *rowChunk) {
+	if m.over() && c.disk.Load() != nil {
+		c.evict(m)
+	}
+}
+
+// storeChunk appends rows, the contents of chunk c or a leading part of them.
+func storeChunk(store btree.NodeStore, c *rowChunk, rows []rowVersion) (btree.Ref, error) {
+	buf := chunkBufs.Get().(*[]byte)
+	defer chunkBufs.Put(buf)
+	image, ok := encodeChunk((*buf)[:0], rows)
 	if !ok {
-		image, ok = encodeChunk(nil, storageClasses(rows))
+		image, ok = encodeChunk(image[:0], storageClasses(rows))
 	}
 	if !ok {
 		return btree.Ref{}, errors.New("cqlite: a row has a value with no stored form")
 	}
-	ref, err := store.Append(image)
+	*buf = image
+	ref, err := store.Append(image) // which keeps a copy, not the buffer
 	if err != nil {
 		return ref, err
 	}

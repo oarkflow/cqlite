@@ -3806,9 +3806,11 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 	// the row's values and rebuilding qualified keys per row was pure waste.
 	scopeScratch := newMutationScope(t, true)
 	evalScratch := make(map[string]any, len(t.Columns)*2+6)
+	reader := rowReader{s: &data.Rows}
+	defer reader.close()
 	for _, i := range positions {
 		// A copy: filling in Values must not write to a shared row.
-		private := data.Rows.At(i)
+		private := reader.at(i)
 		row := &private
 		if row.Deleted != 0 {
 			continue
@@ -4052,9 +4054,11 @@ func whereHasSubquery(where ast.Expr) bool {
 func prefilterWhere(s *persistedState, t *catalog.Table, data *tableData, positions []int, where ast.Expr, args []any, bindPos int) ([]int, error) {
 	out := make([]int, 0, min(len(positions), 256))
 	scopeScratch := newMutationScope(t, true)
+	reader := rowReader{s: &data.Rows}
+	defer reader.close()
 	for _, i := range positions {
 		// A copy: filling in Values must not write to a shared row.
-		private := data.Rows.At(i)
+		private := reader.at(i)
 		row := &private
 		if row.Deleted != 0 {
 			continue
@@ -4126,9 +4130,11 @@ func execDelete(s *persistedState, st *ast.DeleteStmt, args []any) (Result, erro
 	}
 	var changed []rowBefore
 	scopeScratch := newMutationScope(t, false)
+	reader := rowReader{s: &data.Rows}
+	defer reader.close()
 	for _, i := range positions {
 		// A copy: filling in Values must not write to a shared row.
-		private := data.Rows.At(i)
+		private := reader.at(i)
 		row := &private
 		if row.Deleted != 0 {
 			continue
@@ -4552,8 +4558,34 @@ func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any
 	scan := rowScan{s: &data.Rows}
 	ci := 0
 	defer func() { scan.stop(ci) }()
-	for ; ci < data.Rows.numChunks(); ci++ {
-		chunk := scan.rows(ci)
+	// With an index to narrow them, the candidate rows are gathered a batch at
+	// a time instead of reading every chunk.
+	var positions []int
+	if st.Where != nil {
+		positions = candidatePositions(s, name, data, st.Where, args)
+	}
+	indexed := positions != nil
+	reader := rowReader{s: &data.Rows}
+	defer reader.close()
+	var batch []rowVersion
+	for done := false; !done; {
+		var chunk []rowVersion
+		switch {
+		case indexed:
+			n := min(len(positions), rowChunkSize)
+			batch = batch[:0]
+			for _, pos := range positions[:n] {
+				if pos >= 0 && pos < data.Rows.Len() {
+					batch = append(batch, reader.at(pos))
+				}
+			}
+			positions = positions[n:]
+			chunk, done = batch, len(positions) == 0
+		case ci < data.Rows.numChunks():
+			chunk = scan.rows(ci)
+		default:
+			done = true
+		}
 		for _, row := range chunk {
 			if row.Deleted != 0 || !predicate(row) {
 				continue
@@ -4623,7 +4655,10 @@ func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any
 				}
 			}
 		}
-		scan.done(ci)
+		if !indexed && !done {
+			scan.done(ci)
+			ci++
+		}
 	}
 	out := make([]any, len(specs))
 	for i, sp := range specs {
@@ -5158,11 +5193,13 @@ func fastSingleTableSelect(s *persistedState, st *ast.SelectStmt, args []any) (*
 			}
 		}
 	} else {
+		reader := rowReader{s: &data.Rows}
+		defer reader.close()
 		for _, pos := range positions {
 			if pos < 0 || pos >= data.Rows.Len() {
 				continue
 			}
-			row := data.Rows.At(pos)
+			row := reader.at(pos)
 			// Candidates are a superset (an index range, one conjunct of an AND):
 			// the whole predicate decides.
 			if row.Deleted != 0 || !predicate(row) {
@@ -5939,8 +5976,11 @@ func fastPredicate(t *catalog.Table, expr ast.Expr, bind *binder) (func(rowVersi
 		}
 		return nil, true, err
 	}
-	if colDef, _, found := t.Column(col); found {
-		val = applyAffinity(colDef, val)
+	// A blob compares as a blob: no column type converts it.
+	if _, blob := val.([]byte); !blob {
+		if colDef, _, found := t.Column(col); found {
+			val = applyAffinity(colDef, val)
+		}
 	}
 	return func(row rowVersion) bool {
 		rv := any(nil)
@@ -5997,29 +6037,34 @@ func candidatePositions(s *persistedState, table string, data *tableData, where 
 	return compositeCandidatePositions(s, table, data, where, args, 1)
 }
 
+// singleColumnCandidatePositions narrows by one column: an equality or IN list
+// among the ANDed terms if there is one, else the range the terms give it. The
+// positions are a superset; the caller evaluates the whole WHERE on them. nil
+// means nothing narrows the search.
 func singleColumnCandidatePositions(s *persistedState, table string, data *tableData, where ast.Expr, args []any) []int {
 	if data.runtimeDeferred() {
 		return nil
 	}
-	// For `a AND b AND c` any one equality conjunct narrows the candidates; the
-	// caller still evaluates the whole WHERE on them.
+	if p := equalityCandidatePositions(s, table, data, where, args); p != nil {
+		return p
+	}
+	return conjunctRangePositions(s, table, data, where, args)
+}
+
+func equalityCandidatePositions(s *persistedState, table string, data *tableData, where ast.Expr, args []any) []int {
 	if be, ok := where.(*ast.BinaryExpr); ok && be.Op == lexer.AND {
-		if p := singleColumnCandidatePositions(s, table, data, be.Left, args); p != nil {
+		if p := equalityCandidatePositions(s, table, data, be.Left, args); p != nil {
 			return p
 		}
-		return singleColumnCandidatePositions(s, table, data, be.Right, args)
+		return equalityCandidatePositions(s, table, data, be.Right, args)
 	}
 	col, val, ok, err := indexedEqualityPredicate(where, args)
 	if err != nil {
 		return nil
 	}
 	if !ok {
-		if rcol, start, end, rok, rerr := indexedRangePredicate(where, args); rerr == nil && rok {
-			return rangeCandidatePositions(s, table, data, rcol, start, end)
-		}
 		// pk IN (...): probe each value (UPDATE/DELETE ... WHERE pk IN
-		// is the sync delete shape). Candidates are a superset; the
-		// caller still evaluates the whole WHERE on them.
+		// is the sync delete shape).
 		if t, tok := s.Catalog.Table(table); tok {
 			if pos, ok := pkInListConjunctPositions(s, t, data, where, args); ok {
 				return pos
@@ -6048,6 +6093,52 @@ func singleColumnCandidatePositions(s *persistedState, table string, data *table
 		return []int{}
 	}
 	return data.lookupEqual(t, col, idxName, val)
+}
+
+// columnRange is the bounds the ANDed terms of a WHERE put on one column.
+type columnRange struct {
+	col        string
+	start, end *rangeBound
+}
+
+// collectRanges adds each term's bounds to those of its column, so that
+// "id >= 1 AND id < 9" reads eight rows rather than all from 1 on.
+func collectRanges(ranges []columnRange, expr ast.Expr, args []any) []columnRange {
+	if be, ok := expr.(*ast.BinaryExpr); ok && be.Op == lexer.AND {
+		return collectRanges(collectRanges(ranges, be.Left, args), be.Right, args)
+	}
+	col, start, end, ok, err := indexedRangePredicate(expr, args)
+	if err != nil || !ok {
+		return ranges
+	}
+	for i := range ranges {
+		if ranges[i].col == col {
+			ranges[i].start = tighterStart(ranges[i].start, start)
+			ranges[i].end = tighterEnd(ranges[i].end, end)
+			return ranges
+		}
+	}
+	return append(ranges, columnRange{col, start, end})
+}
+
+func conjunctRangePositions(s *persistedState, table string, data *tableData, where ast.Expr, args []any) []int {
+	ranges := collectRanges(nil, where, args)
+	t, ok := s.Catalog.Table(table)
+	if !ok || len(ranges) == 0 {
+		return nil
+	}
+	// The primary key first: it is the one known to name single rows.
+	for _, primary := range []bool{true, false} {
+		for _, r := range ranges {
+			if isPrimaryKeyColumn(t, r.col) != primary {
+				continue
+			}
+			if p := rangeCandidatePositions(s, table, data, r.col, r.start, r.end); p != nil {
+				return p
+			}
+		}
+	}
+	return nil
 }
 
 type rangeBound struct {
@@ -7000,6 +7091,8 @@ func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, star
 	if data == nil {
 		return nil, false, nil
 	}
+	reader := rowReader{s: &data.Rows}
+	defer reader.close()
 	var ordered func(func(int) bool)
 	if o := s.scanOrder; o != nil && s.scanSinkRef == simple && o.col == col {
 		if each, ok := orderedScan(s, t, data, o, start, end); ok {
@@ -7028,11 +7121,15 @@ func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, star
 		needed := s.leafColumns[simple]
 		var sinkErr error
 		ordered(func(pos int) bool {
-			if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
+			if pos < 0 || pos >= data.Rows.Len() {
+				return true
+			}
+			row := reader.at(pos)
+			if row.Deleted != 0 {
 				return true
 			}
 			clear(scratch)
-			fillRowContext(scratch, name, simple, t, data.Rows.At(pos), needed)
+			fillRowContext(scratch, name, simple, t, row, needed)
 			sinkErr = sink(scratch)
 			return sinkErr == nil
 		})
@@ -7043,10 +7140,14 @@ func buildRangeRows(s *persistedState, simple *ast.SimpleTable, col string, star
 	}
 	rows := make([]rowContext, 0, len(positions))
 	for _, pos := range positions {
-		if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
+		if pos < 0 || pos >= data.Rows.Len() {
 			continue
 		}
-		rows = append(rows, rowToContext(name, simple, t, data.Rows.At(pos), s.leafColumns[simple]))
+		row := reader.at(pos)
+		if row.Deleted != 0 {
+			continue
+		}
+		rows = append(rows, rowToContext(name, simple, t, row, s.leafColumns[simple]))
 	}
 	return rows, true, nil
 }
@@ -7073,6 +7174,8 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 	if data == nil {
 		return nil, false, nil
 	}
+	reader := rowReader{s: &data.Rows}
+	defer reader.close()
 	val = coerceForColumn(t, col, val)
 	if pk := integerPrimaryKeyColumn(t); pk == col || col == "rowid" || col == "_rowid_" || col == "oid" {
 		id, ok := asInt(val)
@@ -7122,11 +7225,15 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 		needed := s.leafColumns[simple]
 		var sinkErr error
 		each(t, col, idxName, val, func(pos int) bool {
-			if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
+			if pos < 0 || pos >= data.Rows.Len() {
+				return true
+			}
+			row := reader.at(pos)
+			if row.Deleted != 0 {
 				return true
 			}
 			clear(scratch)
-			fillRowContext(scratch, name, simple, t, data.Rows.At(pos), needed)
+			fillRowContext(scratch, name, simple, t, row, needed)
 			if err := sink(scratch); err != nil {
 				if !errors.Is(err, errStopScan) {
 					sinkErr = err
@@ -7138,10 +7245,14 @@ func buildIndexedRows(s *persistedState, simple *ast.SimpleTable, col string, va
 		return nil, true, sinkErr
 	}
 	each(t, col, idxName, val, func(pos int) bool {
-		if pos < 0 || pos >= data.Rows.Len() || data.Rows.Ref(pos).Deleted != 0 {
+		if pos < 0 || pos >= data.Rows.Len() {
 			return true
 		}
-		rows = append(rows, rowToContext(name, simple, t, data.Rows.At(pos), s.leafColumns[simple]))
+		row := reader.at(pos)
+		if row.Deleted != 0 {
+			return true
+		}
+		rows = append(rows, rowToContext(name, simple, t, row, s.leafColumns[simple]))
 		return true
 	})
 	return rows, true, nil
@@ -7170,6 +7281,9 @@ func indexedEqualityPredicate(expr ast.Expr, args []any) (string, any, bool, err
 }
 
 func indexedRangePredicate(expr ast.Expr, args []any) (string, *rangeBound, *rangeBound, bool, error) {
+	if between, ok := expr.(*ast.BetweenExpr); ok {
+		return betweenRangePredicate(between, args)
+	}
 	be, ok := expr.(*ast.BinaryExpr)
 	if !ok {
 		return "", nil, nil, false, nil
@@ -7193,6 +7307,26 @@ func indexedRangePredicate(expr ast.Expr, args []any) (string, *rangeBound, *ran
 		return col, bound, nil, true, nil
 	}
 	return col, nil, bound, true, nil
+}
+
+// betweenRangePredicate reads "col BETWEEN lo AND hi" as its two bounds.
+func betweenRangePredicate(e *ast.BetweenExpr, args []any) (string, *rangeBound, *rangeBound, bool, error) {
+	col := exprColumnName(e.Expr)
+	if e.Not || col == "" || !isConstantExpr(e.Lo) || !isConstantExpr(e.Hi) {
+		return "", nil, nil, false, nil
+	}
+	var bounds [2]*rangeBound
+	for i, expr := range []ast.Expr{e.Lo, e.Hi} {
+		v, err := evalExpr(expr, nil, &binder{args: args})
+		if err != nil {
+			if strings.Contains(err.Error(), "unsupported expression") {
+				return "", nil, nil, false, nil
+			}
+			return "", nil, nil, false, err
+		}
+		bounds[i] = &rangeBound{value: v, inclusive: true}
+	}
+	return col, bounds[0], bounds[1], true, nil
 }
 
 func simpleRangeBound(be *ast.BinaryExpr, args []any) (string, *rangeBound, bool, bool, error) {
@@ -9946,6 +10080,45 @@ func matchWhereState(s *persistedState, expr ast.Expr, row map[string]any, b *bi
 	return truthy(v), nil
 }
 
+// evalBetween is "x >= lo AND x <= hi", with the column affinity and collation
+// those two comparisons have.
+func evalBetween(s *persistedState, e *ast.BetweenExpr, row map[string]any, b *binder) (any, error) {
+	var v, lo, hi any
+	var err error
+	if v, err = evalExprState(s, e.Expr, row, b); err == nil {
+		if lo, err = evalExprState(s, e.Lo, row, b); err == nil {
+			hi, err = evalExprState(s, e.Hi, row, b)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	compare := func(bound ast.Expr, value any, op lexer.TokenType) (any, error) {
+		left, right := v, value
+		collate := collationOf(e.Expr, bound)
+		if s != nil && len(s.currentTables) > 0 {
+			if collate == "BINARY" {
+				collate = comparisonCollation(s.currentTables, e.Expr, bound)
+			}
+			left, right = applyComparisonAffinity(s.currentTables, e.Expr, left, bound, right)
+		}
+		return evalBinaryCollate(left, right, op, collate)
+	}
+	ge, err := compare(e.Lo, lo, lexer.GTE)
+	if err != nil {
+		return nil, err
+	}
+	le, err := compare(e.Hi, hi, lexer.LTE)
+	if err != nil {
+		return nil, err
+	}
+	res := sqlAnd(ge, le)
+	if e.Not {
+		return sqlNot(res), nil
+	}
+	return res, nil
+}
+
 func evalExprState(s *persistedState, expr ast.Expr, row map[string]any, b *binder) (any, error) {
 	if b != nil && b.state == nil {
 		b.state = s
@@ -9975,6 +10148,8 @@ func evalExprState(s *persistedState, expr ast.Expr, row map[string]any, b *bind
 		}
 		left, right = coerceGeoDistanceOperands(e, left, right)
 		return evalBinaryCollate(left, right, e.Op, collate)
+	case *ast.BetweenExpr:
+		return evalBetween(s, e, row, b)
 	case *ast.UnaryExpr:
 		v, err := evalExprState(s, e.Expr, row, b)
 		if err != nil {

@@ -39,6 +39,23 @@ type Store struct {
 	written  int64  // bytes in the file
 	pending  []byte // appended, not yet written
 	readOnly bool
+
+	movedFrom btree.NodeStore
+	moved     map[int64]btree.Ref
+}
+
+// SetMoves records which of from's blobs this store holds copies of, for
+// btree.Mover. The caller must exclude whoever writes to this store.
+func (s *Store) SetMoves(from btree.NodeStore, moved map[int64]btree.Ref) {
+	s.movedFrom, s.moved = from, moved
+}
+
+// Moves implements btree.Mover.
+func (s *Store) Moves(from btree.NodeStore) map[int64]btree.Ref {
+	if from != s.movedFrom {
+		return nil
+	}
+	return s.moved
 }
 
 // Open opens or creates the file. aead, when not nil, encrypts every blob.

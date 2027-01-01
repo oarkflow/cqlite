@@ -1483,7 +1483,7 @@ func (t *tableData) rangeRowIDs(start *int64, end *int64) []int {
 	if end != nil {
 		endKey = encodeInt64Key(*end)
 	}
-	var out []int
+	out := []int{} // not nil: a range holding no row needs no scan either
 	t.rowids.ViewScan(startKey, endKey, func(_, raw []byte) bool {
 		if pos, ok := decodeIntPosition(raw); ok {
 			out = append(out, pos)

@@ -1,6 +1,7 @@
 package btree
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"runtime"
@@ -158,8 +159,25 @@ func (t *Tree) Persist(store NodeStore) ([]byte, error) {
 	defer t.mu.Unlock()
 	var write func(n *node) error
 	write = func(n *node) error {
-		if s := n.st.Load(); s != nil && s.store == store {
-			return nil // immutable, so its whole subtree is stored too
+		if s := n.st.Load(); s != nil {
+			if s.store == store {
+				return nil // immutable, so its whole subtree is stored too
+			}
+			// Moving to another store: what is not in memory is copied as
+			// bytes, or rewriting a file would read the whole index into it.
+			var moved map[int64]Ref
+			if m, ok := store.(Mover); ok {
+				moved = m.Moves(s.store)
+			}
+			_, copied := moved[s.ref.Off]
+			if n.leaf && (copied || n.d.Load() == nil) || n.lazy.Load() {
+				ref, err := copyStored(context.Background(), s.store, s.ref, n.leaf, store, moved)
+				if err != nil {
+					return err
+				}
+				n.st.Store(&stored{store: store, ref: ref})
+				return nil
+			}
 		}
 		var image []byte
 		if n.leaf {
@@ -192,6 +210,80 @@ func (t *Tree) Persist(store NodeStore) ([]byte, error) {
 		return nil, err
 	}
 	return appendEntry(nil, t.root), nil
+}
+
+// copyStored copies a stored node and everything under it to another store.
+// Only the references an internal node holds differ in the copy.
+func copyStored(ctx context.Context, from NodeStore, ref Ref, leaf bool, to NodeStore, moved map[int64]Ref) (Ref, error) {
+	if r, ok := moved[ref.Off]; ok {
+		return r, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return Ref{}, err
+	}
+	image, err := from.Read(ref)
+	if err != nil {
+		return Ref{}, err
+	}
+	keep := func(image []byte) (Ref, error) {
+		r, err := to.Append(image)
+		if err == nil && moved != nil {
+			moved[ref.Off] = r
+		}
+		return r, err
+	}
+	if leaf {
+		return keep(image)
+	}
+	r := &imageReader{b: image}
+	count := r.uint()
+	for range count {
+		r.bytes(r.uint()) // key
+	}
+	if r.bad || count > uint64(len(image)) {
+		return Ref{}, errNodeCorrupt
+	}
+	out := append([]byte(nil), image[:len(image)-len(r.b)]...)
+	for range count + 1 {
+		start := r.b
+		kind := r.bytes(1)
+		r.uint()          // entry count
+		r.bytes(r.uint()) // lowest key
+		head := start[:len(start)-len(r.b)]
+		child := Ref{Off: int64(r.uint()), Len: int(r.uint())}
+		if r.bad {
+			return Ref{}, errNodeCorrupt
+		}
+		at, err := copyStored(ctx, from, child, kind[0] == 1, to, moved)
+		if err != nil {
+			return Ref{}, err
+		}
+		out = append(out, head...)
+		out = binary.AppendUvarint(out, uint64(at.Off))
+		out = binary.AppendUvarint(out, uint64(at.Len))
+	}
+	return keep(out)
+}
+
+// A Mover is a store that already holds copies of some of another's blobs.
+// Moves maps the offset of each in that store to where its copy is.
+type Mover interface {
+	Moves(from NodeStore) map[int64]Ref
+}
+
+// CopyTree copies the stored tree desc (as Persist returned it) to another
+// store, adding what it copies to moved and skipping what is there already.
+func CopyTree(ctx context.Context, from NodeStore, desc []byte, to NodeStore, moved map[int64]Ref) error {
+	r := &imageReader{b: desc}
+	kind := r.bytes(1)
+	r.uint()          // entry count
+	r.bytes(r.uint()) // lowest key
+	root := Ref{Off: int64(r.uint()), Len: int(r.uint())}
+	if r.bad || len(r.b) != 0 {
+		return errNodeCorrupt
+	}
+	_, err := copyStored(ctx, from, root, kind[0] == 1, to, moved)
+	return err
 }
 
 // Open returns the tree a Persist description names. Only the description is

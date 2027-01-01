@@ -3,6 +3,7 @@ package cqlite
 import (
 	"encoding/json"
 	"iter"
+	"slices"
 	"sync/atomic"
 )
 
@@ -57,6 +58,10 @@ type rowStore struct {
 	// cloning them row by row (see Mut).
 	lastMut  *rowChunk
 	lastMutN int
+	// Once swept, unsealed lists the chunks that may not be sealed yet, so
+	// that sealing costs what was written and not the size of the table.
+	swept    bool
+	unsealed []*rowChunk
 }
 
 // chunkPage is a fixed-size run of chunk pointers.
@@ -242,6 +247,7 @@ func (s *rowStore) copyChunk(ci int) *rowChunk {
 	}
 	nc := newChunk(id, rows, s.mgr)
 	nc.vshared = vshared
+	c.replaced.Store(true)
 	s.put(ci, nc)
 	return nc
 }
@@ -377,6 +383,7 @@ func (s *rowStore) Fork() rowStore {
 	f.track, f.written = s.track, s.written[:len(s.written):len(s.written)]
 	f.id = rowStoreIDs.Add(1)
 	f.sharedUpTo = s.n
+	f.unsealed = nil // sealed below, as the chunks are the same
 	if s.n > s.sharedUpTo {
 		s.sharedUpTo = s.n
 	}
@@ -385,6 +392,7 @@ func (s *rowStore) Fork() rowStore {
 		// Neither side may write these chunks in place any more: they can be
 		// spilled and evicted whenever memory is short.
 		s.sealAll()
+		f.swept = true // they are f's chunks too
 	}
 	return f
 }
@@ -395,12 +403,14 @@ func (s *rowStore) Fork() rowStore {
 func (s *rowStore) alias() rowStore {
 	s.pageID = rowStoreIDs.Add(1)
 	return rowStore{
-		pages:   append([]*chunkPage(nil), s.pages...),
-		nchunks: s.nchunks,
-		n:       s.n,
-		id:      s.id,
-		pageID:  rowStoreIDs.Add(1),
-		mgr:     s.mgr,
+		pages:    append([]*chunkPage(nil), s.pages...),
+		nchunks:  s.nchunks,
+		n:        s.n,
+		id:       s.id,
+		pageID:   rowStoreIDs.Add(1),
+		mgr:      s.mgr,
+		swept:    s.swept,
+		unsealed: slices.Clone(s.unsealed),
 	}
 }
 
@@ -450,6 +460,9 @@ func (s *rowStore) put(ci int, c *rowChunk) {
 	}
 	p := s.ownPage(ci >> chunkPageShift)
 	p.c[ci&chunkPageMask], p.disk = c, nil
+	if s.swept && !c.sealed.Load() {
+		s.unsealed = append(s.unsealed, c)
+	}
 	if ci == s.nchunks {
 		s.nchunks++
 	}
@@ -536,11 +549,9 @@ func (s *rowStore) numChunks() int { return (s.n + rowChunkSize - 1) >> rowChunk
 // finish ends a scan's use of c; cold says the scan is what loaded it.
 func (s *rowStore) finish(c *rowChunk, cold bool) {
 	switch {
-	case s.mgr == nil:
-		if cold {
-			c.evict(nil) // stored already: nothing is written
-		}
-	case s.mgr.over() && s.mayEvict(c):
+	case cold && c.disk.Load() != nil:
+		c.evict(s.mgr) // stored already: nothing is written
+	case s.mgr != nil && s.mgr.over() && s.mayEvict(c):
 		c.ref.Store(false)
 		c.evict(s.mgr)
 	}
@@ -570,6 +581,17 @@ func (s *rowStore) UnmarshalJSON(data []byte) error {
 // copies it). Only called with the store quiescent. A page with a stored form
 // holds only chunks that are sealed already, so it is skipped unread.
 func (s *rowStore) sealAll() {
+	if s.swept {
+		for _, c := range s.unsealed {
+			c.sealed.Store(true)
+			if s.mgr != nil && c.disk.Load() == nil {
+				s.mgr.dirty.add(c)
+			}
+		}
+		s.unsealed = nil
+		return
+	}
+	s.swept, s.unsealed = true, nil
 	for pi, p := range s.pages {
 		if p.disk != nil {
 			continue

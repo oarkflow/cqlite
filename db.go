@@ -71,7 +71,8 @@ type DB struct {
 	key         []byte
 	meta        *dbMeta
 	tableGens   map[string]uint64
-	data        *dataFile // paged storage; nil until the first checkpoint
+	data        *dataFile   // paged storage; nil until the first checkpoint
+	compact     *compaction // a rewrite of data in progress
 	oldData     []*dataFile
 	paged       bool
 	indexGens   map[string]uint64
@@ -301,6 +302,17 @@ func openWithPath(path string, opts Options) (*DB, error) {
 	if opts.MemoryLimit == 0 {
 		opts.MemoryLimit = defaultMemoryLimit
 	}
+	// Paged storage reads rows and index leaves in as they are used, so without
+	// a bound it would end up holding all that was ever touched.
+	pagedCache := opts.MemoryLimit <= 0 && (d.paged || hasDataFile(storagePath))
+	switch {
+	case pagedCache && opts.MemoryLimit == 0:
+		opts.MemoryLimit = pagedCacheBytes
+	case pagedCache:
+		// No bound, but changed chunks are still written out as they are made,
+		// which the manager does.
+		opts.MemoryLimit = math.MaxInt64 / 4
+	}
 	if opts.MemoryLimit > 0 {
 		mgr, err := newChunkMgr(opts.MemoryLimit, storagePath)
 		if err != nil {
@@ -323,9 +335,12 @@ func openWithPath(path string, opts Options) (*DB, error) {
 		d.mgr = mgr
 		d.state.mgr = mgr
 		// A bounded footprint also needs a tighter GC target: at the default
-		// the heap peaks near twice its live size. Restored by Close.
-		d.releaseGC = mgr.tightenGC()
-		undoGC = d.releaseGC
+		// the heap peaks near twice its live size. Restored by Close. The paged
+		// cache nobody asked for leaves the process's setting alone.
+		if !pagedCache {
+			d.releaseGC = mgr.tightenGC()
+			undoGC = d.releaseGC
+		}
 	}
 	// A handle may open while another process is committing. Remember the WAL
 	// boundary before recovery so a commit that lands between the clean-marker
@@ -3867,6 +3882,7 @@ func (d *DB) Checkpoint(ctx context.Context) error {
 }
 
 func (d *DB) maybeCheckpointLocked(ctx context.Context) error {
+	d.writeBackLocked()
 	if d.applied == d.checkpointed {
 		return nil
 	}

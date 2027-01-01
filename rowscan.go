@@ -8,6 +8,9 @@ import (
 // maxReadAhead is the most chunks a scan loads at once.
 const maxReadAhead = 32
 
+// readAheadLimit is the smallest memory limit with room for a window of chunks.
+const readAheadLimit = 64 << 20
+
 // rowScan is one pass over a store's chunks, in order. Stored chunks that are
 // not in memory are loaded a window at a time, on all processors, and dropped
 // once the scan is past them. The window starts at one chunk and doubles, so a
@@ -35,7 +38,7 @@ func (w *rowScan) rows(ci int) []rowVersion {
 func (w *rowScan) fill(ci int) {
 	s := w.s
 	w.width = max(1, min(2*w.width, maxReadAhead, 2*runtime.GOMAXPROCS(0)))
-	if s.mgr != nil {
+	if s.mgr != nil && s.mgr.limit < readAheadLimit {
 		w.width = 1 // reading ahead would spend the memory limit
 	}
 	w.from, w.to = ci, min(ci+w.width, s.numChunks())
@@ -63,5 +66,28 @@ func (w *rowScan) done(ci int) { w.s.finish(w.s.at(ci), w.cold[ci-w.from]) }
 func (w *rowScan) stop(next int) {
 	for ci := next; ci < w.to; ci++ {
 		w.done(ci)
+	}
+}
+
+// rowReader reads rows by position for a statement that will not keep them:
+// like a rowScan it drops, on moving to another chunk, what it had to load.
+type rowReader struct {
+	s    *rowStore
+	c    *rowChunk
+	cold bool
+}
+
+func (r *rowReader) at(i int) rowVersion {
+	if c := r.s.at(i >> rowChunkShift); c != r.c {
+		r.close()
+		r.c, r.cold = c, c.cold()
+	}
+	return *r.c.row(i & rowChunkMask)
+}
+
+func (r *rowReader) close() {
+	if r.c != nil {
+		r.s.finish(r.c, r.cold)
+		r.c = nil
 	}
 }

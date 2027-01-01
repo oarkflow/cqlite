@@ -34,6 +34,8 @@ import (
 
 // chunkMgr accounts resident chunk bytes and owns the spill file.
 type chunkMgr struct {
+	dirty writeQueue // changed chunks of a paged database
+
 	// aead, set for encrypted databases, seals everything spilled under a key
 	// that lives only as long as this process.
 	aead cipher.AEAD
@@ -356,6 +358,7 @@ type rowChunk struct {
 	// store's fork point belong to snapshots.
 	borrowed bool
 	sealed   atomic.Bool
+	replaced atomic.Bool // a newer copy took its place in a store
 	noSpill  atomic.Bool
 	ref      atomic.Bool
 }

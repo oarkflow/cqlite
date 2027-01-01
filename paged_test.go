@@ -169,6 +169,13 @@ func TestPagedDataFileIsCompacted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if c := d.compact; c != nil {
+		<-c.ready
+		ex(`UPDATE t SET v=v+1 WHERE id = 0`)
+		if err := d.Checkpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	after, files := size()
 	if files != 1 || after > 3*first {
 		t.Fatalf("data files %d, %d bytes after rewriting, %d at first", files, after, first)
@@ -278,5 +285,60 @@ func TestPagedScansAndLookupsHoldLittle(t *testing.T) {
 				t.Fatalf("%s left %d of %d chunks in memory", q, resident, total)
 			}
 		}
+	}
+}
+
+// However much of a paged table is read and changed, only the cache's worth of
+// it stays in memory, with or without the option that made it paged.
+func TestPagedCacheBoundsMemory(t *testing.T) {
+	defer func(v int64) { pagedCacheBytes = v }(pagedCacheBytes)
+	pagedCacheBytes = 4 << 20
+	const rows = 100_000
+	dir := t.TempDir()
+	d, err := Open(dir, Options{PagedStorage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := pagedExec(t, d)
+	ex(`CREATE TABLE t(id INTEGER PRIMARY KEY, n INT, s TEXT)`)
+	for at := 0; at < rows; at += 10_000 {
+		ex(`BEGIN`)
+		for i := at; i < at+10_000; i++ {
+			ex(`INSERT INTO t VALUES(?,0,?)`, i, fmt.Sprintf("%0100d", i))
+		}
+		ex(`COMMIT`)
+	}
+	d.Close()
+	updates := 0
+	// The second round opens it without asking for paged storage.
+	for _, o := range []Options{{PagedStorage: true}, {}} {
+		if d, err = Open(dir, o); err != nil {
+			t.Fatal(err)
+		}
+		ex = pagedExec(t, d)
+		for i := range 300 {
+			ex(`UPDATE t SET n=n+1 WHERE id BETWEEN ? AND ?`, (i*7919)%(rows-1000), (i*7919)%(rows-1000)+999)
+			updates += 1000
+			if i%100 == 99 {
+				if err := d.Checkpoint(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if resident := d.mgr.Resident(); resident > pagedCacheBytes*5/4 {
+			t.Fatalf("%+v: %d bytes in memory", o, resident)
+		}
+		// A row is estimated at a few hundred bytes: 4 MiB is about 200 chunks.
+		if resident, total := residentChunks(d, "t"); resident > 250 {
+			t.Fatalf("%+v: %d of %d chunks in memory", o, resident, total)
+		}
+		want := fmt.Sprintf("[]interface {}{%d, %d};", updates, rows)
+		if got := oneInt(t, d, `SELECT sum(n), count(*) FROM t`); got != want {
+			t.Fatalf("%+v: %s, want %s", o, got, want)
+		}
+		if got := oneInt(t, d, `PRAGMA integrity_check`); got != `[]interface {}{"ok"};` {
+			t.Fatal(got)
+		}
+		d.Close()
 	}
 }

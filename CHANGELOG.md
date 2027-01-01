@@ -50,6 +50,19 @@ Memory use on large tables:
   changed primary key or a table or view that was created or dropped.
 - `PRAGMA integrity_check` on a table with an `INTEGER PRIMARY KEY` took time
   quadratic in its rows; it is now linear.
+- `BETWEEN`, and a pair of bounds such as `id >= ? AND id < ?`, on an indexed
+  column or the primary key now read only the rows in the range, in `SELECT`,
+  `UPDATE`, `DELETE` and the aggregates. `BETWEEN` read the whole table before,
+  as did a range matching no rows in some tables.
+- Paged storage now keeps at most 128 MB of rows and index leaves in memory
+  (`Options.MemoryLimit` changes it; a negative value removes the bound).
+  Before, everything read or changed stayed in memory until close.
+- Rewriting a paged database's data file no longer loads the database into
+  memory: what is not already in memory is copied as it is.
+- The rewrite runs in the background while statements carry on; before, one
+  statement waited for all of it. Changed rows are also written out as
+  statements commit rather than all at once by a checkpoint.
+- With a memory limit, an update no longer takes longer the larger the table is.
 - New DSN option `memory_limit` (bytes).
 - A rowid deleted and reused across delta segments was loaded twice.
 

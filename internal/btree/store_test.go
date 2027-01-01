@@ -181,3 +181,54 @@ func TestStoredTreeConcurrentReaders(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Moving a tree to another store copies what it has not read without reading it
+// in, and the copy owes nothing to the old store.
+func TestStoredTreeMovesWithoutLoading(t *testing.T) {
+	src := New()
+	for i := range 100_000 {
+		src.Put(key64(i), []byte("v"))
+	}
+	from := &memStore{}
+	desc, err := src.Persist(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := Open(from, nil, desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Some of it read and changed, most not.
+	tr.Put(key64(5), []byte("new"))
+	tr.Delete(key64(50_000))
+	want := contents(tr)
+	tr, _ = Open(from, nil, desc)
+	tr.Put(key64(5), []byte("new"))
+	tr.Delete(key64(50_000))
+
+	to := &memStore{}
+	moved, err := tr.Persist(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.root.lazy.Load() || len(tr.root.children) == 0 {
+		t.Fatal("expected a multi level tree with a changed path")
+	}
+	unread := 0
+	for _, c := range tr.root.children {
+		if c.lazy.Load() || c.leaf && c.d.Load() == nil {
+			unread++
+		}
+	}
+	if unread == 0 {
+		t.Fatal("moving the tree read every node in")
+	}
+	from.blobs = nil // nothing may still need it from a fresh open
+	again, err := Open(to, nil, moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := contents(again); !slices.Equal(got, want) {
+		t.Fatalf("%d entries after the move, want %d", len(got), len(want))
+	}
+}

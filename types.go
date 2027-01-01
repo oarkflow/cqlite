@@ -68,7 +68,8 @@ type Options struct {
 	EncryptionKey []byte
 	// PagedStorage keeps tables on disk as row chunks and index nodes that are
 	// read when first used, so opening and updating do not grow with table
-	// size. A database stays paged once checkpointed this way.
+	// size. A database stays paged once checkpointed this way. What is read is
+	// cached up to MemoryLimit, 128 MiB by default.
 	PagedStorage bool
 	// Passphrase derives the encryption key with PBKDF2-HMAC-SHA256
 	// (600k iterations, per-database random salt stored in db.meta.json).
@@ -79,7 +80,8 @@ type Options struct {
 	// memory (an estimate). Beyond it, row chunks and index leaves that cannot
 	// change are written to a spill file next to the database and read back on
 	// demand, so a table can be larger than RAM. Zero keeps everything in
-	// memory.
+	// memory, except with paged storage, where it means a 128 MiB cache (which
+	// leaves the GC target alone). A negative value means no bound at all.
 	//
 	// The bound is soft: index leaves stay resident while their index is being
 	// built (the first query after open, unless a persisted index file is
