@@ -113,7 +113,8 @@ func (d *DB) indexSidecarPath(table string, segs []uint64) string {
 // newSidecarRef records where a table loaded from segs would find its
 // sidecar. Call it once the table is loaded.
 func (d *DB) newSidecarRef(name string, td *tableData, segs []uint64) {
-	if td == nil || !td.deferRuntime || td.baseRows < sidecarMinRows || sidecarDisabled() {
+	// Sidecars hold index keys in the clear, so an encrypted database has none.
+	if td == nil || !td.deferRuntime || td.baseRows < sidecarMinRows || sidecarDisabled() || len(d.key) > 0 {
 		return
 	}
 	p := d.indexSidecarPath(name, segs)
@@ -459,6 +460,24 @@ func (r *dirReader) u64() uint64 {
 		return binary.LittleEndian.Uint64(b)
 	}
 	return 0
+}
+
+// removeSidecars deletes every index sidecar and unfinished sidecar file.
+func (d *DB) removeSidecars() error {
+	entries, err := os.ReadDir(d.path)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if strings.HasPrefix(n, "itree_") && strings.HasSuffix(n, ".cqx") ||
+			strings.HasPrefix(n, ".itree-") && strings.HasSuffix(n, ".tmp") {
+			if err := os.Remove(filepath.Join(d.path, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // sweepSidecars removes sidecars of tables that no longer exist and temp files

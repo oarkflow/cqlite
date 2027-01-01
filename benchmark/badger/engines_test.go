@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"sync"
 
 	badger "github.com/dgraph-io/badger/v4"
@@ -151,13 +152,21 @@ func openSQLiteFullFsync(dir string, _ bool) (store, error) {
 	return openSQL("sqlite3_fullfsync", dsn, &sync.Mutex{})
 }
 
+// memoryLimit is CQLITE_MEMORY_MB as a DSN option; unset means no limit.
+func memoryLimit() string {
+	if mb := env("CQLITE_MEMORY_MB", 0); mb > 0 {
+		return "&memory_limit=" + strconv.Itoa(mb<<20)
+	}
+	return ""
+}
+
 func openCQLite(dir string, durable bool) (store, error) {
 	mode := "NORMAL"
 	if durable {
 		mode = "FULL"
 	}
 	return openSQL("cqlite", "file:"+filepath.Join(dir, "cqlite.cqd")+
-		"?mode=rwc&journal_mode=wal&busy_timeout=30000&synchronous="+mode, noLock{})
+		"?mode=rwc&journal_mode=wal&busy_timeout=30000&synchronous="+mode+memoryLimit(), noLock{})
 }
 
 type noLock struct{}

@@ -50,6 +50,9 @@ func (d *DB) IntegrityCheck(ctx context.Context, quick bool) ([]string, error) {
 						problems = append(problems, fmt.Sprintf("table %s: read pages: %v", name, err))
 					} else {
 						for _, rec := range records {
+							if string(rec.Values) == segmentTombstone {
+								continue // a delta segment's record of a deleted row
+							}
 							if _, err := decodeRowVersion(schema, rec.Values); err != nil {
 								problems = append(problems, fmt.Sprintf("table %s row %d: %v", name, rec.Key, err))
 							}

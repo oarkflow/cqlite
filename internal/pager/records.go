@@ -192,6 +192,7 @@ func (p *Pager) EachRecord(fn func(Record) error) error {
 		return errors.New("invalid v2 record header")
 	}
 	var buf []byte
+	raw := make([]byte, p.pageSize) // reused for every page
 	read, next, done := 0, page.ID(2), 0
 	for done < n {
 		length, k := binary.Uvarint(buf)
@@ -205,7 +206,7 @@ func (p *Pager) EachRecord(fn func(Record) error) error {
 			if read >= streamLen {
 				return errors.New("truncated v2 record stream")
 			}
-			pg, err := p.Read(next)
+			pg, err := p.readUncached(next, raw)
 			if err != nil {
 				return err
 			}

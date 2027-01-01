@@ -2304,10 +2304,19 @@ func (p *Parser) parseReplace() (*ast.InsertStmt, error) {
 func (p *Parser) parseUpdate() (*ast.UpdateStmt, error) {
 	pos := p.tok.Pos
 	p.advance()
-	if p.tryEatKeyword(lexer.OR) {
-		p.advance() // IGNORE/REPLACE/ABORT/FAIL/ROLLBACK
-	}
 	stmt := arenaNode(&p.arena, ast.UpdateStmt{TokPos: pos})
+	if p.tryEatKeyword(lexer.OR) {
+		switch {
+		case equalASCIIFold(p.tok.Raw, "ignore"):
+			stmt.Conflict = "ignore"
+		case equalASCIIFold(p.tok.Raw, "replace"):
+			stmt.Conflict = "replace"
+		case equalASCIIFold(p.tok.Raw, "abort"), equalASCIIFold(p.tok.Raw, "fail"), equalASCIIFold(p.tok.Raw, "rollback"):
+		default:
+			return nil, p.errorf("unknown conflict action %q", p.tok.Raw)
+		}
+		p.advance()
+	}
 	refs, err := p.parseTableRefs()
 	if err != nil {
 		return nil, err
@@ -2666,7 +2675,8 @@ func (p *Parser) parseColumnDef() (*ast.ColumnDef, error) {
 	if p.is(lexer.COMMA) || p.is(lexer.RPAREN) || p.isConstraintStart() ||
 		p.is(lexer.NOT) || p.is(lexer.NULL_KW) || p.is(lexer.DEFAULT) ||
 		p.is(lexer.PRIMARY) || p.is(lexer.UNIQUE) || p.is(lexer.REFERENCES) ||
-		p.is(lexer.CHECK) || p.is(lexer.COLLATE) {
+		p.is(lexer.CHECK) || p.is(lexer.COLLATE) || p.is(lexer.AS) ||
+		(p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "generated")) {
 		// Typeless column: BLOB affinity in SQLite.
 		col.Type = arenaNode(&p.arena, ast.DataType{Name: []byte(""), TokPos: name.TokPos})
 	} else {
@@ -2682,6 +2692,10 @@ func (p *Parser) parseColumnDef() (*ast.ColumnDef, error) {
 		switch p.tok.Type {
 		case lexer.NOT:
 			p.advance()
+			if equalASCIIFold(p.tok.Raw, "deferrable") {
+				p.parseDeferrable()
+				continue
+			}
 			if _, err := p.eat(lexer.NULL_KW); err != nil {
 				return nil, err
 			}
@@ -2758,7 +2772,21 @@ func (p *Parser) parseColumnDef() (*ast.ColumnDef, error) {
 				return nil, err
 			}
 			col.OnUpdate = expr
+		case lexer.AS:
+			p.advance()
+			gen, err := p.parseGeneratedExpr()
+			if err != nil {
+				return nil, err
+			}
+			col.Generated = gen
 		default:
+			if equalASCIIFold(p.tok.Raw, "deferrable") {
+				deferred := p.parseDeferrable()
+				if col.References != nil {
+					col.References.Deferred = deferred
+				}
+				continue
+			}
 			if p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "generated") {
 				p.advance()
 				if (p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "always")) || p.is(lexer.BY) {
@@ -2770,21 +2798,12 @@ func (p *Parser) parseColumnDef() (*ast.ColumnDef, error) {
 				if err := p.eatKeyword(lexer.AS); err != nil {
 					return nil, err
 				}
-				if p.tryEat(lexer.LPAREN) {
-					expr, err := p.parseExpr(0)
+				if p.is(lexer.LPAREN) {
+					gen, err := p.parseGeneratedExpr()
 					if err != nil {
 						return nil, err
 					}
-					col.Generated = arenaNode(&p.arena, ast.GeneratedCol{Expr: expr})
-					if _, err := p.eat(lexer.RPAREN); err != nil {
-						return nil, err
-					}
-					if p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "stored") {
-						col.Generated.Stored = true
-						p.advance()
-					} else if p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "virtual") {
-						p.advance()
-					}
+					col.Generated = gen
 					continue
 				}
 				if p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "identity") {
@@ -2805,6 +2824,40 @@ func (p *Parser) parseColumnDef() (*ast.ColumnDef, error) {
 			return col, nil
 		}
 	}
+}
+
+// parseGeneratedExpr parses "(expr) [STORED|VIRTUAL]" after AS.
+func (p *Parser) parseGeneratedExpr() (*ast.GeneratedCol, error) {
+	if _, err := p.eat(lexer.LPAREN); err != nil {
+		return nil, err
+	}
+	expr, err := p.parseExpr(0)
+	if err != nil {
+		return nil, err
+	}
+	gen := arenaNode(&p.arena, ast.GeneratedCol{Expr: expr})
+	if _, err := p.eat(lexer.RPAREN); err != nil {
+		return nil, err
+	}
+	if p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "stored") {
+		gen.Stored = true
+		p.advance()
+	} else if p.is(lexer.IDENT) && equalASCIIFold(p.tok.Raw, "virtual") {
+		p.advance()
+	}
+	return gen, nil
+}
+
+// parseDeferrable consumes "DEFERRABLE [INITIALLY DEFERRED|IMMEDIATE]" and
+// reports whether the constraint is checked at commit.
+func (p *Parser) parseDeferrable() (deferred bool) {
+	p.advance() // DEFERRABLE
+	if equalASCIIFold(p.tok.Raw, "initially") {
+		p.advance()
+		deferred = equalASCIIFold(p.tok.Raw, "deferred")
+		p.advance()
+	}
+	return deferred
 }
 
 func (p *Parser) parseDataType() (*ast.DataType, error) {
@@ -2839,7 +2892,7 @@ func (p *Parser) parseDataType() (*ast.DataType, error) {
 		switch p.tok.Type {
 		case lexer.NOT, lexer.NULL_KW, lexer.DEFAULT, lexer.PRIMARY,
 			lexer.UNIQUE, lexer.REFERENCES, lexer.CHECK, lexer.COLLATE,
-			lexer.CONSTRAINT, lexer.AUTO_INCREMENT, lexer.COMMENT_KW:
+			lexer.CONSTRAINT, lexer.AUTO_INCREMENT, lexer.COMMENT_KW, lexer.AS:
 			goto done
 		}
 		if p.is(lexer.IDENT) && (equalASCIIFold(p.tok.Raw, "generated") ||
@@ -2964,10 +3017,19 @@ func (p *Parser) parseTableConstraint() (*ast.TableConstraint, error) {
 		if err != nil {
 			return nil, err
 		}
+		deferred := false
+		if equalASCIIFold(p.tok.Raw, "not") {
+			p.advance()
+			p.parseDeferrable()
+		} else if equalASCIIFold(p.tok.Raw, "deferrable") {
+			deferred = p.parseDeferrable()
+		}
+		ref.Deferred = deferred
 		c.RefTable = ref.Table
 		c.RefCols = ref.Columns
 		c.OnDelete = ref.OnDelete
 		c.OnUpdate = ref.OnUpdate
+		c.RefDeferred = ref.Deferred
 	case lexer.CHECK:
 		p.advance()
 		c.Type = ast.CheckConstraint

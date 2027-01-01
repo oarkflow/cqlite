@@ -1,3 +1,56 @@
+## Unreleased — SQLite compatibility (2027-01-01)
+
+Behaviour changes, now matching SQLite:
+- `ORDER BY`, `min`, `max`, `nullif` and window ordering compare by storage
+  class; text such as `'9'` and `'10'` is no longer compared as numbers.
+- `UNIQUE` treats `'1'`, `'1.0'` and `'01'` as different text, and `7` and `'7'`
+  as different values in an untyped column.
+- Column affinity converts on write: `'5.0'` in an `INTEGER` column is stored as
+  5, and `1.0` in a `TEXT` column as `'1.0'`. Rows already stored keep their old
+  values.
+- Integer arithmetic that overflows returns `REAL` instead of failing.
+
+Added: `UPDATE OR IGNORE/REPLACE`, `DEFERRABLE INITIALLY DEFERRED` foreign keys,
+`SAVEPOINT` outside a transaction, short and untyped generated columns, explicit
+rowids in full-text inserts, and `fts3`/`fts4` (FTS5 query syntax).
+
+Fixed: `timediff()`, `total_changes()` resetting after a schema change,
+`quote()` of number-like text, and rowid lookups missing a row that had moved to
+a deleted row's id.
+
+Memory use on large tables:
+- `Close` releases the tables, even while statements or handles still refer to
+  the database.
+- Reopening decodes checkpoint segments as it reads them, without holding
+  their records or pages.
+- Index leaves filled in ascending order stay full instead of half empty.
+- With a memory limit, a database that stays over it no longer copies its
+  trees after every statement.
+- Rows of tables with a text primary key, `UNIQUE`, `CHECK` or foreign keys
+  are kept once, not as both an array and a map. Loading 1M such rows peaks
+  near 0.9 GB instead of 1.4 GB, and they can now spill under a memory limit.
+- Index builds spill as they go under a memory limit.
+- The spill file reuses the space of rewritten rows and index leaves.
+- Under a memory limit, statements no longer slow down as a database stays
+  open: each one left another GC cleanup behind on the index trees.
+- Faster updates, above all under a memory limit: rows are handled in blocks
+  of 128 instead of 256, and a commit no longer copies the table's whole block
+  list.
+- Security: an encrypted database no longer leaves plaintext on disk. Saved
+  index files held index keys unencrypted; they are no longer written, and
+  existing ones are removed on open. The temporary spill file used under a
+  memory limit is now encrypted.
+- New DSN option `memory_limit` (bytes).
+- A rowid deleted and reused across delta segments was loaded twice.
+
+Fixed, foreign keys and integrity:
+- Deleting or updating a parent whose child table was still only in the
+  checkpoint did not see the children, leaving orphan rows.
+- A child insert was refused when its parent had been inserted with bound
+  parameters earlier in the same transaction.
+- `PRAGMA integrity_check` reported deleted rows in delta segments as
+  corruption.
+
 ## Unreleased — primary key lookups, range scans and deletes (2027-01-01)
 
 - A column-level `PRIMARY KEY` or `UNIQUE` column (binary collation) now has an

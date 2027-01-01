@@ -2399,7 +2399,7 @@ func TestManualCheckpointWritesPagerBeforeClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if table.Rows.Len() != 1 || table.Rows.At(0).Values["msg"] != "committed" {
+	if table.Rows.Len() != 1 || rowColumn(d.state.Catalog.Tables["manual_pages"], table.Rows.At(0), "msg") != "committed" {
 		t.Fatalf("pager table rows = %#v", table.Rows.Slice())
 	}
 	if d.checkpointed != d.applied {

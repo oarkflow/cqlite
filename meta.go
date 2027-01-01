@@ -329,6 +329,11 @@ func (d *DB) Rekey(newKey []byte, newPassphrase string) error {
 		return err
 	}
 	_ = os.Remove(d.prevWALPath())
+	// A database that was unencrypted until now may have saved index files.
+	// (Its spill file, if any, stays in the clear until the handle is closed.)
+	if err := d.removeSidecars(); err != nil {
+		return err
+	}
 	encoded, err := json.MarshalIndent(d.meta, "", "  ")
 	if err != nil {
 		return err

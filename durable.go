@@ -677,7 +677,6 @@ func (d *DB) directClaim(ctx context.Context, group string, cands, park []claimC
 				data.stageRow(tbl, rowVersion{
 					RowID:   rowid,
 					Pos:     posVals,
-					Values:  map[string]any{"grp": group, "event_id": c.id, "attempts": int64(1), "claimed_until": until, "done": int64(0), "dead": int64(0), "last_error": nil},
 					Created: s.NextTx,
 				})
 				won[c.id] = true
@@ -1100,7 +1099,6 @@ func (d *DB) directSetGroupLow(ctx context.Context, group, topic string, low int
 			gdata.stageRow(gtbl, rowVersion{
 				RowID:   rowid,
 				Pos:     posVals,
-				Values:  map[string]any{"grp": group, "topic": topic, "low": low},
 				Created: s.NextTx,
 			})
 		} else {

@@ -164,3 +164,5 @@ func TestOnlyUnownedLeavesSpill(t *testing.T) {
 	}
 	tr.PutInt64(7, 7000) // a write after a seal copies the path (and reloads a leaf)
 }
+
+func (m *fakeMgr) Release(spill.Extent) {}

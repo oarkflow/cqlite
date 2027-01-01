@@ -39,6 +39,7 @@ func TestRowVersionMaintainsSchemaPositionedValues(t *testing.T) {
 	if len(pos) != 3 || pos[0] != int64(1) || pos[1] != "Ada" || pos[2] != int64(7) {
 		t.Fatalf("positioned values = %#v", pos)
 	}
+	row.ensureValues(schema)
 	row.Values["score"] = int64(8)
 	row.syncPositioned(schema)
 	pos = row.positionedValues()
@@ -75,8 +76,8 @@ func TestStoredRowVersionKeepsNonUniqueIndexedRowsPositional(t *testing.T) {
 	}
 	unique := *schema
 	unique.Indexes = []catalog.Index{{Name: "items_name_unique", Columns: []string{"name"}, Unique: true}}
-	if got := storedRowVersion(&unique, 8, map[string]any{"id": int64(8), "name": "Grace"}, 1); got.Values == nil {
-		t.Fatal("unique-index row must retain map for commit-time revalidation")
+	if got := storedRowVersion(&unique, 8, map[string]any{"id": int64(8), "name": "Grace"}, 1); got.Values != nil || rowValuesOf(&unique, got)["name"] != "Grace" {
+		t.Fatalf("unique-index row must be positional and still readable: %#v", got)
 	}
 }
 

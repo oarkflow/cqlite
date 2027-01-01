@@ -290,11 +290,10 @@ func fastDirectDML(s *persistedState, stmt ast.Statement, args []any) (Result, b
 		return Result{}, true, err
 	}
 	data.copyRow(pos)
-	if data.Rows.Ref(pos).Values == nil {
-		data.Rows.Mut(pos).Values = positionedToValues(t, data.Rows.Ref(pos).positionedValues())
-	}
-	data.Rows.Ref(pos).Values[col.Name] = cv
-	data.Rows.Ref(pos).syncPositioned(t)
+	row := data.Rows.Mut(pos)
+	row.ensureValues(t)
+	row.Values[col.Name] = cv
+	row.syncPositioned(t)
 	return Result{RowsAffected: 1}, true, nil
 }
 
@@ -996,7 +995,7 @@ func validateInsertFast(s *persistedState, t *catalog.Table, data *tableData, va
 	}
 	if s.Pragmas.ForeignKeys {
 		for _, fk := range t.ForeignKeys {
-			if err := validateForeignKey(s, fk, values); err != nil {
+			if err := validateForeignKey(s, t, fk, values); err != nil {
 				return err
 			}
 		}
@@ -2086,6 +2085,7 @@ func execCreateTable(s *persistedState, st *ast.CreateTableStmt, strict bool, ra
 				RefColumns: refCols,
 				OnDelete:   refAction(col.References.OnDelete),
 				OnUpdate:   refAction(col.References.OnUpdate),
+				Deferred:   col.References.Deferred,
 			}
 			t.ForeignKeys = append(t.ForeignKeys, *c.References)
 		}
@@ -2124,6 +2124,7 @@ func execCreateTable(s *persistedState, st *ast.CreateTableStmt, strict bool, ra
 				RefColumns: refCols,
 				OnDelete:   refAction(tc.OnDelete),
 				OnUpdate:   refAction(tc.OnUpdate),
+				Deferred:   tc.RefDeferred,
 			})
 			continue
 		}
@@ -2721,7 +2722,7 @@ func validateUniqueIndexExisting(s *persistedState, t *catalog.Table, data *tabl
 		if left.Deleted != 0 {
 			continue
 		}
-		leftIncluded, err := partialIndexIncludesRow(s, idx, left.Values)
+		leftIncluded, err := partialIndexIncludesRow(s, idx, rowValuesOf(t, left))
 		if err != nil {
 			return err
 		}
@@ -2733,7 +2734,7 @@ func validateUniqueIndexExisting(s *persistedState, t *catalog.Table, data *tabl
 			if right.Deleted != 0 {
 				continue
 			}
-			rightIncluded, err := partialIndexIncludesRow(s, idx, right.Values)
+			rightIncluded, err := partialIndexIncludesRow(s, idx, rowValuesOf(t, right))
 			if err != nil {
 				return err
 			}
@@ -3663,7 +3664,7 @@ func deleteReplaceConflicts(s *persistedState, t *catalog.Table, data *tableData
 		if row.Deleted != 0 {
 			continue
 		}
-		if rowConflictsForReplace(s, t, row.Values, incoming) {
+		if rowConflictsForReplace(s, t, rowValuesOf(t, *row), incoming) {
 			data.copyRow(i)
 			row = data.Rows.Ref(i)
 			row.Deleted = s.NextTx
@@ -3785,7 +3786,11 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		}
 		where = nil // already decided against the unmodified table
 	}
-	changed := false
+	changed, replaced := false, false
+	if st.Conflict == "replace" {
+		// Rows staged by earlier fast-path inserts can be replaced too.
+		s.materializePending()
+	}
 	runtimeTouched := updateTouchesRuntime(t, st.Set)
 	// Rowids this statement has handed out and given up, so a key moved onto
 	// another row's is refused (the runtime tree is only rebuilt afterwards).
@@ -3872,8 +3877,30 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 			}
 			next[col.Name] = cv
 		}
-		if err := validateRowFrom(s, t, data, next, row.RowID, row.Values); err != nil {
-			return Result{}, err
+		err := validateRowFrom(s, t, data, next, row.RowID, row.Values)
+		if err == nil && st.Conflict != "" {
+			// A taken rowid is a conflict too; find it before changing the row.
+			if pk := integerPrimaryKeyColumn(t); pk != "" && !t.WithoutRowID {
+				if id, ok := asInt(next[pk]); ok && id != row.RowID {
+					err = checkRowIDFree(t, data, i, id, movedTo, vacated, pk)
+				}
+			}
+		}
+		if err != nil {
+			switch st.Conflict {
+			case "ignore":
+				continue
+			case "replace":
+				if !replaceOtherRows(s, t, data, next, i) {
+					return Result{}, err
+				}
+				replaced = true
+				if err := validateRowFrom(s, t, data, next, row.RowID, row.Values); err != nil {
+					return Result{}, err
+				}
+			default:
+				return Result{}, err
+			}
 		}
 		if s.Pragmas.ForeignKeys {
 			if err := applyUpdateReferences(s, t.Name, row.Values, next); err != nil {
@@ -3936,12 +3963,28 @@ func execUpdate(s *persistedState, st *ast.UpdateStmt, args []any) (Result, erro
 		}
 		collectReturning(s, t, st.Returning, next, row.RowID)
 	}
-	if changed && runtimeTouched {
+	if replaced {
+		data.rebuildRuntime(t)
+	} else if changed && runtimeTouched {
 		if (len(moved) > 0 && !data.moveRowIDs(moved)) || !data.reindexRows(t, reindex) {
 			data.rebuildRuntime(t)
 		}
 	}
 	return Result{RowsAffected: affected}, nil
+}
+
+// replaceOtherRows deletes, for UPDATE OR REPLACE, every row other than self
+// that collides with incoming on a unique constraint.
+func replaceOtherRows(s *persistedState, t *catalog.Table, data *tableData, incoming map[string]any, self int) (deleted bool) {
+	for i := range data.Rows.Len() {
+		row := data.Rows.At(i)
+		if i != self && row.Deleted == 0 && rowConflictsForReplace(s, t, rowValuesOf(t, row), incoming) {
+			data.copyRow(i)
+			data.Rows.Mut(i).Deleted = s.NextTx
+			deleted = true
+		}
+	}
+	return deleted
 }
 
 // checkRowIDFree refuses moving the row at pos to rowid id when another live
@@ -4230,21 +4273,27 @@ func validateDeleteReferences(s *persistedState, table string, old map[string]an
 			if len(refCols) != len(fk.Columns) {
 				return errors.New("foreign key mismatch")
 			}
-			childData := s.Tables[child.Name]
+			childData, err := allRows(s, child)
+			if err != nil {
+				return err
+			}
 			for i := range childData.Rows.Len() {
 				row := childData.Rows.Ref(i)
 				if row.Deleted != 0 {
 					continue
 				}
+				values := rowValuesOf(child, childData.Rows.At(i))
 				match := true
 				for i, refCol := range refCols {
-					match = match && reflect.DeepEqual(row.Values[fk.Columns[i]], old[refCol])
+					match = match && reflect.DeepEqual(values[fk.Columns[i]], old[refCol])
 				}
 				if match {
 					childData.copyRow(i)
 					row = childData.Rows.Ref(i)
+					row.ensureValues(child)
 					switch fk.OnDelete {
 					case "cascade":
+						row.syncPositioned(child)
 						row.Deleted = s.NextTx
 					case "set null":
 						for _, col := range fk.Columns {
@@ -4257,12 +4306,15 @@ func validateDeleteReferences(s *persistedState, table string, old map[string]an
 								row.Values[col] = def.Default
 							}
 						}
+						values := row.Values
 						row.syncPositioned(child)
-						if err := validateRow(s, child, childData, row.Values, row.RowID); err != nil {
+						if err := validateRow(s, child, childData, values, row.RowID); err != nil {
 							return err
 						}
 					default:
-						return errors.New("foreign key constraint failed")
+						if fk.OnDelete == "restrict" || !deferForeignKey(s, child, fk, old, refCols) {
+							return errForeignKey
+						}
 					}
 				}
 			}
@@ -4295,21 +4347,26 @@ func applyUpdateReferences(s *persistedState, table string, old, next map[string
 			if !changed {
 				continue
 			}
-			childData := s.Tables[child.Name]
+			childData, err := allRows(s, child)
+			if err != nil {
+				return err
+			}
 			for i := range childData.Rows.Len() {
 				row := childData.Rows.Ref(i)
 				if row.Deleted != 0 {
 					continue
 				}
+				values := rowValuesOf(child, childData.Rows.At(i))
 				match := true
 				for i, refCol := range refCols {
-					match = match && reflect.DeepEqual(row.Values[fk.Columns[i]], old[refCol])
+					match = match && reflect.DeepEqual(values[fk.Columns[i]], old[refCol])
 				}
 				if !match {
 					continue
 				}
 				childData.copyRow(i)
 				row = childData.Rows.Ref(i)
+				row.ensureValues(child)
 				switch fk.OnUpdate {
 				case "cascade":
 					for i, refCol := range refCols {
@@ -4327,12 +4384,15 @@ func applyUpdateReferences(s *persistedState, table string, old, next map[string
 							row.Values[col] = def.Default
 						}
 					}
+					values := row.Values
 					row.syncPositioned(child)
-					if err := validateRow(s, child, childData, row.Values, row.RowID); err != nil {
+					if err := validateRow(s, child, childData, values, row.RowID); err != nil {
 						return err
 					}
 				default:
-					return errors.New("foreign key constraint failed")
+					if fk.OnUpdate == "restrict" || !deferForeignKey(s, child, fk, old, refCols) {
+						return errForeignKey
+					}
 				}
 			}
 		}
@@ -4476,6 +4536,9 @@ func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any
 				return nil, false, nil
 			}
 			sp.collation = strings.ToUpper(col.Collation)
+			if storesDecimalText(col) {
+				sp.collation = decimalCollation
+			}
 		}
 		if column.Alias != nil {
 			cols[i] = column.Alias.Unquoted
@@ -4646,7 +4709,7 @@ func finishAggregated(s *persistedState, st *ast.SelectStmt, tables []*catalog.T
 					lv, _ = evalExprState(s, item.Expr, li, &binder{args: args})
 					rv, _ = evalExprState(s, item.Expr, lj, &binder{args: args})
 				}
-				c := orderCompare(lv, rv, item, collationForExpr(tables, item.Expr))
+				c := orderCompare(lv, rv, item, orderCollation(tables, item.Expr))
 				if c == 0 {
 					continue
 				}
@@ -4980,7 +5043,7 @@ func sortProjectedRows(s *persistedState, st *ast.SelectStmt, tables []*catalog.
 		for _, item := range st.OrderBy {
 			lv := termValue(item, a)
 			rv := termValue(item, b)
-			c := orderCompare(lv, rv, item, collationForExpr(tables, item.Expr))
+			c := orderCompare(lv, rv, item, orderCollation(tables, item.Expr))
 			if c == 0 {
 				continue
 			}
@@ -7345,6 +7408,15 @@ func collationForExpr(tables []*catalog.Table, expr ast.Expr) string {
 	return "BINARY"
 }
 
+// orderCollation is collationForExpr for ordering (ORDER BY, min, max), which
+// also compares decimal text by value.
+func orderCollation(tables []*catalog.Table, expr ast.Expr) string {
+	if c, ok := lookupColumn(tables, expr); ok && storesDecimalText(c) {
+		return decimalCollation
+	}
+	return collationForExpr(tables, expr)
+}
+
 type qualifiedColumnRef struct {
 	table string
 	col   string
@@ -7795,12 +7867,12 @@ func validateRowFrom(s *persistedState, t *catalog.Table, data *tableData, value
 				continue
 			}
 			for _, row := range data.Rows.All() {
-				if row.Deleted == 0 && row.RowID != self && valuesEqual(row.Values[col.Name], v, col.Collation) {
+				if row.Deleted == 0 && row.RowID != self && valuesEqual(rowColumn(t, row, col.Name), v, col.Collation) {
 					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, col.Name)
 				}
 			}
 			for _, row := range data.Pending {
-				if row.Deleted == 0 && row.RowID != self && valuesEqual(row.Values[col.Name], v, col.Collation) {
+				if row.Deleted == 0 && row.RowID != self && valuesEqual(rowColumn(t, row, col.Name), v, col.Collation) {
 					return fmt.Errorf("unique constraint failed: %s.%s", t.Name, col.Name)
 				}
 			}
@@ -7844,7 +7916,7 @@ func validateRowFrom(s *persistedState, t *catalog.Table, data *tableData, value
 	}
 	if s.Pragmas.ForeignKeys {
 		for _, fk := range t.ForeignKeys {
-			if err := validateForeignKey(s, fk, values); err != nil {
+			if err := validateForeignKey(s, t, fk, values); err != nil {
 				return err
 			}
 		}
@@ -7901,12 +7973,23 @@ func evalCheckExpression(expr string, values map[string]any) (bool, error) {
 	return truthy(v), nil
 }
 
-func validateForeignKey(s *persistedState, fk catalog.ForeignKey, values map[string]any) error {
+func validateForeignKey(s *persistedState, child *catalog.Table, fk catalog.ForeignKey, values map[string]any) error {
+	err := findForeignKeyParent(s, fk, values)
+	if errors.Is(err, errForeignKey) && deferForeignKey(s, child, fk, values, fk.Columns) {
+		return nil
+	}
+	return err
+}
+
+func findForeignKeyParent(s *persistedState, fk catalog.ForeignKey, values map[string]any) error {
 	refTable, ok := s.Catalog.Table(fk.RefTable)
 	if !ok {
 		return fmt.Errorf("foreign key mismatch: missing table %s", fk.RefTable)
 	}
-	refData := s.Tables[refTable.Name]
+	refData, err := allRows(s, refTable)
+	if err != nil {
+		return err
+	}
 	refCols := resolveFKColumns(refTable, fk.RefColumns)
 	if len(refCols) != len(fk.Columns) {
 		return errors.New("foreign key mismatch")
@@ -7928,7 +8011,91 @@ func validateForeignKey(s *persistedState, fk catalog.ForeignKey, values map[str
 			return nil
 		}
 	}
-	return errors.New("foreign key constraint failed")
+	return errForeignKey
+}
+
+var errForeignKey = errors.New("foreign key constraint failed")
+
+// allRows returns t's data with every row in Rows: a table not yet loaded
+// from its checkpoint, or with inserts still staged, would otherwise look
+// empty or short to a foreign-key scan.
+func allRows(s *persistedState, t *catalog.Table) (*tableData, error) {
+	data := s.Tables[t.Name]
+	if data == nil {
+		return &tableData{}, nil
+	}
+	if len(data.lazyRecords) > 0 || data.lazyPath != "" {
+		data.materializePending(t)
+		data.prepareIndexSidecar(t)
+		if err := data.materializeLazy(t); err != nil {
+			return nil, err
+		}
+		data.rebuildRuntime(t)
+	}
+	data.materializePending(t)
+	return data, nil
+}
+
+// deferredKey is a child key that had no parent when it was last checked.
+type deferredKey struct {
+	table  string
+	fk     catalog.ForeignKey
+	values []any
+}
+
+// deferForeignKey postpones a violation to commit when the key allows it. The
+// key's values are values[from[i]].
+func deferForeignKey(s *persistedState, child *catalog.Table, fk catalog.ForeignKey, values map[string]any, from []string) bool {
+	if !fk.Deferred || s.deferred == nil || child == nil {
+		return false
+	}
+	k := deferredKey{table: child.Name, fk: fk, values: make([]any, len(from))}
+	for i, col := range from {
+		k.values[i] = values[col]
+	}
+	*s.deferred = append(*s.deferred, k)
+	return true
+}
+
+// checkDeferredKeys fails when a postponed key still has a child row and no
+// parent.
+func (t *Tx) checkDeferredKeys() error {
+	s := &t.writes
+	if s.deferred == nil || len(*s.deferred) == 0 {
+		return nil
+	}
+	t.flushPendingInsertLogs()
+	s.materializePending()
+	for _, k := range *s.deferred {
+		child, ok := s.Catalog.Table(k.table)
+		if !ok {
+			continue
+		}
+		data := s.Tables[child.Name]
+		for i := range data.Rows.Len() {
+			row := data.Rows.At(i)
+			if row.Deleted != 0 {
+				continue
+			}
+			values := make(map[string]any, len(k.fk.Columns))
+			match := true
+			for j, col := range k.fk.Columns {
+				v := rowColumn(child, row, col)
+				values[col] = v
+				match = match && reflect.DeepEqual(v, k.values[j])
+			}
+			if match {
+				if err := findForeignKeyParent(s, k.fk, values); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	// The statements would fail if replayed without this deferral, so log the
+	// row changes instead.
+	t.markDirect()
+	return nil
 }
 
 func resolveFKColumns(t *catalog.Table, cols []string) []string {
@@ -8096,21 +8263,16 @@ func applyAffinity(col catalog.Column, v any) any {
 		return nil
 	}
 	switch col.Type {
-	case catalog.Integer:
-		if _, ok := v.(int64); ok {
-			return v
-		}
-		if _, ok := v.(int); ok {
-			return v
-		}
-		if i, ok := asInt(v); ok {
-			return i
+	case catalog.Integer, catalog.Numeric:
+		if n, ok := affinityNumber(v); ok {
+			if f, isReal := n.(float64); isReal && f == math.Trunc(f) && f >= math.MinInt64 && f < math.MaxInt64 {
+				return int64(f)
+			}
+			return n
 		}
 	case catalog.Real:
-		if _, ok := v.(float64); ok {
-			return v
-		}
-		if f, ok := asFloat(v); ok {
+		if n, ok := affinityNumber(v); ok {
+			f, _ := asFloat(n)
 			return f
 		}
 	case catalog.Text, catalog.JSON:
@@ -8120,23 +8282,29 @@ func applyAffinity(col catalog.Column, v any) any {
 		case []byte:
 			return string(x)
 		default:
-			return fmt.Sprint(v)
-		}
-	case catalog.Numeric:
-		if _, ok := v.(int64); ok {
-			return v
-		}
-		if _, ok := v.(float64); ok {
-			return v
-		}
-		if i, ok := asInt(v); ok {
-			return i
-		}
-		if f, ok := asFloat(v); ok {
-			return f
+			return sqliteText(v)
 		}
 	}
 	return v
+}
+
+// affinityNumber reads v as a number the way SQLite's column affinity does:
+// text converts only when all of it is a decimal number.
+func affinityNumber(v any) (any, bool) {
+	switch x := v.(type) {
+	case int64, float64:
+		return x, true
+	case int:
+		return int64(x), true
+	case bool:
+		i, _ := asInt(x)
+		return i, true
+	case string:
+		return wellFormedNumber(x)
+	case json.Number:
+		return wellFormedNumber(string(x))
+	}
+	return nil, false
 }
 
 type binder struct {
@@ -9021,10 +9189,7 @@ func orderCompare(lv, rv any, item ast.OrderByItem, collation string) int {
 	if lv == nil || rv == nil {
 		return compareForSort(lv, rv, item.Desc, item.NullsFirst)
 	}
-	c, ok := compareValues(lv, rv, collation)
-	if !ok {
-		c, _ = compareSQLite(lv, rv, collation)
-	}
+	c, _ := compareSQLite(lv, rv, collation)
 	if item.Desc {
 		return -c
 	}
@@ -9123,34 +9288,10 @@ func evalBinaryCollate(left, right any, op lexer.TokenType, collate string) (any
 	return nil, fmt.Errorf("unsupported binary operator: %s", op)
 }
 
+// compareValues compares two values as SQLite does: by storage class, with no
+// text-to-number conversion (affinity is applied when values are stored).
 func compareValues(left, right any, collate string) (int, bool) {
-	if left == nil || right == nil {
-		return 0, false
-	}
-	lf, lok := asFloat(left)
-	rf, rok := asFloat(right)
-	if lok && rok {
-		switch {
-		case lf < rf:
-			return -1, true
-		case lf > rf:
-			return 1, true
-		default:
-			return 0, true
-		}
-	}
-	ls, lok := left.(string)
-	rs, rok := right.(string)
-	if lok && rok {
-		switch strings.ToUpper(collate) {
-		case "NOCASE":
-			ls, rs = strings.ToLower(ls), strings.ToLower(rs)
-		case "RTRIM":
-			ls, rs = strings.TrimRight(ls, " "), strings.TrimRight(rs, " ")
-		}
-		return strings.Compare(ls, rs), true
-	}
-	return 0, false
+	return compareSQLite(left, right, collate)
 }
 
 func valuesEqual(left, right any, collate string) bool {
@@ -9611,7 +9752,7 @@ func arithmetic(left, right any, op lexer.TokenType) (any, error) {
 			li, _ := asInt(left)
 			ri, _ := asInt(right)
 			if (ri > 0 && li > math.MaxInt64-ri) || (ri < 0 && li < math.MinInt64-ri) {
-				return nil, errors.New("integer overflow")
+				return lf + rf, nil // SQLite falls back to REAL
 			}
 			return li + ri, nil
 		}
@@ -9621,7 +9762,7 @@ func arithmetic(left, right any, op lexer.TokenType) (any, error) {
 			li, _ := asInt(left)
 			ri, _ := asInt(right)
 			if (ri < 0 && li > math.MaxInt64+ri) || (ri > 0 && li < math.MinInt64+ri) {
-				return nil, errors.New("integer overflow")
+				return lf - rf, nil
 			}
 			return li - ri, nil
 		}
@@ -9630,13 +9771,11 @@ func arithmetic(left, right any, op lexer.TokenType) (any, error) {
 		if bothInt {
 			li, _ := asInt(left)
 			ri, _ := asInt(right)
-			if li != 0 && ri != 0 {
-				p := li * ri
-				if p/ri != li {
-					return nil, errors.New("integer overflow")
-				}
+			p := li * ri
+			if li != 0 && (p/li != ri || li == -1 && ri == math.MinInt64) {
+				return lf * rf, nil
 			}
-			return li * ri, nil
+			return p, nil
 		}
 		return lf * rf, nil
 	case lexer.SLASH:
@@ -9648,6 +9787,9 @@ func arithmetic(left, right any, op lexer.TokenType) (any, error) {
 			ri, _ := asInt(right)
 			if ri == 0 {
 				return nil, nil
+			}
+			if ri == -1 && li == math.MinInt64 {
+				return lf / rf, nil
 			}
 			// SQLite truncates integer division toward zero.
 			q := li / ri
@@ -9680,7 +9822,7 @@ func negateNumeric(v any) (any, error) {
 			return nil, errors.New("unary minus requires a numeric value")
 		}
 		if i == math.MinInt64 {
-			return nil, errors.New("integer overflow")
+			return -float64(i), nil
 		}
 		return -i, nil
 	}
@@ -10660,7 +10802,7 @@ func evalAggregateExpr(s *persistedState, expr ast.Expr, group []rowContext, arg
 				best = v
 				continue
 			}
-			c, ok := compareValues(v, best, "BINARY")
+			c, ok := compareValues(v, best, orderCollation(s.currentTables, fn.Args[0]))
 			if ok && ((name == "min" && c < 0) || (name == "max" && c > 0)) {
 				best = v
 			}

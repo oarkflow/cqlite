@@ -116,6 +116,21 @@ func (p *Pager) Read(id page.ID) (page.Page, error) {
 	return pg, nil
 }
 
+// readUncached reads a page into raw for a sequential pass: it neither fills
+// the page cache nor allocates. The page's Data is valid until raw is reused.
+func (p *Pager) readUncached(id page.ID, raw []byte) (page.Page, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, err := p.file.ReadAt(raw, int64(id-1)*int64(p.pageSize)); err != nil {
+		return page.Page{}, err
+	}
+	pg, err := page.DecodeInPlace(raw)
+	if err == nil && pg.ID != id {
+		err = errors.New("page id mismatch")
+	}
+	return pg, err
+}
+
 func (p *Pager) Write(pg page.Page) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

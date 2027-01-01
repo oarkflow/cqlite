@@ -22,6 +22,7 @@ type leafSpill struct {
 	onDisk  bool
 	dirty   bool
 	loc     spill.Extent
+	box     *spill.Extent // loc, for the cleanup that releases it
 	ref     atomic.Bool
 	noSpill atomic.Bool
 	order   int
@@ -144,6 +145,14 @@ func (n *node) Evict() bool {
 		if err := l.sp.WriteBlob(&l.loc, encodeLeaf(d)); err != nil {
 			return false
 		}
+		if l.box == nil {
+			// The cleanup must not refer to l, so it reads the extent from a
+			// box that follows it.
+			l.box = new(spill.Extent)
+			sp := l.sp
+			runtime.AddCleanup(l, func(box *spill.Extent) { sp.Release(*box) }, l.box)
+		}
+		*l.box = l.loc
 		l.onDisk, l.dirty = true, false
 	}
 	n.d.Store(nil)

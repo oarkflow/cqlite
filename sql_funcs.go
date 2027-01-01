@@ -706,6 +706,8 @@ func sqlQuote(v any) string {
 			return "1"
 		}
 		return "0"
+	case string:
+		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
 	case []byte:
 		return "X'" + strings.ToUpper(hex.EncodeToString(x)) + "'"
 	}

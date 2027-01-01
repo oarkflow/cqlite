@@ -36,10 +36,7 @@ type Tree struct {
 	root     *node
 	intArena []byte
 	sp       spill.Manager
-	// pred and flagged record whether any key ever inserted satisfies pred
-	// (see Ever).
-	pred    func([]byte) bool
-	flagged bool
+	owned    *atomic.Uint64 // the id the cleanup retires, once the tree is gone
 }
 
 type node struct {
@@ -98,8 +95,14 @@ func (t *Tree) claim() {
 		return
 	}
 	t.sp.Claim(t.id)
-	sp, id := t.sp, t.id
-	runtime.AddCleanup(t, func(struct{}) { sp.Retire(id) }, struct{}{})
+	// One cleanup for the tree's life, whatever ids it goes through: a
+	// cleanup per id piled up on a long-lived tree, each one slower to add.
+	if t.owned == nil {
+		t.owned = new(atomic.Uint64)
+		sp := t.sp
+		runtime.AddCleanup(t, func(id *atomic.Uint64) { sp.Retire(id.Load()) }, t.owned)
+	}
+	t.owned.Store(t.id)
 }
 
 // reid gives the tree a fresh id: every node it owned becomes immutable.
@@ -144,7 +147,6 @@ func (t *Tree) ForkInto(f *Tree) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f.order, f.root, f.id, f.sp = t.order, t.root, treeIDs.Add(1), t.sp
-	f.pred, f.flagged = t.pred, t.flagged
 	f.claim()
 	t.reid()
 }
@@ -469,9 +471,6 @@ func (t *Tree) insert(n *node, key, value []byte) *splitResult {
 			t.markDirty(n)
 			return nil
 		}
-		if t.pred != nil && !t.flagged {
-			t.flagged = t.pred(key)
-		}
 		if pos == len(ld.keys) {
 			// Monotonic inserts are common for rowids. Appending avoids copying
 			// the existing leaf on every insert while preserving the general
@@ -487,7 +486,13 @@ func (t *Tree) insert(n *node, key, value []byte) *splitResult {
 		if len(ld.keys) <= t.order {
 			return nil
 		}
-		return t.splitLeaf(n, ld)
+		mid := len(ld.keys) / 2
+		if pos == len(ld.keys)-1 && n == t.lastLeaf() {
+			// Ascending inserts never come back to the left half: leave it
+			// full rather than half empty for good.
+			mid = len(ld.keys) - 1
+		}
+		return t.splitLeaf(n, ld, mid)
 	}
 	pos := childPos(n.keys, key)
 	n.children[pos] = t.own(n.children[pos])
@@ -508,8 +513,16 @@ func (t *Tree) insert(n *node, key, value []byte) *splitResult {
 	return splitInternal(n, t.order, t.id)
 }
 
-func (t *Tree) splitLeaf(left *node, ld *leafData) *splitResult {
-	mid := len(ld.keys) / 2
+// lastLeaf returns the leaf holding the largest keys.
+func (t *Tree) lastLeaf() *node {
+	n := t.root
+	for !n.leaf {
+		n = n.children[len(n.children)-1]
+	}
+	return n
+}
+
+func (t *Tree) splitLeaf(left *node, ld *leafData, mid int) *splitResult {
 	keys := make([][]byte, len(ld.keys)-mid, t.order+1)
 	copy(keys, ld.keys[mid:])
 	values := make([][]byte, len(ld.values)-mid, t.order+1)
@@ -653,25 +666,4 @@ func (t *Tree) reverse(n *node, start, end []byte, fn func(key, value []byte) bo
 		}
 	}
 	return true
-}
-
-// Ever reports whether the tree has held a key satisfying pred. The first call
-// scans the tree; later inserts keep the answer current. It stays true after
-// such a key is deleted, and a tree serves only one predicate.
-func (t *Tree) Ever(pred func(key []byte) bool) bool {
-	t.mu.RLock()
-	known, flagged := t.pred != nil, t.flagged
-	t.mu.RUnlock()
-	if known {
-		return flagged
-	}
-	found := false
-	t.ViewScan(nil, nil, func(key, _ []byte) bool {
-		found = pred(key)
-		return !found
-	})
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.pred, t.flagged = pred, t.flagged || found
-	return t.flagged
 }

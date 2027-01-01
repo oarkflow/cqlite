@@ -30,6 +30,7 @@ import (
 )
 
 type DB struct {
+	counters     connStats // changes(), total_changes(), last_insert_rowid()
 	mu           sync.RWMutex
 	writeGate    chan struct{}
 	path         string
@@ -49,7 +50,10 @@ type DB struct {
 	explicitMu   sync.Mutex
 	returningMu  sync.Mutex // serializes RETURNING capture (shared state slot)
 	explicitTx   *Tx
-	hasAttached  atomic.Bool
+	// savepointTx marks an explicitTx opened by SAVEPOINT: releasing the
+	// outermost savepoint commits it.
+	savepointTx bool
+	hasAttached atomic.Bool
 	// flags holds hot-path switches of the modern layer (query stats on,
 	// policy enforcement overridden/on) so a statement checks one atomic word.
 	flags atomic.Uint32
@@ -280,6 +284,16 @@ func openWithPath(path string, opts Options) (*DB, error) {
 		dirtyTables:  make(map[string]bool),
 	}
 	d.writeGate <- struct{}{}
+	if len(key) > 0 && !opts.ReadOnly {
+		// Earlier versions saved index files unencrypted: remove them.
+		if err := d.removeSidecars(); err != nil {
+			_ = log.Close()
+			_ = pg.Close()
+			_ = releaseDatabaseLock(lock)
+			cleanup()
+			return nil, err
+		}
+	}
 	if opts.MemoryLimit == 0 {
 		opts.MemoryLimit = defaultMemoryLimit
 	}
@@ -291,6 +305,16 @@ func openWithPath(path string, opts Options) (*DB, error) {
 			_ = releaseDatabaseLock(lock)
 			cleanup()
 			return nil, err
+		}
+		if len(key) > 0 {
+			if err := mgr.encryptSpill(); err != nil {
+				_ = mgr.Close()
+				_ = log.Close()
+				_ = pg.Close()
+				_ = releaseDatabaseLock(lock)
+				cleanup()
+				return nil, err
+			}
 		}
 		d.mgr = mgr
 		d.state.mgr = mgr
@@ -602,6 +626,7 @@ func (d *DB) Begin(ctx context.Context, opts TxOptions) (*Tx, error) {
 	baseApplied := d.applied
 	d.mu.Unlock()
 	writes.trackWrites(true)
+	writes.deferred = new([]deferredKey)
 	return &Tx{db: d, tx: d.txmgr.Begin(opts.Isolation), writes: writes, base: base, baseApplied: baseApplied, readOnly: opts.ReadOnly || d.opts.ReadOnly}, nil
 }
 
@@ -689,9 +714,7 @@ func (d *DB) Exec(ctx context.Context, query string, args ...any) (Result, error
 	if err == nil {
 		// Readers copy d.state under d.mu, so publish conn under it too.
 		d.mu.Lock()
-		if d.state.conn == nil {
-			d.state.conn = &connStats{}
-		}
+		d.state.conn = &d.counters
 		conn := d.state.conn
 		d.mu.Unlock()
 		conn.changes.Store(res.RowsAffected)
@@ -1013,7 +1036,7 @@ func (d *DB) execExplicitTransaction(ctx context.Context, query string, args ...
 		if err != nil {
 			return Result{}, true, err
 		}
-		d.explicitTx = tx
+		d.explicitTx, d.savepointTx = tx, false
 		return Result{}, true, nil
 	case "commit":
 		if d.explicitTx == nil {
@@ -1034,9 +1057,21 @@ func (d *DB) execExplicitTransaction(ctx context.Context, query string, args ...
 		return Result{}, true, err
 	case "savepoint", "rollback_to", "release":
 		if d.explicitTx == nil {
-			return Result{}, true, errors.New("no active transaction")
+			if cmd.kind != "savepoint" || cmd.name == "" {
+				return Result{}, true, errors.New("no active transaction")
+			}
+			tx, err := d.Begin(ctx, TxOptions{})
+			if err != nil {
+				return Result{}, true, err
+			}
+			d.explicitTx, d.savepointTx = tx, true
 		}
 		res, err := d.explicitTx.execTransactionCommand(cmd)
+		if err == nil && d.savepointTx && cmd.kind == "release" && len(d.explicitTx.savepoints) == 0 {
+			if err = d.explicitTx.Commit(); err == nil {
+				d.explicitTx, d.savepointTx = nil, false
+			}
+		}
 		return res, true, err
 	default:
 		return Result{}, true, nil
@@ -1582,6 +1617,7 @@ func (d *DB) appendCommitLogLocked(ws commitWriteSet) {
 // write set for this txid, no state diff is needed; otherwise it diffs
 // against before (which may be nil).
 func (d *DB) recordCommitLocked(txid uint64, before *persistedState) {
+	d.state.conn = &d.counters
 	if d.lastWriteSetTx == txid && d.lastWriteSet != nil {
 		tables := d.lastWriteSet
 		d.lastWriteSet, d.lastWriteSetTx = nil, 0
@@ -2028,7 +2064,7 @@ func decodeStateWAL(data []byte) (persistedState, bool, error) {
 			if err != nil {
 				return persistedState{}, true, err
 			}
-			row, err := decodeRowVersion(table, rowData)
+			row, err := decodeRowVersionLazy(table, rowData)
 			if err != nil {
 				return persistedState{}, true, err
 			}
@@ -3119,10 +3155,19 @@ func (d *DB) closeWAL() error {
 	return d.wal.Close()
 }
 
+func (d *DB) dropTables() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.state.Tables = map[string]*tableData{}
+}
+
 func (d *DB) Close() error {
 	if d.closed.Swap(true) {
 		return nil
 	}
+	// Runs last: statements and handles that outlive Close must not keep the
+	// tables in memory.
+	defer d.dropTables()
 	defer d.unmapMarker()
 	defer d.mgr.Close() // after the final checkpoint has read every chunk
 	defer func() {
@@ -3625,6 +3670,7 @@ func (d *DB) commit(ctx context.Context, tx *Tx) error {
 	}
 	tx.writes.materializePending()
 	tx.writes.trackWrites(false)
+	tx.writes.deferred = nil // autocommit statements on this state check at once
 	d.state = tx.writes
 	d.applied = next
 	d.recordCommitLocked(next, beforePtr)
@@ -3677,12 +3723,12 @@ func (d *DB) validatePendingOnly(tx *Tx, revalidateConflicts bool) (bool, error)
 				return false, nil
 			}
 			for _, row := range data.Pending {
-				if row.Values == nil {
+				if canStorePositionally(liveTable) {
 					if err := validateIntegerPrimaryKeyFast(liveTable, liveData, row.RowID, integerPrimaryKeyColumn(liveTable)); err != nil {
 						return false, err
 					}
 				} else {
-					if err := validateInsertFast(&d.state, liveTable, liveData, row.Values, row.RowID); err != nil {
+					if err := validateInsertFast(&d.state, liveTable, liveData, rowValuesOf(liveTable, row), row.RowID); err != nil {
 						return false, err
 					}
 				}
@@ -4216,11 +4262,7 @@ func (d *DB) loadTablePagesWithOptions(name string, schema *catalog.Table, gener
 		table := &tableData{}
 		for _, rec := range records {
 			var row rowVersion
-			if includeValues {
-				row, err = decodeRowVersion(schema, rec.Values)
-			} else {
-				row, err = decodeRowVersionLazy(schema, rec.Values)
-			}
+			row, err = decodeRowVersionLazy(schema, rec.Values)
 			if err != nil {
 				return nil, err
 			}
@@ -4610,6 +4652,9 @@ func (t *Tx) Exec(ctx context.Context, query string, args ...any) (Result, error
 		}
 		return res, fastErr
 	}
+	// A statement that takes the full path may fold staged rows into the
+	// table, so log them first.
+	t.flushPendingInsertLogs()
 	type directResult struct {
 		result Result
 		fast   bool
@@ -4760,6 +4805,9 @@ func (t *Tx) CommitContext(ctx context.Context) error {
 	defer t.db.memSafepoint()
 	if err := t.check(); err != nil {
 		return err
+	}
+	if err := t.checkDeferredKeys(); err != nil {
+		return err // the transaction stays open, as in SQLite
 	}
 	if err := t.db.commit(ctx, t); err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -4958,7 +5006,7 @@ var defaultMemoryLimit int64
 // can be spilled, then evicts until under the limit.
 func (d *DB) memSafepoint() {
 	m := d.mgr
-	if m == nil || !m.over() {
+	if m == nil || !m.due() {
 		return
 	}
 	d.mu.Lock()
@@ -4971,6 +5019,7 @@ func (d *DB) memSafepoint() {
 		}
 	}
 	m.enforce(nil)
+	m.afterSafepoint.Store(m.resident.Load())
 }
 
 // hasFoldPrefix/containsFold avoid case-folding a copy of the whole

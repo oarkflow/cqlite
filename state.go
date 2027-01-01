@@ -147,8 +147,11 @@ type persistedState struct {
 	scanSink    func(vals map[string]any) error
 	scanSinkRef *ast.SimpleTable
 	scanOrder   *scanOrder
-	scanRef     *ast.SimpleTable
-	scanArgs    []any
+	// deferred collects the violations of deferred foreign keys inside a
+	// transaction; nil outside one, where every key is checked at once.
+	deferred *[]deferredKey
+	scanRef  *ast.SimpleTable
+	scanArgs []any
 
 	// outerRows is the correlated-subquery scope stack: each entry is the
 	// outer query row visible inside a subquery. Never serialized.
@@ -255,6 +258,7 @@ func (s persistedState) clone() persistedState {
 		Pragmas:       s.Pragmas,
 		compositeRead: s.compositeRead,
 		mgr:           s.mgr,
+		deferred:      s.deferred,
 	}
 	for name, tbl := range s.Catalog.Tables {
 		cp := *tbl
@@ -290,15 +294,13 @@ func (s persistedState) clone() persistedState {
 		}
 	}
 	// The forked index trees come from one allocation, not one each.
-	trees, chunks := 0, 0
+	trees := 0
 	for _, data := range s.Tables {
 		trees += 1 + len(data.indexes)
-		chunks += len(data.Rows.chunks)
 	}
 	slab := make([]btree.Tree, trees)
-	// Likewise the table headers and their chunk pointers.
+	// Likewise the table headers.
 	tables := make([]tableData, len(s.Tables))
-	chunkSlab := make([]*rowChunk, chunks)
 	fork := func(tr *btree.Tree) *btree.Tree {
 		f := &slab[0]
 		slab = slab[1:]
@@ -306,13 +308,10 @@ func (s persistedState) clone() persistedState {
 		return f
 	}
 	for name, data := range s.Tables {
-		n := len(data.Rows.chunks)
-		into := chunkSlab[:n:n]
-		chunkSlab = chunkSlab[n:]
 		td := &tables[0]
 		tables = tables[1:]
 		*td = tableData{
-			Rows: data.Rows.forkInto(into),
+			Rows: data.Rows.Fork(),
 			// Staged rows are immutable after insertion. Cap the shared slice at
 			// its length so the next append allocates and cannot overwrite another
 			// transaction's pending rows.
@@ -383,12 +382,7 @@ func (s persistedState) cloneWithBase() (writes, base persistedState) {
 	}
 	for name, data := range writes.Tables {
 		td := &tableData{
-			Rows: rowStore{
-				chunks: append([]*rowChunk(nil), data.Rows.chunks...),
-				n:      data.Rows.n,
-				id:     data.Rows.id,
-				mgr:    data.Rows.mgr,
-			},
+			Rows:          data.Rows.alias(),
 			Pending:       data.Pending[:len(data.Pending):len(data.Pending)],
 			baseRows:      data.baseRows,
 			deferRuntime:  true,
@@ -428,12 +422,7 @@ func (s persistedState) snapshotForDiff() persistedState {
 			continue
 		}
 		td := &tableData{
-			Rows: rowStore{
-				chunks: append([]*rowChunk(nil), data.Rows.chunks...),
-				n:      data.Rows.n,
-				id:     data.Rows.id,
-				mgr:    data.Rows.mgr,
-			},
+			Rows:          data.Rows.alias(),
 			Pending:       data.Pending[:len(data.Pending):len(data.Pending)],
 			baseRows:      data.baseRows,
 			deferRuntime:  data.deferRuntime,
@@ -505,7 +494,6 @@ func clonePositionedValues(in []any) []any {
 func newRowVersion(schema *catalog.Table, rowid int64, values map[string]any, created uint64) rowVersion {
 	return rowVersion{
 		RowID:   rowid,
-		Values:  values,
 		Pos:     valuesToPositioned(schema, values),
 		Created: created,
 	}
@@ -549,6 +537,13 @@ func (r *rowVersion) ensurePositioned(schema *catalog.Table) {
 	if len(r.Pos) == len(schema.Columns) {
 		return
 	}
+	if r.Values == nil {
+		// Already positional: pad or trim, never lose the values.
+		pos := make([]any, len(schema.Columns))
+		copy(pos, r.Pos)
+		r.Pos = pos
+		return
+	}
 	r.Pos = valuesToPositioned(schema, r.Values)
 }
 
@@ -584,11 +579,14 @@ func (r rowVersion) positionalAt(idx int) (any, bool) {
 	return nil, false
 }
 
+// syncPositioned moves an edited value map back into Pos. Stored rows keep only
+// the positional form: a map per row would more than double their memory.
 func (r *rowVersion) syncPositioned(schema *catalog.Table) {
-	if schema == nil {
+	if schema == nil || r.Values == nil {
 		return
 	}
 	r.Pos = valuesToPositioned(schema, r.Values)
+	r.Values = nil
 }
 
 func (r *rowVersion) positionedValues() []any {
@@ -838,7 +836,16 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 		t.Rows.Ref(i).ensurePositioned(schema)
 		row = t.Rows.At(i)
 		if !t.rowidsDense {
-			t.addRowIDPosition(row.RowID, i)
+			// A tombstone never takes a rowid over from a live row: an update
+			// can move a live row onto a deleted one's id from further back.
+			taken := false
+			if row.Deleted != 0 {
+				p, ok := t.lookupRowID(row.RowID)
+				taken = ok && t.Rows.At(p).Deleted == 0
+			}
+			if !taken {
+				t.addRowIDPosition(row.RowID, i)
+			}
 		}
 		if row.Deleted != 0 {
 			anyDeleted = true
@@ -852,6 +859,12 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 				t.addIndexPosition(schema, idx, i)
 			}
 		})
+		// Leaves the build still owns cannot spill: hand finished ones to the
+		// memory limit as it goes instead of holding whole indexes.
+		if t.Rows.mgr != nil && i&(1<<13-1) == 1<<13-1 {
+			t.sealTrees()
+			t.Rows.mgr.enforce(nil)
+		}
 	}
 	if w := t.sidecarWrite; w != nil {
 		t.sidecarWrite = nil
@@ -865,8 +878,8 @@ func (t *tableData) materializeLazy(schema *catalog.Table) error {
 	if t == nil || (len(t.lazyRecords) == 0 && t.lazyPath == "") {
 		return nil
 	}
-	if len(t.lazyRecords) == 0 && t.Rows.mgr != nil {
-		// Bounded memory: decode straight into the (spilling) row store.
+	if len(t.lazyRecords) == 0 {
+		// Decode as the pages are read, straight into the row store.
 		pg, err := pager.OpenWithOptions(t.lazyPath, t.lazyPageSize, t.lazyOpts)
 		if err != nil {
 			return err
@@ -892,20 +905,6 @@ func (t *tableData) materializeLazy(schema *catalog.Table) error {
 		return nil
 	}
 	records := t.lazyRecords
-	if len(records) == 0 {
-		pg, err := pager.OpenWithOptions(t.lazyPath, t.lazyPageSize, t.lazyOpts)
-		if err != nil {
-			return err
-		}
-		records, err = pg.ReadRecords()
-		closeErr := pg.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-	}
 	rows := rowStore{mgr: t.Rows.mgr}
 	for _, rec := range records {
 		row, err := decodeRowVersionLazy(schema, rec.Values)
@@ -1013,7 +1012,9 @@ const uniqueColumnPrefix = "\x00uq:"
 // number ('1' = '1.0' = 1), and NOCASE / RTRIM fold text. Anything keyed by
 // this function can therefore stand in for a scan with valuesEqual.
 func valueEqualityKey(collation string, v any) string {
-	if f, ok := asFloat(v); ok {
+	// Only numbers fold together: text '1' and '1.0' are distinct values.
+	_, isText := v.(string)
+	if f, ok := asFloat(v); ok && !isText {
 		if f == 0 {
 			f = 0 // -0 == 0
 		}
@@ -1025,7 +1026,7 @@ func valueEqualityKey(collation string, v any) string {
 	case string:
 		switch strings.ToUpper(collation) {
 		case "NOCASE":
-			x = strings.ToLower(x)
+			x = asciiLower(x)
 		case "RTRIM":
 			x = strings.TrimRight(x, " ")
 		}
@@ -1528,12 +1529,12 @@ func (t *tableData) addIndexPosition(schema *catalog.Table, idx catalog.Index, p
 	if tr.AppendValue(key, suffix[:]) {
 		return
 	}
-	owned := make([]byte, len(key))
-	copy(owned, key)
-	var positions [16]byte
-	binary.LittleEndian.PutUint64(positions[:8], 1)
-	binary.LittleEndian.PutUint64(positions[8:], uint64(pos))
-	tr.PutOwned(owned, append([]byte(nil), positions[:]...))
+	// The key and its position list share one allocation.
+	entry := make([]byte, len(key)+16)
+	n := copy(entry, key)
+	binary.LittleEndian.PutUint64(entry[n:], 1)
+	binary.LittleEndian.PutUint64(entry[n+8:], uint64(pos))
+	tr.PutOwned(entry[:n:n], entry[n:])
 }
 
 func (t *tableData) lookupIndexPositions(indexName, key string) []int {
@@ -1636,12 +1637,14 @@ func indexRuntimeKeyFrom(idx catalog.Index, value func(string) any) string {
 
 // appendValueEqualityKey is valueEqualityKey appended to dst.
 func appendValueEqualityKey(dst []byte, collation string, v any) []byte {
-	if f, ok := asFloat(v); ok {
-		if f == 0 {
-			f = 0 // -0 == 0
+	if _, isText := v.(string); !isText {
+		if f, ok := asFloat(v); ok {
+			if f == 0 {
+				f = 0 // -0 == 0
+			}
+			dst = append(dst, "n:"...)
+			return strconv.AppendFloat(dst, f, 'g', -1, 64)
 		}
-		dst = append(dst, "n:"...)
-		return strconv.AppendFloat(dst, f, 'g', -1, 64)
 	}
 	switch x := v.(type) {
 	case nil:
@@ -1649,7 +1652,7 @@ func appendValueEqualityKey(dst []byte, collation string, v any) []byte {
 	case string:
 		switch strings.ToUpper(collation) {
 		case "NOCASE":
-			x = strings.ToLower(x)
+			x = asciiLower(x)
 		case "RTRIM":
 			x = strings.TrimRight(x, " ")
 		}

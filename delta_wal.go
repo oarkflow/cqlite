@@ -273,14 +273,14 @@ func encodeDeltaWALChanges(before, after *persistedState) ([]byte, map[string]ma
 	}
 	for _, td := range deltas {
 		estimate += len(td.name) + 8 + len(td.deletes)*4
-		width := 0
-		if schema := after.Catalog.Tables[td.name]; schema != nil {
-			width = len(schema.Columns)
+		schema := after.Catalog.Tables[td.name]
+		for _, r := range td.upserts {
+			size, err := encodedRowVersionSize(schema, r)
+			if err != nil {
+				return nil, nil, err
+			}
+			estimate += size + 2*binary.MaxVarintLen64
 		}
-		estimate += len(td.upserts) * (16 + width*10)
-	}
-	if estimate > 4<<20 {
-		estimate = 4 << 20
 	}
 	buf := make([]byte, 0, estimate)
 	if flags&deltaFlagNextRowIDs != 0 {
@@ -403,7 +403,7 @@ func diffRowStores(before, after *rowStore) (upserts []rowVersion, deletes []int
 		aligned := true
 	chunks:
 		for ci := 0; ci<<rowChunkShift < before.n; ci++ {
-			cb, ca := before.chunks[ci], after.chunks[ci]
+			cb, ca := before.at(ci), after.at(ci)
 			if cb == ca {
 				continue
 			}
@@ -684,7 +684,7 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 			if err != nil {
 				return err
 			}
-			row, err := decodeRowVersion(schema, blob)
+			row, err := decodeRowVersionLazy(schema, blob)
 			if err != nil {
 				return err
 			}

@@ -180,7 +180,7 @@ func TestRowStoreSpillsToDisk(t *testing.T) {
 
 func TestChunkCodecRoundTrip(t *testing.T) {
 	rows := []rowVersion{spillRow(1), spillRow(2), {RowID: -5, Pos: nil}, {RowID: 7, Deleted: 3, Pos: []any{[]byte{}, "", int64(math.MinInt64), math.Inf(1)}}}
-	b, ok := encodeChunk(rows)
+	b, ok := encodeChunk(nil, rows)
 	if !ok {
 		t.Fatal("encode refused")
 	}
@@ -193,7 +193,39 @@ func TestChunkCodecRoundTrip(t *testing.T) {
 			t.Fatalf("row %d: %#v != %#v", i, got[i], rows[i])
 		}
 	}
-	if _, ok := encodeChunk([]rowVersion{{Pos: []any{int(3)}}}); ok {
+	if _, ok := encodeChunk(nil, []rowVersion{{Pos: []any{int(3)}}}); ok {
 		t.Fatal("encoded an int")
+	}
+}
+
+// Forks and views share pages of chunk pointers; a write, append or truncate
+// on one side must not show through on another, across page boundaries.
+func TestRowStorePagesAreCopiedOnWrite(t *testing.T) {
+	const perPage = (chunkPageMask + 1) * rowChunkSize
+	n := 2*perPage + 10
+	var s rowStore
+	for i := range n {
+		s.Append(spillRow(int64(i)))
+	}
+	view := s.alias()
+	fork := s.Fork()
+	at := []int{0, perPage - 1, perPage, n - 1}
+	for _, i := range at {
+		s.Mut(i).RowID = -1
+	}
+	s.Truncate(perPage + 1)
+	for i := range rowChunkSize * 2 {
+		s.Append(spillRow(int64(-100 - i)))
+	}
+	for _, other := range []*rowStore{&view, &fork} {
+		if other.Len() != n {
+			t.Fatalf("len = %d, want %d", other.Len(), n)
+		}
+		for _, i := range append(at, perPage+2) {
+			checkSpillRow(t, other.At(i), int64(i))
+		}
+	}
+	if s.Len() != perPage+1+rowChunkSize*2 || s.At(perPage).RowID != -1 || s.At(s.Len()-1).RowID != int64(-100-(rowChunkSize*2-1)) {
+		t.Fatalf("writer lost its own changes: len %d", s.Len())
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/oarkflow/cqlite/internal/sqlparser/lexer"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -134,6 +135,10 @@ func compareSQLite(left, right any, collate string) (int, bool) {
 	case 2:
 		ls, rs := sqliteText(left), sqliteText(right)
 		switch strings.ToUpper(collate) {
+		case decimalCollation:
+			if c, ok := compareDecimalText(ls, rs); ok {
+				return c, true
+			}
 		case "NOCASE":
 			ls, rs = asciiLower(ls), asciiLower(rs)
 		case "RTRIM":
@@ -226,6 +231,8 @@ func sqliteRealText(f float64) string {
 	s := strconv.FormatFloat(f, 'g', 15, 64)
 	if !strings.ContainsAny(s, ".eE") {
 		s += ".0"
+	} else if e := strings.IndexByte(s, 'e'); e >= 0 && !strings.Contains(s, ".") {
+		s = s[:e] + ".0" + s[e:] // SQLite prints 1.0e+20
 	}
 	return s
 }
@@ -421,6 +428,29 @@ func parseNumericPrefix(s string) any {
 		}
 	}
 	return f
+}
+
+// decimalCollation orders the canonical text that DECIMAL, NUMERIC and MONEY
+// columns of STRICT tables store by its numeric value.
+const decimalCollation = "DECIMAL"
+
+// storesDecimalText reports such a column. STRICT is visible here as the Text
+// storage type: outside STRICT these declarations have NUMERIC affinity.
+func storesDecimalText(c catalog.Column) bool {
+	switch declBase(c.DeclType) {
+	case "DECIMAL", "NUMERIC", "MONEY":
+		return c.Type == catalog.Text
+	}
+	return false
+}
+
+func compareDecimalText(a, b string) (int, bool) {
+	x, xok := new(big.Rat).SetString(a)
+	y, yok := new(big.Rat).SetString(b)
+	if !xok || !yok {
+		return 0, false
+	}
+	return x.Cmp(y), true
 }
 
 // compareForSort orders values for ORDER BY: NULLs first ascending, last

@@ -50,50 +50,11 @@ func (d *DB) loadTableSegments(name string, schema *catalog.Table, segs []uint64
 		}
 		return td, err
 	}
-	if d.mgr != nil {
-		td, err := d.loadTableSegmentsStreaming(name, schema, segs)
-		if err == nil {
-			d.newSidecarRef(name, td, segs)
-		}
-		return td, err
+	td, err := d.loadTableSegmentsStreaming(name, schema, segs)
+	if err == nil {
+		d.newSidecarRef(name, td, segs)
 	}
-	merged := make(map[int64]pager.Record)
-	order := make([]int64, 0)
-	for _, gen := range segs {
-		pg, err := d.tablePagerFor(name, gen)
-		if err != nil {
-			return nil, err
-		}
-		records, readErr := pg.ReadRecords()
-		closeErr := pg.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("missing/corrupt checkpoint segment for %s generation %d: %w", name, gen, readErr)
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-		for _, rec := range records {
-			if string(rec.Values) == segmentTombstone {
-				if _, ok := merged[rec.Key]; ok {
-					delete(merged, rec.Key)
-				}
-				continue
-			}
-			if _, ok := merged[rec.Key]; !ok {
-				order = append(order, rec.Key)
-			}
-			merged[rec.Key] = rec
-		}
-	}
-	records := make([]pager.Record, 0, len(merged))
-	for _, id := range order {
-		if rec, ok := merged[id]; ok {
-			records = append(records, rec)
-		}
-	}
-	td := &tableData{lazyRecords: records, deferRuntime: true, baseRows: len(records)}
-	d.newSidecarRef(name, td, segs)
-	return td, nil
+	return td, err
 }
 
 // writeTableSegment writes only the changed rows (ids) as a new segment
@@ -205,13 +166,15 @@ func (d *DB) segmentCheckpointOK(name string, table *tableData) bool {
 }
 
 // loadTableSegmentsStreaming merges checkpoint segments (newest wins, tombstones
-// delete) one record at a time. Decoded rows go straight into a spilling row
-// store and the rowid map is a spilling B+tree, so memory stays near the limit
-// however large the table is; the in-memory merge above holds every record.
+// delete) one record at a time. Decoded rows go straight into the row store
+// and the rowid map is a B+tree, both spilling under a memory limit, so no
+// copy of the segments' records is ever held.
 func (d *DB) loadTableSegmentsStreaming(name string, schema *catalog.Table, segs []uint64) (*tableData, error) {
 	td := &tableData{Rows: rowStore{mgr: d.mgr}}
 	where := btree.New() // rowid -> position
-	where.SetSpiller(d.mgr)
+	if d.mgr != nil {
+		where.SetSpiller(d.mgr)
+	}
 	find := func(id int64) (int, bool) {
 		var pos int
 		var ok bool

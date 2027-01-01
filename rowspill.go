@@ -1,6 +1,9 @@
 package cqlite
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -31,8 +34,15 @@ import (
 
 // chunkMgr accounts resident chunk bytes and owns the spill file.
 type chunkMgr struct {
-	limit    int64
-	resident atomic.Int64
+	// aead, set for encrypted databases, seals everything spilled under a key
+	// that lives only as long as this process.
+	aead cipher.AEAD
+	// free holds released extents by size; guarded by fmu.
+	free map[int][]int64
+	// afterSafepoint is the resident size the last safepoint left behind.
+	afterSafepoint atomic.Int64
+	limit          int64
+	resident       atomic.Int64
 
 	// stallUntil: after a full sweep that evicted nothing, enforcement is
 	// skipped until resident reaches this value (or something becomes
@@ -81,6 +91,22 @@ func (m *chunkMgr) Close() error {
 
 func (m *chunkMgr) over() bool { return m != nil && m.resident.Load() > m.limit }
 
+// due reports whether sealing and enforcing is worth it again. Sealing makes
+// every later write copy its path, so a database that stays over its limit
+// must not seal after each statement: it waits until an eighth of the limit
+// has become resident since the last time.
+func (m *chunkMgr) due() bool {
+	if !m.over() {
+		return false
+	}
+	now, last := m.resident.Load(), m.afterSafepoint.Load()
+	if now < last {
+		m.afterSafepoint.Store(now)
+		return false
+	}
+	return now-last > m.limit/8
+}
+
 // Resident returns the estimated bytes of chunk rows held in memory.
 func (m *chunkMgr) Resident() int64 { return m.resident.Load() }
 
@@ -94,6 +120,11 @@ func (m *chunkMgr) SpillBytes() int64 {
 type extent = spill.Extent
 
 func (m *chunkMgr) write(loc *spill.Extent, blob []byte) error {
+	if m.aead != nil {
+		nonce := make([]byte, m.aead.NonceSize(), m.aead.NonceSize()+len(blob)+m.aead.Overhead())
+		rand.Read(nonce)
+		blob = m.aead.Seal(nonce, nonce, blob, nil)
+	}
 	m.fmu.Lock()
 	defer m.fmu.Unlock()
 	if m.f == nil {
@@ -103,11 +134,42 @@ func (m *chunkMgr) write(loc *spill.Extent, blob []byte) error {
 		// Rewrite in place: the owner is unshared, so nobody reads the old image.
 		loc.Len = len(blob)
 	} else {
-		loc.Off, loc.Len, loc.Cap = m.end, len(blob), len(blob)
-		m.end += int64(len(blob))
+		m.releaseLocked(*loc)
+		// Rounded sizes let an extent freed by one owner serve another.
+		size := (len(blob) + spillAlign - 1) &^ (spillAlign - 1)
+		if free := m.free[size]; len(free) > 0 {
+			loc.Off = free[len(free)-1]
+			m.free[size] = free[:len(free)-1]
+		} else {
+			loc.Off = (m.end + spillAlign - 1) &^ (spillAlign - 1)
+			m.end = loc.Off + int64(size)
+		}
+		loc.Len, loc.Cap = len(blob), size
 	}
 	_, err := m.f.WriteAt(blob, loc.Off)
 	return err
+}
+
+// spillAlign is the granularity of spill file extents.
+const spillAlign = 512
+
+// Release returns an extent nothing will read again to the free list, so a
+// long-lived database reuses its spill file instead of growing it.
+func (m *chunkMgr) Release(loc spill.Extent) {
+	m.fmu.Lock()
+	defer m.fmu.Unlock()
+	m.releaseLocked(loc)
+}
+
+func (m *chunkMgr) releaseLocked(loc spill.Extent) {
+	// Imported extents are packed, not aligned, and are left where they are.
+	if loc.Cap == 0 || loc.Cap%spillAlign != 0 || loc.Off%spillAlign != 0 {
+		return
+	}
+	if m.free == nil {
+		m.free = map[int][]int64{}
+	}
+	m.free[loc.Cap] = append(m.free[loc.Cap], loc.Off)
 }
 
 func (m *chunkMgr) read(loc spill.Extent) ([]byte, error) {
@@ -118,8 +180,29 @@ func (m *chunkMgr) read(loc spill.Extent) ([]byte, error) {
 		return nil, errors.New("spill file closed")
 	}
 	buf := make([]byte, loc.Len)
-	_, err := f.ReadAt(buf, loc.Off)
-	return buf, err
+	if _, err := f.ReadAt(buf, loc.Off); err != nil {
+		return nil, err
+	}
+	if m.aead == nil {
+		return buf, nil
+	}
+	n := m.aead.NonceSize()
+	if len(buf) < n {
+		return nil, errChunkCorrupt
+	}
+	return m.aead.Open(buf[n:n], buf[:n], buf[n:], nil)
+}
+
+// encryptSpill makes every later write to the spill file encrypted.
+func (m *chunkMgr) encryptSpill() error {
+	key := make([]byte, 32)
+	rand.Read(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	m.aead, err = cipher.NewGCM(block)
+	return err
 }
 
 // importFrom appends exactly n bytes read from r to the spill file and
@@ -257,6 +340,7 @@ type rowChunk struct {
 	onDisk bool
 	dirty  bool // owner wrote rows since the disk copy
 	loc    extent
+	box    *extent // loc, for the cleanup that releases it
 	// vshared[i] means row i's Values map may still be shared with the chunk
 	// this one was copied from; Mut clones it on first write (nil: none shared).
 	vshared []bool
@@ -294,8 +378,19 @@ func (c *rowChunk) Weak() func() spill.Evictable {
 
 func newChunk(owner uint64, rows []rowVersion, mgr *chunkMgr) *rowChunk {
 	c := &rowChunk{owner: owner, n: len(rows), mgr: mgr}
-	c.d.Store(&chunkData{rows: rows})
-	c.mark = new(atomic.Int32)
+	if mgr == nil {
+		// Nothing is ever evicted: the row header and mark share an allocation.
+		head := &struct {
+			data chunkData
+			mark atomic.Int32
+		}{data: chunkData{rows: rows}}
+		c.d.Store(&head.data)
+		c.mark = &head.mark
+	} else {
+		// Apart, so that a mark outliving c cannot hold evicted rows.
+		c.d.Store(&chunkData{rows: rows})
+		c.mark = new(atomic.Int32)
+	}
 	c.mark.Store(int32(len(rows)))
 	if mgr != nil {
 		c.cell = new(atomic.Int64)
@@ -351,7 +446,11 @@ func (c *rowChunk) evict(m *chunkMgr) bool {
 		return false
 	}
 	if !c.clean() {
-		blob, ok := encodeChunk(d.rows)
+		// The image is only read by write: reuse its buffer.
+		buf := chunkBufs.Get().(*[]byte)
+		defer chunkBufs.Put(buf)
+		blob, ok := encodeChunk((*buf)[:0], d.rows)
+		*buf = blob
 		if !ok {
 			c.noSpill.Store(true)
 			return false
@@ -359,6 +458,13 @@ func (c *rowChunk) evict(m *chunkMgr) bool {
 		if err := m.write(&c.loc, blob); err != nil {
 			return false
 		}
+		if c.box == nil {
+			// The cleanup must not refer to c, so it reads the extent from a
+			// box that follows it.
+			c.box = new(extent)
+			runtime.AddCleanup(c, func(box *extent) { m.Release(*box) }, c.box)
+		}
+		*c.box = c.loc
 		c.onDisk, c.dirty = true, false
 	}
 	c.d.Store(nil)
@@ -398,12 +504,11 @@ func estimateChunk(rows []rowVersion) int64 {
 
 // encodeChunk serialises rows; ok is false when a value has no encoding
 // (the chunk then stays in memory).
-func encodeChunk(rows []rowVersion) ([]byte, bool) {
-	buf := make([]byte, 0, 64*len(rows))
+func encodeChunk(buf []byte, rows []rowVersion) ([]byte, bool) {
 	for i := range rows {
 		r := &rows[i]
 		if r.Values != nil {
-			return nil, false
+			return buf, false
 		}
 		buf = binary.AppendVarint(buf, r.RowID)
 		buf = binary.AppendUvarint(buf, r.Created)
@@ -438,12 +543,14 @@ func encodeChunk(rows []rowVersion) ([]byte, bool) {
 					buf = append(buf, 5)
 				}
 			default:
-				return nil, false
+				return buf, false
 			}
 		}
 	}
 	return buf, true
 }
+
+var chunkBufs = sync.Pool{New: func() any { return new([]byte) }}
 
 var errChunkCorrupt = errors.New("corrupt chunk image")
 

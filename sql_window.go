@@ -461,7 +461,7 @@ func evalOneWindow(s *persistedState, call windowCall, rows []map[string]any, ar
 					if rv == nil {
 						return item.Desc
 					}
-					c, _ := compareValues(lv, rv, collationForExpr(nil, item.Expr))
+					c, _ := compareValues(lv, rv, orderCollation(s.currentTables, item.Expr))
 					if c == 0 {
 						continue
 					}

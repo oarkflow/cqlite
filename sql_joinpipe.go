@@ -878,7 +878,7 @@ func (p *joinPipe) emitAgg() error {
 			p.keybuf = p.keybuf[:n]
 			continue
 		}
-		if err := foldValue(&g.accs[i], name, v); err != nil {
+		if err := foldValue(&g.accs[i], name, v, "BINARY"); err != nil {
 			return err
 		}
 	}

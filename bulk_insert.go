@@ -259,19 +259,6 @@ func applyAffinityBulk(col catalog.Column, v any, slab *byteSlab, owned bool) an
 		if _, ok := v.(int64); ok {
 			return v
 		}
-		if _, ok := v.(int); ok {
-			return v
-		}
-		if i, ok := asInt(v); ok {
-			return i
-		}
-	case catalog.Real:
-		if _, ok := v.(float64); ok {
-			return v
-		}
-		if f, ok := asFloat(v); ok {
-			return f
-		}
 	case catalog.Text, catalog.JSON:
 		switch x := v.(type) {
 		case string:
@@ -281,24 +268,10 @@ func applyAffinityBulk(col catalog.Column, v any, slab *byteSlab, owned bool) an
 			return slab.str(x)
 		case []byte:
 			return slab.str(unsafe.String(unsafe.SliceData(x), len(x)))
-		default:
-			return slab.str(fmt.Sprint(v))
-		}
-	case catalog.Numeric:
-		if _, ok := v.(int64); ok {
-			return v
-		}
-		if _, ok := v.(float64); ok {
-			return v
-		}
-		if i, ok := asInt(v); ok {
-			return i
-		}
-		if f, ok := asFloat(v); ok {
-			return f
 		}
 	}
-	return slabValueOwned(v, slab, owned)
+	// Everything else converts exactly as applyAffinity does.
+	return slabValueOwned(applyAffinity(col, v), slab, owned)
 }
 
 // bulkEligible reports whether the slab path can store rows into t with

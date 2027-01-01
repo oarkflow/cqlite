@@ -522,6 +522,8 @@ type Assignment struct {
 
 // UpdateStmt represents an UPDATE statement.
 type UpdateStmt struct {
+	// Conflict is "ignore" or "replace" for UPDATE OR ..., else empty.
+	Conflict  string
 	With      *WithClause
 	Tables    []TableRef
 	From      []TableRef
@@ -603,16 +605,18 @@ type GeneratedCol struct {
 
 // TableConstraint is a table-level constraint.
 type TableConstraint struct {
-	Name      *Ident
-	Type      ConstraintType
-	Columns   []*IndexColDef
-	RefTable  *QualifiedIdent
-	RefCols   []*Ident
-	OnDelete  RefAction
-	OnUpdate  RefAction
-	Check     Expr
-	IndexType []byte // BTREE, HASH
-	TokPos    int32
+	Name    *Ident
+	Type    ConstraintType
+	Columns []*IndexColDef
+	// RefDeferred marks DEFERRABLE INITIALLY DEFERRED.
+	RefDeferred bool
+	RefTable    *QualifiedIdent
+	RefCols     []*Ident
+	OnDelete    RefAction
+	OnUpdate    RefAction
+	Check       Expr
+	IndexType   []byte // BTREE, HASH
+	TokPos      int32
 }
 type ConstraintType uint8
 
@@ -642,6 +646,7 @@ type ForeignKeyRef struct {
 	Columns  []*Ident
 	OnDelete RefAction
 	OnUpdate RefAction
+	Deferred bool // DEFERRABLE INITIALLY DEFERRED
 }
 
 // IndexColDef is a column in an index definition.

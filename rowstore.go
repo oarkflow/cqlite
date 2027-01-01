@@ -28,9 +28,13 @@ import (
 var rowStoreGen atomic.Uint64
 
 type rowStore struct {
-	chunks []*rowChunk
-	n      int
-	id     uint64
+	// pages hold the chunk pointers, so a fork or a write copies a page of
+	// them rather than the whole table's.
+	pages   []*chunkPage
+	nchunks int
+	pageID  uint64
+	n       int
+	id      uint64
 	// mgr, when set, lets chunks spill to disk under a memory limit.
 	mgr *chunkMgr
 	// track makes Mut and Set record in written the rowid of each row they
@@ -55,8 +59,19 @@ type rowStore struct {
 	lastMutN int
 }
 
+// chunkPage is a fixed-size run of chunk pointers.
+type chunkPage struct {
+	owner uint64
+	c     [chunkPageMask + 1]*rowChunk
+}
+
 const (
-	rowChunkShift = 8
+	chunkPageShift = 6
+	chunkPageMask  = 1<<chunkPageShift - 1
+
+	// A chunk is what a write copies and, under a memory limit, what is read
+	// back and rewritten for one row.
+	rowChunkShift = 7
 	rowChunkSize  = 1 << rowChunkShift
 	rowChunkMask  = rowChunkSize - 1
 )
@@ -79,7 +94,7 @@ func newRowStore(rows []rowVersion) rowStore {
 func (s *rowStore) Len() int { return s.n }
 
 func (s *rowStore) At(i int) rowVersion {
-	return s.chunks[i>>rowChunkShift].get()[i&rowChunkMask]
+	return s.at(i >> rowChunkShift).get()[i&rowChunkMask]
 }
 
 // Ref returns a pointer to row i without copying its chunk. It must only be
@@ -88,7 +103,7 @@ func (s *rowStore) Ref(i int) *rowVersion {
 	if i < 0 || i >= s.n {
 		panic("rowStore: index out of range")
 	}
-	return &s.chunks[i>>rowChunkShift].get()[i&rowChunkMask]
+	return &s.at(i >> rowChunkShift).get()[i&rowChunkMask]
 }
 
 // Mut returns a pointer to row i in a chunk this store owns.
@@ -176,7 +191,7 @@ func (s *rowStore) Modified() bool { return s.modified }
 // ownChunk makes chunk ci private to this store.
 func (s *rowStore) ownChunk(ci int) *rowChunk {
 	id := s.ensureID()
-	c := s.chunks[ci]
+	c := s.at(ci)
 	// A sealed chunk may be on its way to disk: writing it in place then
 	// would be lost.
 	if c.owner == id && !c.sealed.Load() {
@@ -191,7 +206,7 @@ func (s *rowStore) ownChunk(ci int) *rowChunk {
 // an appended row (i >= sharedUpTo) is private already.
 func (s *rowStore) ownChunkForWrite(i int) *rowChunk {
 	ci := i >> rowChunkShift
-	if cur := s.chunks[ci]; cur.owner == s.id && s.id != 0 && i < s.sharedUpTo && cur.borrowed {
+	if cur := s.at(ci); cur.owner == s.id && s.id != 0 && i < s.sharedUpTo && cur.borrowed {
 		return s.copyChunk(ci)
 	}
 	return s.ownChunk(ci)
@@ -200,7 +215,7 @@ func (s *rowStore) ownChunkForWrite(i int) *rowChunk {
 // copyChunk replaces chunk ci with a private copy of its row headers.
 func (s *rowStore) copyChunk(ci int) *rowChunk {
 	id := s.ensureID()
-	c := s.chunks[ci]
+	c := s.at(ci)
 	src := c.get()
 	// Exact capacity: a copied chunk is usually written, not appended
 	// to, and reserving a full chunk of row headers was the largest
@@ -226,7 +241,7 @@ func (s *rowStore) copyChunk(ci int) *rowChunk {
 	}
 	nc := newChunk(id, rows, s.mgr)
 	nc.vshared = vshared
-	s.chunks[ci] = nc
+	s.put(ci, nc)
 	return nc
 }
 
@@ -258,7 +273,7 @@ func (s *rowStore) claimTail(ci, slot int) *rowChunk {
 	if s.n < s.sharedUpTo {
 		return nil
 	}
-	c := s.chunks[ci]
+	c := s.at(ci)
 	src := c.get()
 	if cap(src) <= slot {
 		return nil
@@ -278,7 +293,7 @@ func (s *rowStore) claimTail(ci, slot int) *rowChunk {
 	}
 	nc := newChunk(s.ensureID(), rows, s.mgr)
 	nc.vshared = vshared
-	s.chunks[ci] = nc
+	s.put(ci, nc)
 	nc.mark, nc.borrowed = c.mark, true
 	return nc
 }
@@ -297,11 +312,11 @@ func (s *rowStore) Append(r rowVersion) {
 	s.modified = true
 	s.gen = rowStoreGen.Add(1)
 	ci := s.n >> rowChunkShift
-	if ci == len(s.chunks) {
-		s.chunks = append(s.chunks, newChunk(s.ensureID(), make([]rowVersion, 0, rowChunkSize), s.mgr))
+	if ci == s.nchunks {
+		s.put(ci, newChunk(s.ensureID(), make([]rowVersion, 0, rowChunkSize), s.mgr))
 	}
 	var c *rowChunk
-	if cur := s.chunks[ci]; cur.owner == s.id && s.id != 0 && !cur.sealed.Load() {
+	if cur := s.at(ci); cur.owner == s.id && s.id != 0 && !cur.sealed.Load() {
 		if s.n < s.sharedUpTo && cur.borrowed {
 			// Truncated back into snapshot rows of a borrowed chunk:
 			// the slot is a snapshot row, so copy before writing it.
@@ -352,21 +367,15 @@ func (s *rowStore) Truncate(n int) {
 	s.modified = true
 	s.gen = rowStoreGen.Add(1)
 	s.n = n
-	keep := (n + rowChunkSize - 1) >> rowChunkShift
-	for i := keep; i < len(s.chunks); i++ {
-		s.chunks[i] = nil
-	}
-	s.chunks = s.chunks[:keep]
+	s.truncateChunks((n + rowChunkSize - 1) >> rowChunkShift)
 }
 
 // Fork returns a store with the same rows that shares every chunk with s.
-func (s *rowStore) Fork() rowStore { return s.forkInto(make([]*rowChunk, len(s.chunks))) }
-
-// forkInto is Fork with the caller's slice, len(s.chunks) long and at
-// capacity, for the new store's chunk pointers.
-func (s *rowStore) forkInto(chunks []*rowChunk) rowStore {
-	copy(chunks, s.chunks)
-	f := rowStore{track: s.track, written: s.written[:len(s.written):len(s.written)], chunks: chunks, n: s.n, id: rowStoreIDs.Add(1), mgr: s.mgr, sharedUpTo: s.n}
+func (s *rowStore) Fork() rowStore {
+	f := s.alias()
+	f.track, f.written = s.track, s.written[:len(s.written):len(s.written)]
+	f.id = rowStoreIDs.Add(1)
+	f.sharedUpTo = s.n
 	if s.n > s.sharedUpTo {
 		s.sharedUpTo = s.n
 	}
@@ -374,19 +383,89 @@ func (s *rowStore) forkInto(chunks []*rowChunk) rowStore {
 	if s.mgr != nil {
 		// Neither side may write these chunks in place any more: they can be
 		// spilled and evicted whenever memory is short.
-		for _, c := range s.chunks {
-			if !c.sealed.Load() {
-				c.sealed.Store(true)
-			}
-		}
+		s.sealAll()
 	}
 	return f
+}
+
+// alias returns a view of s's current chunks. It copies only the page list;
+// s takes a new page token, so its later writes copy a page before changing it
+// and the view keeps what it saw.
+func (s *rowStore) alias() rowStore {
+	s.pageID = rowStoreIDs.Add(1)
+	return rowStore{
+		pages:   append([]*chunkPage(nil), s.pages...),
+		nchunks: s.nchunks,
+		n:       s.n,
+		id:      s.id,
+		pageID:  rowStoreIDs.Add(1),
+		mgr:     s.mgr,
+	}
+}
+
+// at returns chunk ci.
+func (s *rowStore) at(ci int) *rowChunk {
+	return s.pages[ci>>chunkPageShift].c[ci&chunkPageMask]
+}
+
+// eachChunk yields every chunk in order.
+func (s *rowStore) eachChunk(yield func(*rowChunk) bool) {
+	for ci := 0; ci < s.nchunks; ci++ {
+		if !yield(s.at(ci)) {
+			return
+		}
+	}
+}
+
+// ownPage returns page pi as one only this store refers to.
+func (s *rowStore) ownPage(pi int) *chunkPage {
+	if s.pageID == 0 {
+		s.pageID = rowStoreIDs.Add(1)
+	}
+	p := s.pages[pi]
+	if p.owner != s.pageID {
+		cp := *p
+		cp.owner = s.pageID
+		p = &cp
+		s.pages[pi] = p
+	}
+	return p
+}
+
+// put replaces chunk ci, or appends it when ci == nchunks.
+func (s *rowStore) put(ci int, c *rowChunk) {
+	if ci>>chunkPageShift == len(s.pages) {
+		if s.pageID == 0 {
+			s.pageID = rowStoreIDs.Add(1)
+		}
+		s.pages = append(s.pages, &chunkPage{owner: s.pageID})
+	}
+	s.ownPage(ci >> chunkPageShift).c[ci&chunkPageMask] = c
+	if ci == s.nchunks {
+		s.nchunks++
+	}
+}
+
+// truncateChunks drops the chunks from keep on.
+func (s *rowStore) truncateChunks(keep int) {
+	if keep >= s.nchunks {
+		return
+	}
+	pages := (keep + chunkPageMask) >> chunkPageShift
+	if keep&chunkPageMask != 0 {
+		p := s.ownPage(pages - 1)
+		clear(p.c[keep&chunkPageMask:])
+	}
+	clear(s.pages[pages:])
+	s.pages = s.pages[:pages]
+	s.nchunks = keep
 }
 
 // Slice returns the rows as one slice (a copy of the row headers).
 func (s *rowStore) Slice() []rowVersion {
 	out := make([]rowVersion, 0, s.n)
-	for ci, c := range s.chunks {
+	for ci := 0; ci < s.nchunks; ci++ {
+		c := s.at(ci)
 		rows := c.get()
 		end := s.n - ci<<rowChunkShift
 		if end > len(rows) {
@@ -409,8 +488,8 @@ func (s *rowStore) mayEvict(c *rowChunk) bool {
 func (s *rowStore) All() iter.Seq2[int, rowVersion] {
 	return func(yield func(int, rowVersion) bool) {
 		i := 0
-		for ci := 0; ci < len(s.chunks); ci++ {
-			c := s.chunks[ci]
+		for ci := 0; ci < s.nchunks; ci++ {
+			c := s.at(ci)
 			rows := c.get()
 			for j := 0; j < len(rows) && i < s.n; j, i = j+1, i+1 {
 				if !yield(i, rows[j]) {
@@ -430,8 +509,8 @@ func (s *rowStore) All() iter.Seq2[int, rowVersion] {
 func (s *rowStore) Chunks() iter.Seq[[]rowVersion] {
 	return func(yield func([]rowVersion) bool) {
 		left := s.n
-		for ci := 0; ci < len(s.chunks) && left > 0; ci++ {
-			c := s.chunks[ci]
+		for ci := 0; ci < s.nchunks && left > 0; ci++ {
+			c := s.at(ci)
 			rows := c.get()
 			if len(rows) > left {
 				rows = rows[:left]
@@ -453,7 +532,7 @@ func (s *rowStore) Chunks() iter.Seq[[]rowVersion] {
 func (s *rowStore) numChunks() int { return (s.n + rowChunkSize - 1) >> rowChunkShift }
 
 func (s *rowStore) chunk(ci int) []rowVersion {
-	rows := s.chunks[ci].get()
+	rows := s.at(ci).get()
 	if left := s.n - ci<<rowChunkShift; len(rows) > left {
 		rows = rows[:left]
 	}
@@ -461,7 +540,7 @@ func (s *rowStore) chunk(ci int) []rowVersion {
 }
 
 func (s *rowStore) release(ci int) {
-	if c := s.chunks[ci]; s.mgr != nil && s.mgr.over() && s.mayEvict(c) {
+	if c := s.at(ci); s.mgr != nil && s.mgr.over() && s.mayEvict(c) {
 		c.ref.Store(false)
 		c.evict(s.mgr)
 	}
@@ -469,7 +548,7 @@ func (s *rowStore) release(ci int) {
 
 // SharesChunk reports whether row i sits in a chunk another store can see.
 func (s *rowStore) SharesChunk(i int) bool {
-	c := s.chunks[i>>rowChunkShift]
+	c := s.at(i >> rowChunkShift)
 	if c.owner != s.id || s.id == 0 || c.sealed.Load() {
 		return true
 	}
@@ -490,7 +569,7 @@ func (s *rowStore) UnmarshalJSON(data []byte) error {
 // sealAll gives up in-place ownership of every chunk (the next write to one
 // copies it). Only called with the store quiescent.
 func (s *rowStore) sealAll() {
-	for _, c := range s.chunks {
+	for c := range s.eachChunk {
 		if !c.sealed.Load() {
 			c.sealed.Store(true)
 		}

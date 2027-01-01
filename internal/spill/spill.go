@@ -32,6 +32,8 @@ type Manager interface {
 	// WriteBlob stores blob at *loc (growing the extent if needed).
 	WriteBlob(loc *Extent, blob []byte) error
 	ReadBlob(loc Extent) ([]byte, error)
+	// Release gives back an extent whose owner has been collected.
+	Release(loc Extent)
 	// Account sets the resident-byte estimate of one object to bytes.
 	Account(cell *atomic.Int64, bytes int64)
 	// Track registers an object for eviction. The manager must not keep it

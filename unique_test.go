@@ -263,7 +263,7 @@ func TestUniqueConflictWithRowidZero(t *testing.T) {
 	}
 }
 
-// The engine compares numeric-looking text as numbers and folds NOCASE / RTRIM;
+// Values are equal as in SQLite (storage class after affinity, NOCASE / RTRIM);
 // the fast uniqueness check must find exactly the duplicates a scan would.
 func TestUniqueKeysMatchEngineEquality(t *testing.T) {
 	type c struct {
@@ -273,12 +273,12 @@ func TestUniqueKeysMatchEngineEquality(t *testing.T) {
 		distinct []any // each must be accepted
 	}
 	cases := map[string]c{
-		"text, numeric looking": {`code TEXT UNIQUE`, "1", []any{"1.0", " 1", "01", int64(1), 1.0, "1e0"}, []any{"2", "a1", "1a"}},
+		"text, numeric looking": {`code TEXT UNIQUE`, "1", []any{int64(1)}, []any{"1.0", " 1", "01", "1e0", "2", "a1", "1a"}},
 		"integer column":        {`code INTEGER UNIQUE`, int64(5), []any{int64(5), "5", 5.0, "5.0"}, []any{int64(6), "x"}},
 		"real column":           {`code REAL UNIQUE`, 2.5, []any{2.5, "2.5"}, []any{2.0, 3.5}},
 		"nocase":                {`code TEXT UNIQUE COLLATE NOCASE`, "Hello", []any{"hello", "HELLO", "hElLo"}, []any{"hell", "hello!"}},
 		"rtrim":                 {`code TEXT UNIQUE COLLATE RTRIM`, "abc", []any{"abc ", "abc   "}, []any{" abc", "abcd"}},
-		"untyped (any) column":  {`code UNIQUE`, "7", []any{"7", int64(7), 7.0}, []any{"8", "seven"}},
+		"untyped (any) column":  {`code UNIQUE`, "7", []any{"7"}, []any{"8", "seven", int64(7)}},
 		"blob":                  {`code BLOB UNIQUE`, []byte{1, 2}, []any{[]byte{1, 2}}, []any{[]byte{1, 3}}},
 	}
 	for name, tc := range cases {

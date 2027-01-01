@@ -249,7 +249,7 @@ func streamingSelect(s *persistedState, st *ast.SelectStmt, args []any) (*select
 		h.names[strings.ToLower(cols[i])]++
 	}
 	for _, item := range st.OrderBy {
-		h.colls = append(h.colls, collationForExpr(tables, item.Expr))
+		h.colls = append(h.colls, orderCollation(tables, item.Expr))
 	}
 	h.top = len(st.OrderBy) > 0 && keep >= 0
 	h.wb, h.pb, h.tb = new(binder), new(binder), new(binder)

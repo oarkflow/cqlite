@@ -96,7 +96,7 @@ func orderedScan(s *persistedState, t *catalog.Table, data *tableData, o *scanOr
 	if data == nil || data.deferRuntime || len(data.Pending) != 0 || data.rowids == nil {
 		return nil, false
 	}
-	if c, _, ok := t.Column(o.col); ok && !binaryCollation(c.Collation) {
+	if c, _, ok := t.Column(o.col); ok && (!binaryCollation(c.Collation) || storesDecimalText(c)) {
 		return nil, false
 	}
 	start, end = coerceBound(t, o.col, start), coerceBound(t, o.col, end)

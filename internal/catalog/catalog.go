@@ -64,6 +64,8 @@ type ForeignKey struct {
 	RefColumns []string `json:"ref_columns"`
 	OnDelete   string   `json:"on_delete,omitempty"`
 	OnUpdate   string   `json:"on_update,omitempty"`
+	// Deferred keys are checked when the transaction commits.
+	Deferred bool `json:"deferred,omitempty"`
 }
 
 type Table struct {

@@ -13,15 +13,30 @@ import (
 )
 
 func init() {
-	registerVTabModule(fts5Module{})
+	for _, name := range []string{"fts3", "fts4", "fts5"} {
+		registerVTabModule(fts5Module{name})
+	}
 }
 
 // fts5Module implements the fts5 virtual table module. The inverted index is
 // kept in shadow tables owned by the engine's ordinary storage, so checkpoint,
 // WAL replay and crash recovery apply to it unchanged.
-type fts5Module struct{}
+type fts5Module struct{ name string }
 
-func (fts5Module) Name() string { return "fts5" }
+// The one implementation also answers to fts3 and fts4, which add docid as a
+// second name for rowid. MATCH follows the FTS5 query syntax for all three.
+func (m fts5Module) Name() string { return m.name }
+
+// isLegacyFTS reports an fts3 or fts4 table.
+func isLegacyFTS(vt *VirtualTable) bool {
+	return strings.EqualFold(vt.Module, "fts3") || strings.EqualFold(vt.Module, "fts4")
+}
+
+// isVTabRowID reports a name for vt's rowid.
+func isVTabRowID(vt *VirtualTable, name string) bool {
+	name = catalog.Normalize(name)
+	return name == "rowid" || name == "docid" && isLegacyFTS(vt)
+}
 
 // fts5Args is the parsed argument list of CREATE VIRTUAL TABLE ... USING fts5.
 type fts5Args struct {
@@ -255,6 +270,14 @@ func (f *fts5Instance) Insert(rowid int64, values []any) (int64, error) {
 	if !autoRowID {
 		if err := f.removeDocument(rowid); err != nil {
 			return 0, err
+		}
+		// Later automatic rowids must not land on this one.
+		name := f.contentTable()
+		if f.vt.ModuleKV["contentless"] == "1" {
+			name = f.docsizeTable()
+		}
+		if tbl := f.shadowSchema(name); tbl != nil && tbl.NextRowID <= rowid {
+			tbl.NextRowID = rowid + 1
 		}
 	}
 	cols := f.vt.Columns
@@ -930,8 +953,7 @@ func (f *fts5Instance) shadowDeleteTerms(docid int64) error {
 				if data.Pending[i].Deleted != 0 {
 					continue
 				}
-				data.Pending[i].ensureValues(table)
-				id, _ := asInt(data.Pending[i].Values["docid"])
+				id, _ := asInt(rowColumn(table, data.Pending[i], "docid"))
 				if id == docid {
 					data.Pending[i].Deleted = f.s.NextTx
 				}

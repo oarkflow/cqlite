@@ -156,22 +156,7 @@ func (t *tableData) classPresent(indexName string, class byte) bool {
 // REAL or BOOL keys.
 func (t *tableData) indexOrderTrusted(indexName string) bool {
 	return t != nil && t.indexes != nil && t.indexes[indexName] != nil &&
-		!t.classPresent(indexName, 'f') && !t.classPresent(indexName, 'b') &&
-		!t.indexes[indexName].Ever(numericTextKey)
-}
-
-// numericTextKey reports a TEXT key that reads as a number. ORDER BY compares
-// such text numerically (compareValues), which key order does not.
-func numericTextKey(key []byte) bool {
-	if len(key) < 3 || key[0] != 's' || key[1] != ':' {
-		return false
-	}
-	text := bytes.TrimSpace(key[2:])
-	if len(text) == 0 || !strings.ContainsRune("+-.0123456789iInN", rune(text[0])) {
-		return false
-	}
-	_, numeric := asFloat(string(text))
-	return numeric
+		!t.classPresent(indexName, 'f') && !t.classPresent(indexName, 'b')
 }
 
 // orderedIndexPositions lists every row position of the index in SQLite order
@@ -362,6 +347,10 @@ func equalityKeys(c catalog.Column, found bool, val any) []string {
 // column by valueEqualityKey under the column's collation.
 func probeKeys(c catalog.Column, found bool, indexName string, val any) []string {
 	if strings.HasPrefix(indexName, uniqueColumnPrefix) {
+		// Affinity never converts a BLOB being compared.
+		if _, blob := val.([]byte); !blob {
+			val = applyAffinity(c, val)
+		}
 		return []string{valueEqualityKey(c.Collation, val)}
 	}
 	return equalityKeys(c, found, val)

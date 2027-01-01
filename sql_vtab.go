@@ -74,7 +74,7 @@ func vtabFromRef(s *persistedState, ref ast.TableRef) (*VirtualTable, *ast.Simpl
 // built once per statement instead of concatenating "table.column" for
 // every row.
 type vtabKeys struct {
-	rowid [3]string
+	rowid []string
 	cols  [][3]string
 }
 
@@ -84,7 +84,10 @@ func newVtabKeys(vt *VirtualTable, simple *ast.SimpleTable) vtabKeys {
 	if simple.Alias != nil {
 		alias = catalog.Normalize(simple.Alias.Unquoted)
 	}
-	k := vtabKeys{rowid: [3]string{"rowid", tableName + ".rowid", alias + ".rowid"}}
+	k := vtabKeys{rowid: []string{"rowid", tableName + ".rowid", alias + ".rowid"}}
+	if isLegacyFTS(vt) {
+		k.rowid = append(k.rowid, "docid", tableName+".docid", alias+".docid")
+	}
 	k.cols = make([][3]string, len(vt.Columns))
 	for i, col := range vt.Columns {
 		k.cols[i] = [3]string{col, tableName + "." + col, alias + "." + col}
@@ -502,6 +505,11 @@ func vtabColumnPicks(vt *VirtualTable, exprs []ast.Expr) ([]int, bool) {
 		switch name := catalog.Normalize(ident.Unquoted); name {
 		case "rowid":
 			picks[i] = vtabPickRowID
+		case "docid":
+			if !isLegacyFTS(vt) {
+				return nil, false
+			}
+			picks[i] = vtabPickRowID
 		case "rank", "score":
 			picks[i] = vtabPickScore
 		default:
@@ -806,7 +814,9 @@ func execVTabInsert(s *persistedState, st *ast.InsertStmt, vt *VirtualTable, arg
 					break
 				}
 			}
-			if idx < 0 {
+			if idx < 0 && isVTabRowID(vt, id.Unquoted) {
+				idx = vtabPickRowID
+			} else if idx < 0 {
 				return Result{}, fmt.Errorf("unknown column: %s", id.Unquoted)
 			}
 			cols = append(cols, idx)
@@ -814,12 +824,25 @@ func execVTabInsert(s *persistedState, st *ast.InsertStmt, vt *VirtualTable, arg
 	}
 	emit := func(values []any) (int64, error) {
 		full := make([]any, len(vt.Columns))
+		var rowid int64
 		for i, ci := range cols {
-			if i < len(values) {
+			if i >= len(values) {
+				continue
+			}
+			if ci != vtabPickRowID {
 				full[ci] = values[i]
+			} else if values[i] != nil {
+				id, ok := asInt(values[i])
+				if !ok {
+					return 0, errors.New("datatype mismatch")
+				}
+				if _, taken := inst.Row(id); taken {
+					return 0, fmt.Errorf("unique constraint failed: %s.rowid", vt.Name)
+				}
+				rowid = id
 			}
 		}
-		return inst.Insert(0, full)
+		return inst.Insert(rowid, full)
 	}
 	var last int64
 	var affected int64
@@ -847,6 +870,9 @@ func execVTabInsert(s *persistedState, st *ast.InsertStmt, vt *VirtualTable, arg
 		schema := vtabTableSchema(vt, vt.Name)
 		target := make([]catalog.Column, len(cols))
 		for i, ci := range cols {
+			if ci == vtabPickRowID {
+				return Result{}, errors.New("VALUES rows cannot set a virtual table's rowid")
+			}
 			target[i] = schema.Columns[ci]
 		}
 		expanded, err := expandInsertValuesExpr(s, st.ValuesExpr, args, target)

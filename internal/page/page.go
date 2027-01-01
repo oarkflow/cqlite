@@ -65,6 +65,15 @@ func EncodeInto(p Page, size int, buf []byte) error {
 }
 
 func Decode(buf []byte) (Page, error) {
+	pg, err := DecodeInPlace(buf)
+	if err == nil {
+		pg.Data = append(make([]byte, 0, len(pg.Data)), pg.Data...)
+	}
+	return pg, err
+}
+
+// DecodeInPlace is Decode without the copy: Data points into buf.
+func DecodeInPlace(buf []byte) (Page, error) {
 	if len(buf) <= HeaderSize {
 		return Page{}, errors.New("page buffer too small")
 	}
@@ -78,8 +87,7 @@ func Decode(buf []byte) (Page, error) {
 	if n < 0 || n > len(buf)-HeaderSize {
 		return Page{}, errors.New("invalid page payload length")
 	}
-	data := make([]byte, n)
-	copy(data, buf[HeaderSize:HeaderSize+n])
+	data := buf[HeaderSize : HeaderSize+n]
 	return Page{
 		ID:   ID(binary.LittleEndian.Uint64(buf[0:8])),
 		LSN:  binary.LittleEndian.Uint64(buf[8:16]),

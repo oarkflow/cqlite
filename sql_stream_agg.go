@@ -227,11 +227,15 @@ func (a *aggState) fold(acc *aggAcc, fn *ast.FuncCall, vals map[string]any) erro
 	if err != nil {
 		return err
 	}
-	return foldValue(acc, name, v)
+	collation := "BINARY"
+	if name == "min" || name == "max" {
+		collation = orderCollation(a.s.currentTables, fn.Args[0])
+	}
+	return foldValue(acc, name, v, collation)
 }
 
 // foldValue folds one evaluated aggregate argument into acc.
-func foldValue(acc *aggAcc, name string, v any) error {
+func foldValue(acc *aggAcc, name string, v any, collation string) error {
 	if v == nil {
 		return nil
 	}
@@ -263,7 +267,7 @@ func foldValue(acc *aggAcc, name string, v any) error {
 			acc.best = v
 			return nil
 		}
-		c, ok := compareValues(v, acc.best, "BINARY")
+		c, ok := compareValues(v, acc.best, collation)
 		if ok && ((name == "min" && c < 0) || (name == "max" && c > 0)) {
 			acc.best = v
 		}

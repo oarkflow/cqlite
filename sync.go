@@ -1038,7 +1038,6 @@ func applyEntriesDirect(ctx context.Context, dst *DB, peer, cursorName string, n
 		curData.stageRow(curTbl, rowVersion{
 			RowID:   rowid,
 			Pos:     posVals,
-			Values:  map[string]any{"name": cursorName, "position": newPos},
 			Created: s.NextTx,
 		})
 	}

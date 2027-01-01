@@ -77,9 +77,33 @@ func callTimeFunc(name string, args []any) (any, bool, error) {
 		if math.IsNaN(a) || math.IsNaN(b) {
 			return nil, true, nil
 		}
-		return formatTimeInterval(a - b), true, nil
+		return timeDiff(jdToTime(a), jdToTime(b)), true, nil
 	}
 	return nil, false, nil
+}
+
+// timeDiff is SQLite's timediff(): the calendar offset that, applied to b,
+// gives a. Whole years and months come first, then the remaining time.
+func timeDiff(a, b time.Time) string {
+	a, b = a.Round(time.Millisecond), b.Round(time.Millisecond)
+	dir, sign := 1, "+"
+	if a.Before(b) {
+		dir, sign = -1, "-"
+	}
+	shifted := func(months int) time.Time {
+		return time.Date(b.Year(), b.Month()+time.Month(months), b.Day(),
+			b.Hour(), b.Minute(), b.Second(), b.Nanosecond(), time.UTC)
+	}
+	months := dir * ((a.Year()-b.Year())*12 + int(a.Month()) - int(b.Month()))
+	// A short month can push b past a; step back until it does not.
+	for months > 0 && (dir > 0 && shifted(months).After(a) || dir < 0 && shifted(-months).Before(a)) {
+		months--
+	}
+	rest := a.Sub(shifted(dir * months)).Abs()
+	days := int(rest / (24 * time.Hour))
+	rest -= time.Duration(days) * 24 * time.Hour
+	return fmt.Sprintf("%s%04d-%02d-%02d %02d:%02d:%06.3f", sign, months/12, months%12, days,
+		int(rest.Hours()), int(rest.Minutes())%60, (rest % time.Minute).Seconds())
 }
 
 // resolveTimeValue converts a SQL time value into a Julian day number. It
@@ -456,27 +480,6 @@ func formatDateTime(jd float64) string {
 		return fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d", y, m, d, h, mi, sec)
 	}
 	return fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d.%03d", y, m, d, h, mi, sec, ms)
-}
-
-// formatTimeInterval renders a duration the way SQLite's timediff() does:
-// a signed ISO-8601-ish interval with millisecond precision.
-func formatTimeInterval(deltaJD float64) string {
-	sign := "+"
-	secs := deltaJD * 86400
-	if secs < 0 {
-		sign = "-"
-		secs = -secs
-	}
-	totalMs := int64(math.Round(secs * 1000))
-	days := totalMs / 86400000
-	totalMs -= days * 86400000
-	hours := totalMs / 3600000
-	totalMs -= hours * 3600000
-	mins := totalMs / 60000
-	totalMs -= mins * 60000
-	secsOnly := totalMs / 1000
-	ms := totalMs % 1000
-	return fmt.Sprintf("%s%04d-%02d-%02d %02d:%02d:%02d.%03d", sign, days, 0, 0, hours, mins, secsOnly, ms)
 }
 
 // formatStrftime implements SQLite's strftime() format specifiers.
