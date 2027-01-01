@@ -77,8 +77,10 @@ type tableData struct {
 	indexes       map[string]*btree.Tree `json:"-"`
 	positionArena positionArena          `json:"-"`
 	baseRows      int                    `json:"-"`
-	deferRuntime  bool                   `json:"-"`
-	pendingShared bool                   `json:"-"`
+	// runtimeStored: the index trees came from the data file with the rows.
+	runtimeStored bool
+	deferRuntime  bool `json:"-"`
+	pendingShared bool `json:"-"`
 	// treesValid: rowids/indexes were forked from a state whose Rows these
 	// are, so folding Pending in is enough to make the runtime usable.
 	treesValid   bool                        `json:"-"`
@@ -211,9 +213,13 @@ type checkpointMeta struct {
 	// tombstone record deletes the row. PrevTableSegments is the
 	// previous checkpoint's segment set, kept on disk so a concurrent
 	// loader holding the old meta still finds its files.
-	TableSegments     map[string][]uint64    `json:"table_segments,omitempty"`
-	PrevTableSegments map[string][]uint64    `json:"prev_table_segments,omitempty"`
-	Stats             map[string]*TableStats `json:"stats,omitempty"`
+	TableSegments     map[string][]uint64 `json:"table_segments,omitempty"`
+	PrevTableSegments map[string][]uint64 `json:"prev_table_segments,omitempty"`
+	// Paged storage: the data file and where each table starts in it.
+	DataFile   string                 `json:"data_file,omitempty"`
+	DataBase   int64                  `json:"data_base,omitempty"`
+	DataTables map[string]dataRef     `json:"data_tables,omitempty"`
+	Stats      map[string]*TableStats `json:"stats,omitempty"`
 }
 
 type pragmaState struct {
@@ -606,7 +612,7 @@ func (s *persistedState) rebuildRuntime() {
 
 func (s *persistedState) deferRuntime() {
 	for _, data := range s.Tables {
-		if data == nil {
+		if data == nil || data.runtimeStored {
 			continue
 		}
 		data.rowids = nil
@@ -833,7 +839,13 @@ func (t *tableData) rebuildRuntime(schema *catalog.Table) {
 	}
 	anyDeleted := false
 	for i, row := range t.Rows.All() {
-		t.Rows.Ref(i).ensurePositioned(schema)
+		if r := t.Rows.Ref(i); r.Values == nil && len(r.Pos) == len(schema.Columns) {
+			// Nothing to change; a stored chunk must not be written in place.
+		} else if t.Rows.at(i>>rowChunkShift).disk.Load() != nil {
+			t.Rows.Mut(i).ensurePositioned(schema)
+		} else {
+			r.ensurePositioned(schema)
+		}
 		row = t.Rows.At(i)
 		if !t.rowidsDense {
 			// A tombstone never takes a rowid over from a live row: an update

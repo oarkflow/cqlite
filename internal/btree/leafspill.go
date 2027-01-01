@@ -72,20 +72,35 @@ func (t *Tree) leafOf(n *node) *leafData {
 
 func (n *node) load() *leafData {
 	l := n.ls
+	if l == nil {
+		// A stored leaf of a tree with no spiller: read once, keep.
+		ld, err := n.readStored(defaultOrder)
+		if err != nil {
+			panic("cqlite: index leaf unreadable: " + err.Error())
+		}
+		if !n.d.CompareAndSwap(nil, ld) {
+			ld = n.d.Load()
+		}
+		return ld
+	}
 	l.mu.Lock()
 	if d := n.d.Load(); d != nil {
 		l.mu.Unlock()
 		return d
 	}
-	blob, err := l.sp.ReadBlob(l.loc)
+	var ld *leafData
+	var err error
+	if n.st.Load() != nil {
+		ld, err = n.readStored(l.order)
+	} else {
+		var blob []byte
+		if blob, err = l.sp.ReadBlob(l.loc); err == nil {
+			ld, err = decodeLeaf(blob, n.n, l.order)
+		}
+	}
 	if err != nil {
 		l.mu.Unlock()
 		panic("cqlite: spilled index leaf unreadable: " + err.Error())
-	}
-	ld, err := decodeLeaf(blob, n.n, l.order)
-	if err != nil {
-		l.mu.Unlock()
-		panic("cqlite: spilled index leaf corrupt: " + err.Error())
 	}
 	n.d.Store(ld)
 	l.ref.Store(true)
@@ -141,7 +156,8 @@ func (n *node) Evict() bool {
 	if d == nil {
 		return false
 	}
-	if !(l.onDisk && !l.dirty) {
+	// A stored leaf is already on disk and never changes.
+	if n.st.Load() == nil && !(l.onDisk && !l.dirty) {
 		if err := l.sp.WriteBlob(&l.loc, encodeLeaf(d)); err != nil {
 			return false
 		}
@@ -158,6 +174,15 @@ func (n *node) Evict() bool {
 	n.d.Store(nil)
 	l.sp.Account(&l.cell, 0)
 	return true
+}
+
+func (n *node) readStored(order int) (*leafData, error) {
+	s := n.st.Load()
+	image, err := s.store.Read(s.ref)
+	if err != nil {
+		return nil, err
+	}
+	return decodeLeaf(image, n.n, order)
 }
 
 func (n *node) Weak() func() spill.Evictable {

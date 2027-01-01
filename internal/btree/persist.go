@@ -27,6 +27,7 @@ func (t *Tree) EachLeaf(fn func(keys, values [][]byte) error) error {
 			}
 			return fn(ld.keys, ld.values)
 		}
+		t.expand(n)
 		for _, c := range n.children {
 			if err := walk(c); err != nil {
 				return err

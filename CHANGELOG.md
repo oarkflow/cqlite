@@ -40,6 +40,16 @@ Memory use on large tables:
   index files held index keys unencrypted; they are no longer written, and
   existing ones are removed on open. The temporary spill file used under a
   memory limit is now encrypted.
+- Paged storage, opt-in (`Options.PagedStorage`, DSN `paged_storage=1`): rows
+  are kept on disk in chunks and indexes node by node, and read when first
+  used. At 4M rows, opening takes under a millisecond and 20 updates leave a
+  few MB on the heap, where loading every row took seconds and over 1 GB. A
+  database stays paged once checkpointed this way, and older versions cannot
+  read it.
+- Reopening after a crash no longer reads whole tables when the log holds a
+  changed primary key or a table or view that was created or dropped.
+- `PRAGMA integrity_check` on a table with an `INTEGER PRIMARY KEY` took time
+  quadratic in its rows; it is now linear.
 - New DSN option `memory_limit` (bytes).
 - A rowid deleted and reused across delta segments was loaded twice.
 

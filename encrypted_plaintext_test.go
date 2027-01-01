@@ -9,9 +9,10 @@ import (
 )
 
 func TestEncryptedDatabaseLeavesNoPlaintext(t *testing.T) {
-	for _, lim := range []int64{0, 1 << 20} {
+	for _, o := range []Options{{}, {MemoryLimit: 1 << 20}, {PagedStorage: true}} {
+		lim := o.MemoryLimit
 		dir := t.TempDir()
-		o := Options{EncryptionKey: bytes.Repeat([]byte{7}, 32), MemoryLimit: lim}
+		o.EncryptionKey = bytes.Repeat([]byte{7}, 32)
 		d, err := Open(dir, o)
 		if err != nil {
 			t.Fatal(err)

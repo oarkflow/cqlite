@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/oarkflow/cqlite/internal/catalog"
@@ -403,6 +404,10 @@ func diffRowStores(before, after *rowStore) (upserts []rowVersion, deletes []int
 		aligned := true
 	chunks:
 		for ci := 0; ci<<rowChunkShift < before.n; ci++ {
+			if pi := ci >> chunkPageShift; ci&chunkPageMask == 0 && before.pages[pi] == after.pages[pi] {
+				ci += chunkPageMask // the whole page is shared, and stays unread
+				continue
+			}
 			cb, ca := before.at(ci), after.at(ci)
 			if cb == ca {
 				continue
@@ -570,6 +575,9 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 	flags := rest[0]
 	rest = rest[1:]
 	catalogChanged := flags&deltaFlagCatalog != 0
+	// Tables this record redefines; the others keep their rows and indexes
+	// as they are, so a schema change elsewhere does not read them.
+	redefined := map[string]bool{}
 	if catalogChanged {
 		blob, err := readBlob()
 		if err != nil {
@@ -581,6 +589,12 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 		}
 		if cat.Tables == nil {
 			cat.Tables = make(map[string]*catalog.Table)
+		}
+		for name, table := range cat.Tables {
+			old := state.Catalog.Tables[name]
+			if old == nil || table == nil || !tableEqualExceptNextRowID(old, table) {
+				redefined[name] = true
+			}
 		}
 		state.Catalog = cat
 	}
@@ -649,10 +663,10 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 				return err
 			}
 		}
-		// With a valid runtime and no deletes, positions never move, so the
-		// rowid tree answers lookups and each upsert is folded into the
-		// indexes. Anything else rebuilds this table only.
-		incremental := !catalogChanged && !data.deferRuntime && data.rowids != nil && data.indexes != nil
+		// With a valid runtime, positions never move: the rowid tree answers
+		// lookups and each change is folded into the indexes. Anything else
+		// rebuilds this table only.
+		incremental := !redefined[name] && !data.deferRuntime && data.rowids != nil && data.indexes != nil
 		if incremental {
 			// addRuntime creates a missing index tree holding only the
 			// upserted rows; readers would then trust it as complete.
@@ -723,15 +737,32 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 		if err != nil {
 			return err
 		}
-		if deletes > 0 {
-			remove := make(map[int64]bool, deletes)
-			for i := uint64(0); i < deletes; i++ {
-				id, err := nextZ()
-				if err != nil {
-					return err
-				}
-				remove[id] = true
+		remove := make(map[int64]bool, deletes)
+		for i := uint64(0); i < deletes; i++ {
+			id, err := nextZ()
+			if err != nil {
+				return err
 			}
+			if !incremental {
+				remove[id] = true
+				continue
+			}
+			// Leave a deleted row behind, as a DELETE does: taking it out
+			// would move every later row.
+			pos, ok := data.lookupRowID(id)
+			if !ok || pos >= data.Rows.Len() {
+				continue
+			}
+			old := data.Rows.At(pos)
+			if old.RowID != id || old.Deleted != 0 {
+				continue
+			}
+			data.Rows.Mut(pos).Deleted = nextTx
+			if !data.reindexRows(schema, []rowBefore{{pos: pos, row: old}}) {
+				data.rebuildRuntime(schema)
+			}
+		}
+		if len(remove) > 0 {
 			kept := make([]rowVersion, 0, data.Rows.Len())
 			for _, r := range data.Rows.All() {
 				if !remove[r.RowID] {
@@ -739,7 +770,6 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 				}
 			}
 			data.Rows = newRowStore(kept)
-			incremental = false
 		}
 		if !incremental {
 			rebuild = append(rebuild, name)
@@ -756,15 +786,19 @@ func applyDeltaWAL(state *persistedState, data []byte) error {
 		}
 		delete(state.Tables, string(nameBlob))
 	}
-	if catalogChanged {
-		// Schema moved under every table: full runtime rebuild, as before.
-		state.rebuildRuntime()
-		return nil
-	}
 	state.materializePending()
+	for name := range redefined {
+		if !slices.Contains(rebuild, name) {
+			rebuild = append(rebuild, name)
+		}
+	}
 	for _, name := range rebuild {
 		if data := state.Tables[name]; data != nil {
 			if schema := state.Catalog.Tables[name]; schema != nil {
+				data.prepareIndexSidecar(schema) // before the rows are materialised
+				if err := data.materializeLazy(schema); err != nil {
+					return err
+				}
 				data.rebuildRuntime(schema)
 			}
 		}

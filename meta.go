@@ -300,6 +300,7 @@ func (d *DB) Rekey(newKey []byte, newPassphrase string) error {
 	d.meta.Verifier = verifier
 	d.meta.Encrypted = true
 	d.dirtyTables = nil // force full rewrite
+	d.retireDataFile()  // a new one is written under the new key
 	// Swap WAL/pager handles so every transform uses the new key, and drop
 	// the retained previous WAL segment (encrypted under the old key; the
 	// checkpoint above makes it redundant).

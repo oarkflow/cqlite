@@ -71,6 +71,9 @@ type DB struct {
 	key         []byte
 	meta        *dbMeta
 	tableGens   map[string]uint64
+	data        *dataFile // paged storage; nil until the first checkpoint
+	oldData     []*dataFile
+	paged       bool
 	indexGens   map[string]uint64
 	dirtyTables map[string]bool // nil means every table is dirty
 	// dirtyRows tracks changed rowids since last checkpoint per table;
@@ -282,6 +285,7 @@ func openWithPath(path string, opts Options) (*DB, error) {
 		tableGens:    make(map[string]uint64),
 		indexGens:    make(map[string]uint64),
 		dirtyTables:  make(map[string]bool),
+		paged:        opts.PagedStorage || forcePaged,
 	}
 	d.writeGate <- struct{}{}
 	if len(key) > 0 && !opts.ReadOnly {
@@ -3169,6 +3173,7 @@ func (d *DB) Close() error {
 	// tables in memory.
 	defer d.dropTables()
 	defer d.unmapMarker()
+	defer d.closeDataFiles()
 	defer d.mgr.Close() // after the final checkpoint has read every chunk
 	defer func() {
 		if d.releaseGC != nil {
@@ -3372,7 +3377,21 @@ func (d *DB) loadSnapshot() error {
 		}
 		d.prevTableSegs = cloneSegs(meta.PrevTableSegments)
 		d.stats = meta.Stats
+		if meta.DataFile != "" {
+			d.paged = true
+			if err := d.useDataFile(meta.DataFile, meta.DataBase); err != nil {
+				return err
+			}
+		}
 		for name, schema := range d.state.Catalog.Tables {
+			if at, ok := meta.DataTables[name]; ok {
+				td, err := d.openTable(schema, at)
+				if err != nil {
+					return fmt.Errorf("open table %s: %w", name, err)
+				}
+				d.state.Tables[name] = td
+				continue
+			}
 			gen := meta.Generation
 			if g, ok := meta.TableGenerations[name]; ok {
 				gen = g
@@ -3899,7 +3918,21 @@ func (d *DB) writeCheckpointPages(state persistedState, applied uint64) error {
 	}
 	// Previous segment set stays on disk for concurrent loaders.
 	d.prevTableSegs = cloneSegs(d.tableSegs)
+	var dataName string
+	var dataBase int64
+	var dataTables map[string]dataRef
+	if d.paged {
+		var err error
+		if dataName, dataBase, dataTables, err = d.persistTables(state, gen); err != nil {
+			return err
+		}
+		clear(d.tableGens)
+		clear(d.tableSegs)
+	}
 	for name, table := range state.Tables {
+		if d.paged {
+			break
+		}
 		_, hasGen := d.tableGens[name]
 		dirty := d.dirtyTables == nil || d.dirtyTables[catalog.Normalize(name)] || !hasGen
 		if !dirty {
@@ -3951,6 +3984,9 @@ func (d *DB) writeCheckpointPages(state persistedState, applied uint64) error {
 		TableSegments:     d.tableSegs,
 		PrevTableSegments: d.prevTableSegs,
 		Stats:             d.stats,
+		DataFile:          dataName,
+		DataBase:          dataBase,
+		DataTables:        dataTables,
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -3966,6 +4002,11 @@ func (d *DB) writeCheckpointPages(state persistedState, applied uint64) error {
 		return err
 	}
 	d.checkpointed = applied
+	if d.paged {
+		if err := d.removeStaleDataFiles(); err != nil {
+			return err
+		}
+	}
 	if err := d.cleanupCheckpointGenerations(state, gen); err != nil {
 		return err
 	}

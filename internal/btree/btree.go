@@ -48,6 +48,8 @@ type node struct {
 	d        atomic.Pointer[leafData]
 	n        int // entries a leaf holds (valid while evicted)
 	ls       *leafSpill
+	st       atomic.Pointer[stored] // set once the node is on disk
+	lazy     atomic.Bool            // an internal node not read yet
 }
 
 // leafData is a leaf's contents; replaced wholesale when a leaf is evicted.
@@ -168,6 +170,7 @@ func (t *Tree) own(n *node) *node {
 		t.setLeaf(c, ld)
 		return c
 	}
+	t.expand(n)
 	c.keys = make([][]byte, len(n.keys), t.order+2)
 	copy(c.keys, n.keys)
 	c.children = make([]*node, len(n.children), t.order+3)
@@ -180,6 +183,7 @@ func (t *Tree) ownPath(key []byte) *node {
 	t.root = t.own(t.root)
 	n := t.root
 	for !n.leaf {
+		t.expand(n)
 		pos := childPos(n.keys, key)
 		c := t.own(n.children[pos])
 		n.children[pos] = c
@@ -326,7 +330,10 @@ func (t *Tree) Delete(key []byte) bool {
 	}
 	t.root = t.own(t.root)
 	t.deleteFrom(t.root, key)
-	for !t.root.leaf && len(t.root.children) == 1 {
+	for !t.root.leaf {
+		if t.expand(t.root); len(t.root.children) != 1 {
+			break
+		}
 		t.root = t.root.children[0]
 	}
 	return true
@@ -351,6 +358,7 @@ func (t *Tree) deleteFrom(n *node, key []byte) bool {
 		t.touch(n, ld)
 		return len(ld.keys) == 0
 	}
+	t.expand(n)
 	pos := childPos(n.keys, key)
 	n.children[pos] = t.own(n.children[pos])
 	if t.deleteFrom(n.children[pos], key) {
@@ -372,9 +380,13 @@ func (t *Tree) deleteFrom(n *node, key []byte) bool {
 }
 
 // firstKey is the smallest key under n; for a leaf it is the remembered
-// minimum, so a spilled leaf is not read.
+// minimum, so a spilled leaf is not read, and an unread internal node was
+// stored with its own.
 func firstKey(n *node) []byte {
 	for n != nil && !n.leaf {
+		if n.lazy.Load() {
+			return n.min
+		}
 		if len(n.children) == 0 {
 			return nil
 		}
@@ -407,6 +419,7 @@ func (t *Tree) scan(start, end []byte, fn func(key, value []byte) bool) {
 	depth := 0
 	n := t.root
 	for !n.leaf {
+		t.expand(n)
 		pos := 0
 		if len(start) > 0 {
 			pos = childPos(n.keys, start)
@@ -445,6 +458,7 @@ func (t *Tree) scan(start, end []byte, fn func(key, value []byte) bool) {
 			return
 		}
 		for !n.leaf {
+			t.expand(n)
 			stack[depth] = frame{n, 0}
 			depth++
 			n = n.children[0]
@@ -494,6 +508,7 @@ func (t *Tree) insert(n *node, key, value []byte) *splitResult {
 		}
 		return t.splitLeaf(n, ld, mid)
 	}
+	t.expand(n)
 	pos := childPos(n.keys, key)
 	n.children[pos] = t.own(n.children[pos])
 	res := t.insert(n.children[pos], key, value)
@@ -517,6 +532,7 @@ func (t *Tree) insert(n *node, key, value []byte) *splitResult {
 func (t *Tree) lastLeaf() *node {
 	n := t.root
 	for !n.leaf {
+		t.expand(n)
 		n = n.children[len(n.children)-1]
 	}
 	return n
@@ -560,6 +576,7 @@ func splitInternal(left *node, order int, owner uint64) *splitResult {
 func (t *Tree) findLeaf(key []byte) *node {
 	n := t.root
 	for !n.leaf {
+		t.expand(n)
 		n = n.children[childPos(n.keys, key)]
 	}
 	return n
@@ -653,6 +670,7 @@ func (t *Tree) reverse(n *node, start, end []byte, fn func(key, value []byte) bo
 		}
 		return true
 	}
+	t.expand(n)
 	first, last := 0, len(n.children)-1
 	if len(start) > 0 {
 		first = childPos(n.keys, start)

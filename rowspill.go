@@ -333,6 +333,10 @@ type rowChunk struct {
 	owner uint64
 	n     int // rows held (valid while evicted)
 	d     atomic.Pointer[chunkData]
+	disk  atomic.Pointer[storedBlob] // set while a blob store holds these rows
+	// single counts the reads answered by decoding one stored row.
+	single atomic.Uint32
+	last   atomic.Pointer[oneRow] // the latest of them
 
 	mu     sync.Mutex // load / evict
 	mgr    *chunkMgr
@@ -358,7 +362,7 @@ type rowChunk struct {
 
 type chunkData struct{ rows []rowVersion }
 
-func (c *rowChunk) clean() bool { return c.onDisk && !c.dirty }
+func (c *rowChunk) clean() bool { return c.disk.Load() != nil || c.onDisk && !c.dirty }
 
 // spill.Evictable
 func (c *rowChunk) Spillable() bool {
@@ -419,6 +423,10 @@ func (c *rowChunk) load() []rowVersion {
 		c.mu.Unlock()
 		return d.rows
 	}
+	if disk := c.disk.Load(); disk != nil {
+		c.mu.Unlock()
+		return c.loadStored(disk)
+	}
 	blob, err := c.mgr.read(c.loc)
 	if err != nil {
 		c.mu.Unlock()
@@ -437,6 +445,43 @@ func (c *rowChunk) load() []rowVersion {
 	return rows
 }
 
+// singleRowReads is how many times one row is decoded from a stored chunk
+// before the whole chunk is loaded and kept.
+const singleRowReads = 4
+
+type oneRow struct {
+	j   int
+	row rowVersion
+}
+
+// row returns row j for reading. A row of a chunk that is only stored is
+// decoded on its own the first few times, so a random lookup does not pay for,
+// or hold, its neighbours.
+func (c *rowChunk) row(j int) *rowVersion {
+	if c.d.Load() == nil {
+		// A statement asks for the same row more than once.
+		if last := c.last.Load(); last != nil && last.j == j {
+			return &last.row
+		}
+		if disk := c.disk.Load(); disk != nil && c.single.Add(1) <= singleRowReads {
+			image, err := disk.store.Read(disk.ref)
+			one := &oneRow{j: j}
+			if err == nil {
+				err = decodeChunkRowAt(image, j, &one.row)
+			}
+			if err != nil {
+				panic("cqlite: stored row chunk unreadable: " + err.Error())
+			}
+			c.last.Store(one)
+			return &one.row
+		}
+	}
+	return &c.get()[j]
+}
+
+// cold reports that the chunk's rows are only in the blob store.
+func (c *rowChunk) cold() bool { return c.d.Load() == nil && c.disk.Load() != nil }
+
 // evict writes the chunk if its disk copy is stale and drops its rows.
 func (c *rowChunk) evict(m *chunkMgr) bool {
 	c.mu.Lock()
@@ -445,7 +490,7 @@ func (c *rowChunk) evict(m *chunkMgr) bool {
 	if d == nil {
 		return false
 	}
-	if !c.clean() {
+	if c.disk.Load() == nil && !c.clean() {
 		// The image is only read by write: reuse its buffer.
 		buf := chunkBufs.Get().(*[]byte)
 		defer chunkBufs.Put(buf)
@@ -468,7 +513,11 @@ func (c *rowChunk) evict(m *chunkMgr) bool {
 		c.onDisk, c.dirty = true, false
 	}
 	c.d.Store(nil)
-	m.account(c, 0)
+	c.single.Store(0)
+	c.last.Store(nil)
+	if m != nil {
+		m.account(c, 0)
+	}
 	return true
 }
 
@@ -556,76 +605,119 @@ var errChunkCorrupt = errors.New("corrupt chunk image")
 
 func decodeChunk(b []byte, n int) ([]rowVersion, error) {
 	rows := make([]rowVersion, n, rowChunkSize)
-	uv := func() (uint64, error) {
-		v, k := binary.Uvarint(b)
-		if k <= 0 {
-			return 0, errChunkCorrupt
-		}
-		b = b[k:]
-		return v, nil
-	}
-	for i := 0; i < n; i++ {
-		r := &rows[i]
-		id, k := binary.Varint(b)
-		if k <= 0 {
-			return nil, errChunkCorrupt
-		}
-		b = b[k:]
-		r.RowID = id
+	var slab []any // the rows' values, allocated together
+	for i := range rows {
 		var err error
-		if r.Created, err = uv(); err != nil {
+		if b, slab, err = decodeChunkRow(b, &rows[i], slab, n-i); err != nil {
 			return nil, err
-		}
-		if r.Deleted, err = uv(); err != nil {
-			return nil, err
-		}
-		np, err := uv()
-		if err != nil || np > 1<<16 {
-			return nil, errChunkCorrupt
-		}
-		if np > 0 {
-			r.Pos = make([]any, np)
-		}
-		for j := range r.Pos {
-			if len(b) == 0 {
-				return nil, errChunkCorrupt
-			}
-			tag := b[0]
-			b = b[1:]
-			switch tag {
-			case 0:
-			case 1, 2:
-				if len(b) < 8 {
-					return nil, errChunkCorrupt
-				}
-				u := binary.LittleEndian.Uint64(b)
-				b = b[8:]
-				if tag == 1 {
-					r.Pos[j] = int64(u)
-				} else {
-					r.Pos[j] = math.Float64frombits(u)
-				}
-			case 3, 4:
-				l, err := uv()
-				if err != nil || uint64(len(b)) < l {
-					return nil, errChunkCorrupt
-				}
-				if tag == 3 {
-					r.Pos[j] = string(b[:l])
-				} else {
-					r.Pos[j] = append([]byte{}, b[:l]...)
-				}
-				b = b[l:]
-			case 5:
-				r.Pos[j] = false
-			case 6:
-				r.Pos[j] = true
-			default:
-				return nil, errChunkCorrupt
-			}
 		}
 	}
 	return rows, nil
+}
+
+// decodeChunkRowAt decodes only row j of a chunk image.
+func decodeChunkRowAt(b []byte, j int, row *rowVersion) error {
+	for range j {
+		var err error
+		if b, err = skipChunkRow(b); err != nil {
+			return err
+		}
+	}
+	_, _, err := decodeChunkRow(b, row, nil, 1)
+	return err
+}
+
+// chunkRowHeader reads what precedes a row's values.
+func chunkRowHeader(b []byte, r *rowVersion) ([]byte, int, error) {
+	id, k := binary.Varint(b)
+	if k <= 0 {
+		return nil, 0, errChunkCorrupt
+	}
+	b = b[k:]
+	var head [3]uint64 // created, deleted, number of values
+	for i := range head {
+		v, k := binary.Uvarint(b)
+		if k <= 0 {
+			return nil, 0, errChunkCorrupt
+		}
+		head[i], b = v, b[k:]
+	}
+	if head[2] > 1<<16 {
+		return nil, 0, errChunkCorrupt
+	}
+	r.RowID, r.Created, r.Deleted = id, head[0], head[1]
+	return b, int(head[2]), nil
+}
+
+// chunkValue splits the next value into its tag and payload.
+func chunkValue(b []byte) (tag byte, payload, rest []byte, err error) {
+	if len(b) == 0 {
+		return 0, nil, nil, errChunkCorrupt
+	}
+	tag, b = b[0], b[1:]
+	var n uint64
+	switch tag {
+	case 0, 5, 6:
+	case 1, 2:
+		n = 8
+	case 3, 4:
+		v, k := binary.Uvarint(b)
+		if k <= 0 {
+			return 0, nil, nil, errChunkCorrupt
+		}
+		n, b = v, b[k:]
+	default:
+		return 0, nil, nil, errChunkCorrupt
+	}
+	if uint64(len(b)) < n {
+		return 0, nil, nil, errChunkCorrupt
+	}
+	return tag, b[:n], b[n:], nil
+}
+
+func skipChunkRow(b []byte) ([]byte, error) {
+	var r rowVersion
+	b, values, err := chunkRowHeader(b, &r)
+	for ; err == nil && values > 0; values-- {
+		_, _, b, err = chunkValue(b)
+	}
+	return b, err
+}
+
+// decodeChunkRow decodes the row at the head of b into r, taking its values'
+// slice from slab. A new slab is sized for the left rows still to decode.
+func decodeChunkRow(b []byte, r *rowVersion, slab []any, left int) ([]byte, []any, error) {
+	b, values, err := chunkRowHeader(b, r)
+	if err != nil || values == 0 {
+		return b, slab, err
+	}
+	if len(slab) < values {
+		// A value takes at least a byte, which bounds a corrupt image.
+		slab = make([]any, max(values, min(values*left, len(b))))
+	}
+	r.Pos, slab = slab[:values:values], slab[values:]
+	for j := range r.Pos {
+		tag, payload, rest, err := chunkValue(b)
+		if err != nil {
+			return nil, nil, err
+		}
+		b = rest
+		switch tag {
+		case 1:
+			r.Pos[j] = int64(binary.LittleEndian.Uint64(payload))
+		case 2:
+			r.Pos[j] = math.Float64frombits(binary.LittleEndian.Uint64(payload))
+		case 3:
+			r.Pos[j] = string(payload)
+		case 4:
+			r.Pos[j] = append([]byte{}, payload...)
+		case 5:
+			r.Pos[j] = false
+		case 6:
+			r.Pos[j] = true
+		}
+	}
+	return b, slab, nil
 }
 
 // gcTightPercent is the GC target while the runtime is rebuilt under a

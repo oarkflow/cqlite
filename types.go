@@ -66,6 +66,10 @@ type Options struct {
 	// EncryptionKey is a raw 32-byte AES-256 key. When set (or Passphrase),
 	// WAL records and pager pages are encrypted with AES-256-GCM.
 	EncryptionKey []byte
+	// PagedStorage keeps tables on disk as row chunks and index nodes that are
+	// read when first used, so opening and updating do not grow with table
+	// size. A database stays paged once checkpointed this way.
+	PagedStorage bool
 	// Passphrase derives the encryption key with PBKDF2-HMAC-SHA256
 	// (600k iterations, per-database random salt stored in db.meta.json).
 	Passphrase string

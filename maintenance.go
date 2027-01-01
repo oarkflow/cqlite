@@ -262,6 +262,7 @@ func (d *DB) Vacuum(ctx context.Context) error {
 	}
 	d.state.rebuildRuntime()
 	d.dirtyTables = nil // full rewrite
+	d.retireDataFile()  // and, for paged storage, a fresh data file
 	return d.writeCheckpointPages(d.state, d.applied)
 }
 

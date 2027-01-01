@@ -62,6 +62,7 @@ type rowStore struct {
 // chunkPage is a fixed-size run of chunk pointers.
 type chunkPage struct {
 	owner uint64
+	disk  *lazyPage // the stored form, while the page still matches it
 	c     [chunkPageMask + 1]*rowChunk
 }
 
@@ -94,7 +95,7 @@ func newRowStore(rows []rowVersion) rowStore {
 func (s *rowStore) Len() int { return s.n }
 
 func (s *rowStore) At(i int) rowVersion {
-	return s.at(i >> rowChunkShift).get()[i&rowChunkMask]
+	return *s.at(i >> rowChunkShift).row(i & rowChunkMask)
 }
 
 // Ref returns a pointer to row i without copying its chunk. It must only be
@@ -103,7 +104,7 @@ func (s *rowStore) Ref(i int) *rowVersion {
 	if i < 0 || i >= s.n {
 		panic("rowStore: index out of range")
 	}
-	return &s.at(i >> rowChunkShift).get()[i&rowChunkMask]
+	return s.at(i >> rowChunkShift).row(i & rowChunkMask)
 }
 
 // Mut returns a pointer to row i in a chunk this store owns.
@@ -405,7 +406,11 @@ func (s *rowStore) alias() rowStore {
 
 // at returns chunk ci.
 func (s *rowStore) at(ci int) *rowChunk {
-	return s.pages[ci>>chunkPageShift].c[ci&chunkPageMask]
+	p := s.pages[ci>>chunkPageShift]
+	if p.disk != nil && p.disk.unread.Load() {
+		p.expand(s.mgr)
+	}
+	return p.c[ci&chunkPageMask]
 }
 
 // eachChunk yields every chunk in order.
@@ -423,6 +428,9 @@ func (s *rowStore) ownPage(pi int) *chunkPage {
 		s.pageID = rowStoreIDs.Add(1)
 	}
 	p := s.pages[pi]
+	if p.disk != nil && p.disk.unread.Load() {
+		p.expand(s.mgr)
+	}
 	if p.owner != s.pageID {
 		cp := *p
 		cp.owner = s.pageID
@@ -440,7 +448,8 @@ func (s *rowStore) put(ci int, c *rowChunk) {
 		}
 		s.pages = append(s.pages, &chunkPage{owner: s.pageID})
 	}
-	s.ownPage(ci >> chunkPageShift).c[ci&chunkPageMask] = c
+	p := s.ownPage(ci >> chunkPageShift)
+	p.c[ci&chunkPageMask], p.disk = c, nil
 	if ci == s.nchunks {
 		s.nchunks++
 	}
@@ -455,6 +464,7 @@ func (s *rowStore) truncateChunks(keep int) {
 	if keep&chunkPageMask != 0 {
 		p := s.ownPage(pages - 1)
 		clear(p.c[keep&chunkPageMask:])
+		p.disk = nil
 	}
 	clear(s.pages[pages:])
 	s.pages = s.pages[:pages]
@@ -483,23 +493,22 @@ func (s *rowStore) mayEvict(c *rowChunk) bool {
 	return c.sealed.Load() || c.owner == s.id && c.clean()
 }
 
-// All iterates the rows in order. With a memory limit it lets go of chunks it
-// has finished with, so a scan holds a few chunks, not the table.
+// All iterates the rows in order. It lets go of the stored chunks it had to
+// read, and with a memory limit of any chunk it has finished with, so a scan
+// holds a few chunks, not the table.
 func (s *rowStore) All() iter.Seq2[int, rowVersion] {
 	return func(yield func(int, rowVersion) bool) {
-		i := 0
-		for ci := 0; ci < s.nchunks; ci++ {
-			c := s.at(ci)
-			rows := c.get()
-			for j := 0; j < len(rows) && i < s.n; j, i = j+1, i+1 {
-				if !yield(i, rows[j]) {
+		w := rowScan{s: s}
+		ci, i := 0, 0
+		defer func() { w.stop(ci) }()
+		for ; ci < s.nchunks && i < s.n; ci++ {
+			for _, row := range w.rows(ci) {
+				if !yield(i, row) {
 					return
 				}
+				i++
 			}
-			if s.mgr != nil && s.mgr.over() && s.mayEvict(c) {
-				c.ref.Store(false)
-				c.evict(s.mgr)
-			}
+			w.done(ci)
 		}
 	}
 }
@@ -508,39 +517,30 @@ func (s *rowStore) All() iter.Seq2[int, rowVersion] {
 // makes a call per row, ranging over each chunk's slice does not.
 func (s *rowStore) Chunks() iter.Seq[[]rowVersion] {
 	return func(yield func([]rowVersion) bool) {
-		left := s.n
-		for ci := 0; ci < s.nchunks && left > 0; ci++ {
-			c := s.at(ci)
-			rows := c.get()
-			if len(rows) > left {
-				rows = rows[:left]
-			}
-			left -= len(rows)
-			if !yield(rows) {
+		w := rowScan{s: s}
+		ci := 0
+		defer func() { w.stop(ci) }()
+		for ; ci < s.numChunks(); ci++ {
+			if !yield(w.rows(ci)) {
 				return
 			}
-			if s.mgr != nil && s.mgr.over() && s.mayEvict(c) {
-				c.ref.Store(false)
-				c.evict(s.mgr)
-			}
+			w.done(ci)
 		}
 	}
 }
 
-// numChunks, chunk and release are Chunks unrolled, for loops too hot to run
-// inside an iterator's closure.
+// numChunks is how many chunks a rowScan visits; loops too hot to run inside
+// an iterator's closure drive one themselves.
 func (s *rowStore) numChunks() int { return (s.n + rowChunkSize - 1) >> rowChunkShift }
 
-func (s *rowStore) chunk(ci int) []rowVersion {
-	rows := s.at(ci).get()
-	if left := s.n - ci<<rowChunkShift; len(rows) > left {
-		rows = rows[:left]
-	}
-	return rows
-}
-
-func (s *rowStore) release(ci int) {
-	if c := s.at(ci); s.mgr != nil && s.mgr.over() && s.mayEvict(c) {
+// finish ends a scan's use of c; cold says the scan is what loaded it.
+func (s *rowStore) finish(c *rowChunk, cold bool) {
+	switch {
+	case s.mgr == nil:
+		if cold {
+			c.evict(nil) // stored already: nothing is written
+		}
+	case s.mgr.over() && s.mayEvict(c):
 		c.ref.Store(false)
 		c.evict(s.mgr)
 	}
@@ -567,11 +567,17 @@ func (s *rowStore) UnmarshalJSON(data []byte) error {
 }
 
 // sealAll gives up in-place ownership of every chunk (the next write to one
-// copies it). Only called with the store quiescent.
+// copies it). Only called with the store quiescent. A page with a stored form
+// holds only chunks that are sealed already, so it is skipped unread.
 func (s *rowStore) sealAll() {
-	for c := range s.eachChunk {
-		if !c.sealed.Load() {
-			c.sealed.Store(true)
+	for pi, p := range s.pages {
+		if p.disk != nil {
+			continue
+		}
+		for ci := pi << chunkPageShift; ci < min(s.nchunks, (pi+1)<<chunkPageShift); ci++ {
+			if c := p.c[ci&chunkPageMask]; !c.sealed.Load() {
+				c.sealed.Store(true)
+			}
 		}
 	}
 }

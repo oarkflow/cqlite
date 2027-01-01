@@ -67,7 +67,8 @@ func (c *Conn) applyPragmas(pragmas []string) error {
 // ParseDSN parses a cqlite DSN: a plain path, or
 // file:path?mode=ro|rw|rwc&cache=shared|private&_pragma=name(value)
 // &busy_timeout=ms&synchronous=FULL|NORMAL|OFF&page_size=N
-// &journal_mode=wal&compression=flate&passphrase=secret&memory_limit=bytes.
+// &journal_mode=wal&compression=flate&passphrase=secret&memory_limit=bytes
+// &paged_storage=1.
 // It returns the filesystem path, engine options and pragmas to apply.
 func ParseDSN(name string) (string, db.Options, []string, error) {
 	var opts db.Options
@@ -136,6 +137,12 @@ func ParseDSN(name string) (string, db.Options, []string, error) {
 					return "", opts, nil, fmt.Errorf("invalid memory_limit %q", v)
 				}
 				opts.MemoryLimit = n
+			case "paged_storage":
+				on, err := strconv.ParseBool(v)
+				if err != nil {
+					return "", opts, nil, fmt.Errorf("invalid paged_storage %q", v)
+				}
+				opts.PagedStorage = on
 			case "compression":
 				opts.Compression = db.Compression(v)
 			case "passphrase":

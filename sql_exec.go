@@ -4549,8 +4549,11 @@ func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any
 	}
 	// A plain loop, not range-over-func: with the body in a closure every
 	// accumulator is reached through a pointer, which cost over 10% here.
-	for ci := 0; ci < data.Rows.numChunks(); ci++ {
-		chunk := data.Rows.chunk(ci)
+	scan := rowScan{s: &data.Rows}
+	ci := 0
+	defer func() { scan.stop(ci) }()
+	for ; ci < data.Rows.numChunks(); ci++ {
+		chunk := scan.rows(ci)
 		for _, row := range chunk {
 			if row.Deleted != 0 || !predicate(row) {
 				continue
@@ -4620,7 +4623,7 @@ func fastScalarAggregateSelect(s *persistedState, st *ast.SelectStmt, args []any
 				}
 			}
 		}
-		data.Rows.release(ci)
+		scan.done(ci)
 	}
 	out := make([]any, len(specs))
 	for i, sp := range specs {
@@ -7857,6 +7860,14 @@ func validateRowFrom(s *persistedState, t *catalog.Table, data *tableData, value
 					if err := validateIntegerPrimaryKeyFast(t, data, id, col.Name); err != nil {
 						return err
 					}
+					continue
+				}
+			}
+			// A row keeping its own rowid as INTEGER PRIMARY KEY cannot collide:
+			// only rows with that rowid hold the value, and the scan below
+			// skips them. Without this, integrity_check was quadratic.
+			if self != noRow && !t.WithoutRowID && col.Name == integerPrimaryKeyColumn(t) {
+				if id, ok := asInt(v); ok && id == self {
 					continue
 				}
 			}
